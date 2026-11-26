@@ -1186,6 +1186,7 @@ fn doctor_json_shape_and_real_binary_handshake_and_usage_errors() {
             "cli.claude",
             "cli.copilot",
             "cli.grok",
+            "cli.cursor",
             "claude-code.handshake"
         ]
     );
@@ -2343,6 +2344,12 @@ mod with_stubs {
             json!({"stdout": "grok 1.0.92 (b06756fd6256)\n"}).to_string(),
         )
         .unwrap();
+        install_stub(&bin_dir, "cursor-agent");
+        fs::write(
+            sb.root.join("cursor-agent.version"),
+            json!({"stdout": "2026.11.22-e9042b2\n"}).to_string(),
+        )
+        .unwrap();
         install_stub(&bin_dir, "copilot");
         fs::write(
             sb.root.join("copilot.version"),
@@ -2406,6 +2413,10 @@ mod with_stubs {
             find_check(&report, "cli.grok")["details"]["version"],
             "grok 1.0.92 (b06756fd6256)"
         );
+        assert_eq!(
+            find_check(&report, "cli.cursor")["details"]["version"],
+            "2026.11.22-e9042b2"
+        );
         let tools: Vec<&str> = find_check(&report, "claude-code.handshake")["details"]["tools"]
             .as_array()
             .unwrap()
@@ -2421,6 +2432,8 @@ mod with_stubs {
             "copilot-reply",
             "grok",
             "grok-reply",
+            "cursor",
+            "cursor-reply",
         ] {
             assert!(
                 tools.contains(&expected),
