@@ -10,10 +10,9 @@
 //! platform. Counts, lengths and offsets that do not fit in their COFF or version-info fields are
 //! errors. The writer does not emit COFF extended relocations: more than 65535 relocations fail
 //! the build instead of being truncated. The relocation count (one per icon image, plus the group
-//! and version resources) and the COFF sizes are checked before the `.rsrc` section buffer is
-//! allocated, so a directory that reuses one image cannot reserve image×count bytes before that
-//! error is reported. An icon set that fits in those fields is still written in full: this is not
-//! a memory budget, and the writer cannot emit an extended relocation record for a larger set.
+//! and version resources), the COFF sizes and the host buffer limit are checked before the
+//! `.rsrc` section buffer is allocated. These checks do not budget memory: a valid icon set
+//! is written in full.
 
 /// Windows resource type for an individual icon image (`RT_ICON`).
 pub const RT_ICON: u16 = 3;
@@ -120,7 +119,7 @@ pub fn parse_ico(bytes: &[u8]) -> Result<Vec<IcoEntry<'_>>, String> {
         let offset = read_u32(bytes, base + 12) as usize;
         let end = offset
             .checked_add(size)
-            .filter(|&end| size > 0 && end <= bytes.len())
+            .filter(|&end| size > 0 && offset >= table_end && end <= bytes.len())
             .ok_or_else(|| format!("ICO entry {index} has out-of-range image data"))?;
         entries.push(IcoEntry {
             width: bytes[base],
@@ -149,10 +148,14 @@ pub fn find_png_frame<'a>(
         .ok_or_else(|| format!("no {width}x{height} PNG frame found in ICO"))
 }
 
-/// Encodes bytes as standard RFC 4648 base64 with `=` padding.
-pub fn base64_encode(input: &[u8]) -> String {
+/// Length of the padded RFC 4648 base64 encoding, for reserving space before writing.
+pub fn base64_len(input_len: usize) -> Result<usize, String> {
+    mul_usize(input_len.div_ceil(3), 4, "base64 output length")
+}
+
+/// Appends standard RFC 4648 base64 with `=` padding to a buffer reserved by the caller.
+pub fn push_base64(out: &mut String, input: &[u8]) {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = u32::from(chunk[0]);
         let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
@@ -171,7 +174,6 @@ pub fn base64_encode(input: &[u8]) -> String {
             '='
         });
     }
-    out
 }
 
 /// Parses `MAJOR.MINOR.PATCH[-prerelease][+build]` into Windows' four-part version tuple.
@@ -369,7 +371,11 @@ struct CoffLocations {
 /// COFF pointers for a section of `rsrc_len` bytes and `reloc_count` relocations.
 ///
 /// This is arithmetic only. It does not allocate the section whose size it checks.
-fn coff_locations(rsrc_len: usize, reloc_count: u16) -> Result<CoffLocations, String> {
+fn coff_locations(
+    rsrc_len: usize,
+    reloc_count: u16,
+    max_obj_len: usize,
+) -> Result<CoffLocations, String> {
     let header_len = COFF_HEADER_LEN + SECTION_HEADER_LEN;
     let rsrc_ptr = fits_u32(header_len, "COFF PointerToRawData")?;
     let rsrc_size = fits_u32(rsrc_len, "COFF SizeOfRawData")?;
@@ -377,7 +383,13 @@ fn coff_locations(rsrc_len: usize, reloc_count: u16) -> Result<CoffLocations, St
     let reloc_bytes = fits_u32(reloc_table, "COFF relocation table")?;
     let reloc_ptr = add_u32(rsrc_ptr, rsrc_size, "COFF PointerToRelocations")?;
     let sym_ptr = add_u32(reloc_ptr, reloc_bytes, "COFF PointerToSymbolTable")?;
-    let obj_len = add_usize(sym_ptr as usize, 18 + 4, "COFF object size")?;
+    let obj_len = usize::try_from(sym_ptr)
+        .ok()
+        .and_then(|offset| offset.checked_add(18 + 4))
+        .filter(|&len| len <= max_obj_len)
+        .ok_or_else(|| {
+            format!("COFF object size with symbol table at {sym_ptr} exceeds the host buffer limit ({max_obj_len} bytes)")
+        })?;
     Ok(CoffLocations {
         rsrc_ptr,
         rsrc_size,
@@ -390,8 +402,8 @@ fn coff_locations(rsrc_len: usize, reloc_count: u16) -> Result<CoffLocations, St
 /// Relocation count, resource layout and COFF pointers for `entries`.
 ///
 /// Owns the group and version payloads. Does not allocate the `.rsrc` section buffer: a directory
-/// whose images are one shared slice still fails here on the relocation count or a COFF size,
-/// before `image × count` bytes are reserved.
+/// whose images are one shared slice still fails here on the relocation count, a COFF size, or
+/// the host buffer limit before `image × count` bytes are reserved.
 #[derive(Debug)]
 struct IconCoffPlan {
     reloc_count: u16,
@@ -413,7 +425,7 @@ fn plan_icon_coff(
     let version_items = [(1_u16, version_blob.as_slice())];
     let groups = resource_groups(&icon_items, &group_items, &version_items);
     let layout = layout_rsrc_section(&groups)?;
-    let locations = coff_locations(layout.rsrc_len, reloc_count)?;
+    let locations = coff_locations(layout.rsrc_len, reloc_count, isize::MAX as usize)?;
     Ok(IconCoffPlan {
         reloc_count,
         group_icon,
@@ -736,14 +748,18 @@ fn write_version_string(out: &mut Vec<u8>, key: &str, value: &str) -> Result<(),
     let utf16_units = value.encode_utf16().count() + 1;
     // wValueLength is in UTF-16 code units including the terminating NUL.
     let value_len = fits_u16(utf16_units, "version string wValueLength")?;
-    push_u16(out, 0); // wLength (patched below)
+    let key_bytes = mul_usize(key.encode_utf16().count() + 1, 2, "version string key size")?;
+    let key_end = add_usize(start + 6, key_bytes, "version string key end")?;
+    let header_len = align4_len(key_end)? - start;
+    let value_bytes = usize::from(value_len) * 2;
+    let len = add_usize(header_len, value_bytes, "version string wLength")?;
+    let len = fits_u16(len, "version string wLength")?;
+    push_u16(out, len);
     push_u16(out, value_len);
     push_u16(out, 1); // wType = text
     push_utf16_nul(out, key);
     align4(out);
     push_utf16_nul(out, value);
-    let len = fits_u16(out.len() - start, "version string wLength")?;
-    out[start..start + 2].copy_from_slice(&len.to_le_bytes());
     Ok(())
 }
 
@@ -845,13 +861,37 @@ mod tests {
     }
 
     #[test]
+    fn parse_ico_rejects_images_inside_the_header_or_directory() {
+        let mut ico = ico_reusing_one_image(2, &[0xA5]);
+        let entries = parse_ico(&ico).expect("image starts exactly at the end of the directory");
+        assert_eq!(entries[0].data, &[0xA5]);
+        assert_eq!(entries[1].data, &[0xA5]);
+
+        for offset in [0_u32, 37] {
+            ico[34..38].copy_from_slice(&offset.to_le_bytes());
+            assert_eq!(
+                parse_ico(&ico).expect_err("second image points into the ICO metadata"),
+                "ICO entry 1 has out-of-range image data"
+            );
+        }
+    }
+
+    #[test]
     fn base64_encode_handles_all_padding_lengths() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
-        assert!(base64_encode(REPO_SVG).len() < 400);
+        for (input, expected) in [
+            (b"".as_slice(), ""),
+            (b"f".as_slice(), "Zg=="),
+            (b"fo".as_slice(), "Zm8="),
+            (b"foo".as_slice(), "Zm9v"),
+            (b"foobar".as_slice(), "Zm9vYmFy"),
+        ] {
+            let len = base64_len(input.len()).expect("base64 length");
+            let mut out = String::with_capacity(len);
+            push_base64(&mut out, input);
+            assert_eq!(out, expected);
+            assert_eq!(out.len(), len);
+        }
+        assert!(base64_len(REPO_SVG.len()).expect("SVG base64 length") < 400);
     }
 
     #[test]
@@ -1082,6 +1122,24 @@ mod tests {
     }
 
     #[test]
+    fn version_string_checks_byte_length_before_appending() {
+        let mut out = vec![0xA5];
+        let mut value = "😀".repeat(16_380);
+        value.push('x');
+        write_version_string(&mut out, "a", &value).expect("wLength fits exactly");
+        assert_eq!(out.len() - 1, usize::from(u16::MAX));
+        assert_eq!(read_u16(&out, 1), u16::MAX);
+        assert_eq!(read_u16(&out, 3), 32_762);
+        assert_eq!(out[11], 0, "padding aligns the UTF-16 value");
+
+        let mut out = vec![0xA5];
+        value.push('x');
+        let err = write_version_string(&mut out, "a", &value).expect_err("wLength overflows");
+        assert_eq!(err, "version string wLength (65537) does not fit in a u16");
+        assert_eq!(out, [0xA5]);
+    }
+
+    #[test]
     fn coff_rejects_more_relocations_than_the_section_header_can_store() {
         // 65535 icon images plus the group and version resources are 65537 relocations.
         // NumberOfRelocations is a u16, so a wrapping writer would advertise 1.
@@ -1195,14 +1253,15 @@ mod tests {
 
     #[test]
     fn coff_locations_rejects_pointers_and_sizes_the_header_cannot_store() {
-        let reloc =
-            coff_locations(u32::MAX as usize - 10, 8).expect_err("PointerToRelocations overflows");
+        let limit = isize::MAX as usize;
+        let reloc = coff_locations(u32::MAX as usize - 10, 8, limit)
+            .expect_err("PointerToRelocations overflows");
         assert_eq!(
             reloc,
             "COFF PointerToRelocations (60 + 4294967285) does not fit in a u32"
         );
 
-        let symbol = coff_locations(u32::MAX as usize - 100, 65535)
+        let symbol = coff_locations(u32::MAX as usize - 100, 65535, limit)
             .expect_err("PointerToSymbolTable overflows");
         assert_eq!(
             symbol,
@@ -1211,10 +1270,21 @@ mod tests {
 
         #[cfg(target_pointer_width = "64")]
         {
-            let raw =
-                coff_locations(u32::MAX as usize + 1, 8).expect_err("SizeOfRawData overflows");
+            let raw = coff_locations(u32::MAX as usize + 1, 8, limit)
+                .expect_err("SizeOfRawData overflows");
             assert_eq!(raw, "COFF SizeOfRawData (4294967296) does not fit in a u32");
         }
+    }
+
+    #[test]
+    fn coff_locations_checks_the_final_object_against_the_host_buffer_limit() {
+        let limit = i32::MAX as usize;
+        let section_len = limit - COFF_HEADER_LEN - SECTION_HEADER_LEN - 8 * RELOC_LEN - 18 - 4;
+        let fitting = coff_locations(section_len, 8, limit).expect("object fits a 32-bit buffer");
+        assert_eq!(fitting.obj_len, limit);
+        let err = coff_locations(section_len + 1, 8, limit).expect_err("object exceeds i32::MAX");
+        assert!(err.contains("COFF object size"), "{err}");
+        assert!(err.contains("exceeds the host buffer limit"), "{err}");
     }
 
     #[test]

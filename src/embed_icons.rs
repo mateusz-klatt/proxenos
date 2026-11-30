@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 
 use crate::winres::{self, CoffArch, VersionInfo};
 
+const SVG_DECLARATION: &str = "pub const SVG_DATA_URI: &str = \"data:image/svg+xml;base64,";
+const PNG_DECLARATION: &str = "pub const PNG_64_DATA_URI: &str = \"data:image/png;base64,";
+const DECLARATION_END: &str = "\";\n";
+
 /// Inputs that change the generated icons or the Windows version resource.
 pub struct Inputs<'a> {
     pub out_dir: &'a Path,
@@ -57,11 +61,13 @@ pub fn plan(inputs: &Inputs<'_>, svg: &[u8], ico: &[u8]) -> Result<Planned, Stri
 
     let entries = winres::parse_ico(ico)?;
     let png_64 = winres::find_png_frame(&entries, 64, 64)?;
-    let svg_uri = format!("data:image/svg+xml;base64,{}", winres::base64_encode(svg));
-    let png_uri = format!("data:image/png;base64,{}", winres::base64_encode(png_64));
-    let mcp_icons = format!(
-        "pub const SVG_DATA_URI: &str = {svg_uri:?};\npub const PNG_64_DATA_URI: &str = {png_uri:?};\n"
-    );
+    let mut mcp_icons = reserve_icon_source(svg.len(), png_64.len())?;
+    mcp_icons.push_str(SVG_DECLARATION);
+    winres::push_base64(&mut mcp_icons, svg);
+    mcp_icons.push_str(DECLARATION_END);
+    mcp_icons.push_str(PNG_DECLARATION);
+    winres::push_base64(&mut mcp_icons, png_64);
+    mcp_icons.push_str(DECLARATION_END);
     let mut files = vec![(inputs.out_dir.join("mcp_icons.rs"), mcp_icons.into_bytes())];
 
     if inputs.windows {
@@ -86,6 +92,21 @@ pub fn plan(inputs: &Inputs<'_>, svg: &[u8], ico: &[u8]) -> Result<Planned, Stri
     }
 
     Ok(Planned { directives, files })
+}
+
+fn reserve_icon_source(svg_len: usize, png_len: usize) -> Result<String, String> {
+    let svg_len = winres::base64_len(svg_len)?;
+    let png_len = winres::base64_len(png_len)?;
+    let declaration_len = SVG_DECLARATION.len() + PNG_DECLARATION.len() + 2 * DECLARATION_END.len();
+    let len = svg_len
+        .checked_add(png_len)
+        .and_then(|len| len.checked_add(declaration_len))
+        .ok_or("MCP icon source length does not fit in a usize")?;
+    let mut source = String::new();
+    source
+        .try_reserve(len)
+        .map_err(|error| format!("reserve MCP icon source ({len} bytes): {error}"))?;
+    Ok(source)
 }
 
 /// Writes the planned files, then the Cargo directives.
@@ -156,10 +177,12 @@ mod tests {
         assert_eq!(planned.files.len(), 1);
         assert_eq!(planned.files[0].0, out_dir.join("mcp_icons.rs"));
         let text = String::from_utf8(planned.files[0].1.clone()).expect("utf-8");
-        let svg_uri = format!("data:image/svg+xml;base64,{}", winres::base64_encode(SVG));
         let entries = winres::parse_ico(ICO).expect("ico");
         let png = winres::find_png_frame(&entries, 64, 64).expect("png");
-        let png_uri = format!("data:image/png;base64,{}", winres::base64_encode(png));
+        let mut svg_uri = String::from("data:image/svg+xml;base64,");
+        winres::push_base64(&mut svg_uri, SVG);
+        let mut png_uri = String::from("data:image/png;base64,");
+        winres::push_base64(&mut png_uri, png);
         assert_eq!(
             text,
             format!(
@@ -177,6 +200,20 @@ mod tests {
             planned.files[0].1
         );
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn icon_source_rejects_unrepresentable_base64_and_source_lengths() {
+        let err = reserve_icon_source(usize::MAX, 0).expect_err("base64 length overflows");
+        assert!(err.starts_with("base64 output length"), "{err}");
+
+        let input_len = (usize::MAX / 8) * 3;
+        let err = reserve_icon_source(input_len, input_len).expect_err("declarations overflow");
+        assert_eq!(err, "MCP icon source length does not fit in a usize");
+
+        let input_len = (isize::MAX as usize / 8) * 3;
+        let err = reserve_icon_source(input_len, input_len).expect_err("source exceeds isize::MAX");
+        assert!(err.starts_with("reserve MCP icon source"), "{err}");
     }
 
     #[test]
