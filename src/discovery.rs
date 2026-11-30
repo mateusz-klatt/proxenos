@@ -392,7 +392,7 @@ async fn probe(
                 exe.program.display()
             );
             if provider.name == providers::CURSOR.name
-                && raw
+                && strip_ansi_csi(&raw)
                     .lines()
                     .any(|line| line.trim() == "Error: Your macOS login keychain is locked.")
             {
@@ -406,6 +406,25 @@ async fn probe(
             })
         }
     }
+}
+
+fn strip_ansi_csi(mut text: &str) -> String {
+    let mut plain = String::new();
+    while let Some((before, after_escape)) = text.split_once("\x1b[") {
+        plain.push_str(before);
+        // A CSI sequence has optional parameter and intermediate bytes, then one final byte.
+        let suffix = after_escape
+            .trim_start_matches(|c| matches!(c, '\x30'..='\x3f'))
+            .trim_start_matches(|c| matches!(c, '\x20'..='\x2f'));
+        text = if let Some(after_csi) = suffix.strip_prefix(|c| matches!(c, '\x40'..='\x7e')) {
+            after_csi
+        } else {
+            plain.push_str("\x1b[");
+            after_escape
+        };
+    }
+    plain.push_str(text);
+    plain
 }
 
 pub(crate) fn exit_description(code: Option<i32>, signal: Option<i32>) -> String {

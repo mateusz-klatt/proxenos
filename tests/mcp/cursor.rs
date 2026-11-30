@@ -8,8 +8,10 @@ const START: &str = include_str!("../fixtures/cursor/synthetic-start.stdout.json
 const REPLY: &str = include_str!("../fixtures/cursor/synthetic-reply.stdout.json");
 const LOGIN_OUT: &str = include_str!("../fixtures/cursor/captured-missing-login.stdout.txt");
 const LOGIN_ERR: &str = include_str!("../fixtures/cursor/captured-missing-login.stderr.txt");
-const LOCKED_KEYCHAIN: &str =
-    include_str!("../fixtures/cursor/synthetic-locked-keychain-version.txt");
+const LOCKED_KEYCHAIN_OUT: &str =
+    include_str!("../fixtures/cursor/captured-locked-keychain-version.stdout.txt");
+const LOCKED_KEYCHAIN_ERR: &str =
+    include_str!("../fixtures/cursor/captured-locked-keychain-version.stderr.txt");
 const SESSION: &str = "00000000-0000-4000-8000-000000000001";
 const OTHER: &str = "00000000-0000-4000-8000-000000000002";
 
@@ -140,7 +142,7 @@ fn a_locked_keychain_fails_the_probe_and_the_next_call_retries() {
     let version = fleet.root.join("cursor-agent.version");
     std::fs::write(
         &version,
-        json!({"code":1,"stderr":LOCKED_KEYCHAIN}).to_string(),
+        json!({"code":1,"stdout":LOCKED_KEYCHAIN_OUT,"stderr":LOCKED_KEYCHAIN_ERR}).to_string(),
     )
     .unwrap();
     fleet.script("cursor-agent", json!([{"stdout":START}]));
@@ -157,10 +159,26 @@ fn a_locked_keychain_fails_the_probe_and_the_next_call_retries() {
 
     let failure = call(&mut server, "cursor", json!({"prompt":"check"}));
     assert_observed_failure(&failure, "launch", "macOS login keychain is locked");
-    assert_eq!(failure["reported"]["diagnostic"], LOCKED_KEYCHAIN.trim());
+    assert_eq!(
+        failure["reported"]["diagnostic"],
+        LOCKED_KEYCHAIN_ERR.trim_end()
+    );
     assert_eq!(fleet.records().len(), 1);
     assert_eq!(fleet.records()[0]["args"], json!(["--version"]));
     fleet.assert_steps_remaining("cursor-agent", 1);
+
+    // An incomplete escape after the expected text is still part of the diagnostic line.
+    let incomplete = "Error: Your macOS login keychain is locked.\x1b[";
+    std::fs::write(&version, json!({"code":1,"stderr":incomplete}).to_string()).unwrap();
+    let failure = call(&mut server, "cursor", json!({"prompt":"retry"}));
+    assert_observed_failure(&failure, "launch", "failed (exit code 1)");
+    assert!(
+        !failure["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("macOS login keychain is locked"),
+        "{failure}"
+    );
 
     std::fs::remove_file(version).unwrap();
     let success = call(&mut server, "cursor", json!({"prompt":"retry"}));

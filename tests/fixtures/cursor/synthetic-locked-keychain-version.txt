@@ -1,2 +1,0 @@
-Error: Your macOS login keychain is locked.
-Run security unlock-keychain and try again.

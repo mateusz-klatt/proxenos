@@ -2467,10 +2467,13 @@ mod with_stubs {
         )
         .unwrap();
         install_stub(&bin_dir, "cursor-agent");
-        let locked_keychain = include_str!("fixtures/cursor/synthetic-locked-keychain-version.txt");
+        let locked_stdout =
+            include_str!("fixtures/cursor/captured-locked-keychain-version.stdout.txt");
+        let locked_stderr =
+            include_str!("fixtures/cursor/captured-locked-keychain-version.stderr.txt");
         fs::write(
             sb.root.join("cursor-agent.version"),
-            json!({"code": 1, "stdout": locked_keychain}).to_string(),
+            json!({"code": 1, "stdout": locked_stdout, "stderr": locked_stderr}).to_string(),
         )
         .unwrap();
 

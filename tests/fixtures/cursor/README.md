@@ -39,19 +39,36 @@ resuming and omits the start model on reply. See the
 [Cursor JSON output reference](https://cursor.com/docs/cli/reference/output-format)
 and [Cursor parameter reference](https://cursor.com/docs/cli/reference/parameters).
 
-## Access and version checks
+## Access
 
 Full access passes `--force` to request unattended command execution subject
 to Cursor's deny rules. Cursor controls workspace trust, MCP approval and
 sandboxing. The restrictions of `--mode ask` in print mode still need
 measurement. See the [Cursor CLI guide](https://cursor.com/docs/cli/using).
 
-On macOS, with the login keychain locked, `cursor-agent --version` failed
-and advised running `security unlock-keychain` before retrying. The text in
-`synthetic-locked-keychain-version.txt` reproduces the reported lines for
-the stub tests. The tests simulate exit status 1 and exercise output on
-both stdout and stderr. The exact native exit status and stream still need
-recording, along with the transition to a successful probe after unlock.
+## Locked login keychain
+
+On 2026-11-30, `cursor-agent` version `2026.11.22-e9042b2` ran on macOS
+x86_64 with the login keychain locked.
+
+```sh
+cursor-agent --version </dev/null
+```
+
+It exited with status 1. Standard error reported the locked login keychain
+and advised running `security unlock-keychain` before retrying. It included
+ANSI color sequences with redirected streams, including in separate checks
+with `NO_COLOR=1` or `TERM=dumb`. Both captured streams are preserved byte
+for byte.
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `captured-locked-keychain-version.stdout.txt` | 0 | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `captured-locked-keychain-version.stderr.txt` | 106 | `2ca12456d1106ea6b64c52ef1eee0e5b246f0bee18d9ae2879f4a7daa3448415` |
+
+The compiled stub replays these streams and status for `doctor` and the
+MCP version probe tests. A successful native probe after unlocking the
+keychain still needs to be recorded.
 
 ## Native acceptance after included quota returns
 
