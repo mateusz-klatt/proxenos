@@ -946,9 +946,10 @@ fn fourth_reply_is_refused_as_busy_before_blocked_session_load() {
             "stdout": json!({
                 "stopReason": "end_turn",
                 "num_turns": 1,
-                "sessionId": "11111111-2222-4333-8444-555555555555",
+                "sessionId": "{{arg}}",
                 "text": "grok-done"
             }).to_string(),
+            "stdout_arg": "--session-id",
             "hold_file": locks[2],
             "wait_for": releases[2],
         }]),
