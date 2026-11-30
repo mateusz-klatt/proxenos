@@ -15,10 +15,11 @@ const LOGIN: &str = include_str!("../fixtures/grok/captured-missing-login.stdout
 const LOGIN_ERR: &str = include_str!("../fixtures/grok/captured-missing-login.stderr.txt");
 const MISSING: &str = include_str!("../fixtures/grok/captured-unknown-session.stdout.json");
 const MISSING_ERR: &str = include_str!("../fixtures/grok/captured-unknown-session.stderr.txt");
+const ID_IN_USE: &str = include_str!("../fixtures/grok/captured-session-id-in-use.stdout.json");
+const ID_IN_USE_ERR: &str = include_str!("../fixtures/grok/captured-session-id-in-use.stderr.txt");
 const SESSION: &str = "01a21907-cf8c-7550-ad5c-dadebae7ae4b";
 const ABSENT: &str = "00000000-0000-4000-8000-000000000001";
-const SESSION_PERSISTENCE: &str =
-    "Grok persisted a resumable session for the UUID chosen by Proxenos.";
+const INTERRUPTED_TURN_HISTORY: &str = "Grok keeps the interrupted turn in the session history.";
 const TIMEOUT_MESSAGE: &str = "exceeded the call's deadline. Edits on disk are not rolled back.";
 
 fn echo_session(mut result: Value, flag: &str) -> Value {
@@ -69,7 +70,7 @@ fn start_and_reply_report_per_invocation_usage_and_confirm_the_session() {
             !result["not_claimed"]
                 .as_array()
                 .unwrap()
-                .contains(&json!(SESSION_PERSISTENCE)),
+                .contains(&json!(INTERRUPTED_TURN_HISTORY)),
             "{result}"
         );
     }
@@ -234,8 +235,11 @@ fn assert_interrupted_start(fleet: &Fleet, result: &Value, stdout_bytes: u64) {
     );
     for detail in [
         "Proxenos chose the session UUID.",
-        "You can try it with grok-reply using the original settings.",
-        "Proxenos has not verified that Grok saved a resumable session.",
+        "In a WSL run killed after three seconds, Grok reopened the session without the interrupted turn in its history.",
+        "Treat any saved history as completed turns only.",
+        "Proxenos cannot verify that this session can be reopened.",
+        "Send the task again with grok-reply using the original settings.",
+        "Session persistence after a later interruption is unmeasured.",
     ] {
         assert!(message.contains(detail), "missing {detail:?}: {result}");
     }
@@ -259,7 +263,7 @@ fn assert_interrupted_start(fleet: &Fleet, result: &Value, stdout_bytes: u64) {
         result["not_claimed"]
             .as_array()
             .unwrap()
-            .contains(&json!(SESSION_PERSISTENCE)),
+            .contains(&json!(INTERRUPTED_TURN_HISTORY)),
         "{result}"
     );
 }
@@ -350,6 +354,27 @@ fn native_failure_json_preserves_the_difference_between_login_and_unsearched_rem
     assert!(missing["reported"]["thread_id"].is_null());
     let empty = call(&mut server, "grok", json!({"prompt":"check"}));
     assert_observed_failure(&empty, "abnormal_exit", "exit code 1");
+}
+
+#[test]
+fn an_existing_session_id_is_reported_as_a_rejected_start() {
+    let fleet = Fleet::new(&["grok"]);
+    fleet.script(
+        "grok",
+        json!([{"code":1, "stdout":ID_IN_USE, "stderr":ID_IN_USE_ERR}]),
+    );
+    let mut server = fleet.server("codex");
+    let result = call(&mut server, "grok", json!({"prompt": "check"}));
+    assert_reported_failure(
+        &result,
+        Some(("abnormal_exit", "exit code 1")),
+        "unknown",
+        "Session ID 9b3408e7-947b-4abd-b653-c6744772c908 is already in use.",
+    );
+    assert_eq!(result["reported"]["diagnostic"], ID_IN_USE_ERR, "{result}");
+    assert!(result["reported"]["thread_id"].is_null(), "{result}");
+    assert!(result["reported"]["content"].is_null(), "{result}");
+    fleet.assert_steps_remaining("grok", 0);
 }
 
 fn altered(field: &str, replacement: Value) -> Value {

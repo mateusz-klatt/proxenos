@@ -93,8 +93,8 @@ three kinds of statement apart:
   also after a timeout.
 - **What the provider reported**: the `thread_id`, the content, and where it says so the model it
   ran and the tokens it used. An interrupted Grok start can also return the UUID Proxenos supplied
-  as `reported.thread_id`. The failure message identifies its source and `not_claimed` records the
-  limit on what Proxenos has verified (D5).
+  as `reported.thread_id`. The failure message identifies its source and `not_claimed` records that
+  Proxenos makes no claim that the interrupted turn is in the session history (D5).
 - **What is not claimed**: that `advisory` was obeyed, which instruction files the CLI loaded, or
   what a review concluded. Snapshots of git cannot establish who changed a path, and do not show
   every edit made during the run.
@@ -543,18 +543,27 @@ only when exactly one model-usage entry reports a positive call count. With seve
 enforcement of read-only access across Grok tools is unverified. The
 [Grok fixtures](../tests/fixtures/grok/README.md) record the local measurement and its limits.
 
+On 2026-11-30, a headless Grok Build 1.0.92 start on WSL with `grok-4.7-build-fast` and
+`--session-id` exited 0 and echoed the chosen UUID. Starting again with that UUID exited 1 and
+reported that it was already in use in both JSON and stderr. The
+[WSL captures](../tests/fixtures/grok/README.md#chosen-session-id-with-a-hosted-model) preserve both
+results.
+
 Grok's `--output-format json` writes its result at the end of the turn. On 2026-11-30 a production
 run on macOS reached its one-hour deadline with zero stdout bytes and left an uncommitted merge
 in the worktree. Proxenos had no session ID to return. The cause of that timeout is unknown.
-On a start that ran and was interrupted, Proxenos can now include its chosen UUID for a
-`grok-reply` attempt even without a JSON result. It cannot verify that Grok persisted a resumable
-session. A turn that never built its request may have no session to resume. D19 saves settings
-only from confirmed successful starts, so a reply after an interrupted start needs explicit
-`cwd`, `access` and `mode`, plus the applicable model, effort and instructions. A timeout does
-not roll back edits on disk. See [issue #62](https://github.com/mateusz-klatt/proxenos/issues/62).
+On a start that ran and was interrupted, Proxenos can include its chosen UUID for a
+`grok-reply` attempt even without a JSON result. D19 saves settings only from confirmed successful
+starts, so a reply after an interrupted start needs explicit `cwd`, `access` and `mode`, plus the
+applicable model, effort and instructions. A timeout does not roll back edits on disk.
+See [issue #62](https://github.com/mateusz-klatt/proxenos/issues/62).
 
-In a WSL run killed after three seconds, Grok resumed the same UUID. The resumed session lacked
-the interrupted prompt. Include any context needed to continue when attempting a reply.
+A separate WSL start killed with SIGKILL after three seconds produced zero stdout bytes and left
+a session directory. `--resume` exited 0 with the same UUID. It returned `NONE` when asked for a
+codeword from the interrupted prompt. Treat any saved history as completed turns only and send the
+task again with `grok-reply`. Session persistence after a later interruption is unmeasured.
+Proxenos cannot verify that an individual interrupted session can be reopened. A turn that never
+built its request may have no session to resume.
 See the [WSL run report](https://github.com/mateusz-klatt/proxenos/pull/67#issuecomment-7280446555).
 
 On 2026-11-30, direct Grok Build 1.0.92 runs on Windows 11 build 26300 asked

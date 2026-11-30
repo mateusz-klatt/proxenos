@@ -19,10 +19,14 @@ pub(super) const SPEC: Provider = Provider {
     )),
     interrupted_start_notes: Some(&InterruptedStartNotes {
         message: concat!(
-            "Proxenos chose the session UUID. You can try it with grok-reply using the original settings. ",
-            "Proxenos has not verified that Grok saved a resumable session.",
+            "Proxenos chose the session UUID. ",
+            "In a WSL run killed after three seconds, Grok reopened the session without the interrupted turn in its history. ",
+            "Treat any saved history as completed turns only. ",
+            "Proxenos cannot verify that this session can be reopened. ",
+            "Send the task again with grok-reply using the original settings. ",
+            "Session persistence after a later interruption is unmeasured.",
         ),
-        not_claimed: "Grok persisted a resumable session for the UUID chosen by Proxenos.",
+        not_claimed: "Grok keeps the interrupted turn in the session history.",
     }),
     ..super::full_access_print! {
         name: "grok",
