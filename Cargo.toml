@@ -10,6 +10,7 @@ repository = "https://github.com/mateusz-klatt/proxenos"
 publish = false
 
 [dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.11.1"
 uuid = { version = "1.29.3", features = ["v4"] }

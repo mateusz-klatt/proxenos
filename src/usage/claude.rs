@@ -1,0 +1,152 @@
+//! Subscription windows printed by Claude Code's built-in local usage command.
+use std::time::SystemTime;
+
+use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+pub(super) const COMMAND: &[&str] = &[
+    "-p",
+    "/usage",
+    "--output-format",
+    "json",
+    "--setting-sources",
+    "",
+    "--strict-mcp-config",
+    "--no-session-persistence",
+];
+
+const SUBSCRIPTION_HEADER: &str =
+    "You are currently using your subscription to power your Claude Code usage";
+const WINDOWS: &[(&str, &str, &str, u64)] = &[
+    ("Current session", "all", "five_hour", 300),
+    ("Current week (all models)", "all", "weekly", 10_080),
+    ("Current week (Fable)", "fable", "weekly", 10_080),
+];
+
+#[derive(Deserialize)]
+struct PrintResult {
+    #[serde(rename = "type")]
+    kind: String,
+    subtype: String,
+    is_error: bool,
+    local_command: String,
+    result: String,
+    num_turns: u64,
+    duration_api_ms: u64,
+    total_cost_usd: f64,
+    usage: Tokens,
+    #[serde(rename = "modelUsage")]
+    model_usage: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct Tokens {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_creation_input_tokens: u64,
+    cache_read_input_tokens: u64,
+    #[serde(default)]
+    output_tokens_details: OutputTokens,
+}
+
+#[derive(Default, Deserialize)]
+struct OutputTokens {
+    thinking_tokens: u64,
+}
+
+pub(super) fn report(bytes: &[u8]) -> Result<Value, &'static str> {
+    let response: PrintResult = serde_json::from_slice(bytes).map_err(|_| "invalid_report")?;
+    if response.kind != "result"
+        || response.subtype != "success"
+        || response.is_error
+        || response.local_command != "usage"
+    {
+        return Err("invalid_report");
+    }
+    let usage = response.usage;
+    if response.num_turns != 0
+        || response.duration_api_ms != 0
+        || response.total_cost_usd != 0.0
+        || usage.input_tokens != 0
+        || usage.output_tokens != 0
+        || usage.cache_creation_input_tokens != 0
+        || usage.cache_read_input_tokens != 0
+        || usage.output_tokens_details.thinking_tokens != 0
+        || !response.model_usage.is_empty()
+    {
+        return Err("unexpected_turn");
+    }
+
+    let now = DateTime::<Utc>::from(SystemTime::now());
+    let mut windows = Vec::new();
+    let mut expired = false;
+    let mut lines = response.result.lines();
+    if lines.next() == Some(SUBSCRIPTION_HEADER) {
+        // The next paragraph contains the subscription windows. Later paragraphs can contain
+        // local activity details and names from user configuration.
+        for line in lines
+            .skip_while(|line| line.is_empty())
+            .take_while(|line| !line.is_empty())
+        {
+            let Some((label, details)) = line.split_once(": ") else {
+                continue;
+            };
+            let Some(&(_, bucket, period, duration)) =
+                WINDOWS.iter().find(|&&(known, ..)| known == label)
+            else {
+                continue;
+            };
+            if windows
+                .iter()
+                .any(|window: &Value| window["bucket"] == bucket && window["period"] == period)
+            {
+                return Err("invalid_report");
+            }
+            let (percent, rest) = details.split_once("% used").ok_or("invalid_report")?;
+            let percent = percent
+                .parse::<u32>()
+                .ok()
+                .filter(|&value| value <= 100)
+                .ok_or("invalid_report")?;
+            let reset = rest
+                .strip_prefix(" · resets ")
+                .and_then(|label| reset_at(label, now, duration * 60));
+            expired |= reset.is_some_and(|reset| reset <= now.timestamp());
+            windows.push(json!({
+                "bucket":bucket,
+                "period":period,
+                "duration_minutes":duration,
+                "used_percent":percent,
+                "resets_at_unix_seconds":reset,
+            }));
+        }
+    }
+    let status = if windows.is_empty() {
+        "no_windows"
+    } else if expired {
+        "stale"
+    } else {
+        "freshness_unknown"
+    };
+    Ok(json!({
+        "status":status,
+        "source":"cli_usage",
+        "routable":false,
+        "windows":windows,
+    }))
+}
+
+fn reset_at(label: &str, now: DateTime<Utc>, duration_seconds: u64) -> Option<i64> {
+    let label = label.strip_suffix(" (UTC)")?;
+    // The CLI prints the date in UTC without its year. Infer it only within one window of now,
+    // including across New Year. The minute is the smallest unit the CLI displays.
+    [-1, 0, 1]
+        .into_iter()
+        .filter_map(|offset| {
+            let date = format!("{} {label}", now.year() + offset);
+            let reset = NaiveDateTime::parse_from_str(&date, "%Y %b %e at %l:%M%P").ok()?;
+            Some(reset.and_utc().timestamp())
+        })
+        .find(|&reset| reset.abs_diff(now.timestamp()) <= duration_seconds)
+}

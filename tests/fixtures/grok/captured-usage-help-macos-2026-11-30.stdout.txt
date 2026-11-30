@@ -1,0 +1,28 @@
+Print your plan's usage limit, or a session's persisted token and cost usage
+
+Usage: grok usage [OPTIONS] [SESSION_ID] [TURN]
+
+Arguments:
+  [SESSION_ID]
+          Session ID. Omit for your plan's usage limit (needs Grok's background service)
+
+  [TURN]
+          Turn number. Omit for session totals and every recorded turn
+
+Options:
+      --json
+          Print the plan's usage limit as JSON
+
+      --debug
+          Enable debug logging
+
+      --debug-file <FILE>
+          Write debug logs to FILE
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+      --leader-socket <PATH>
+          Use a custom leader socket path instead of the default `~/.grok/leader.sock`.
+          
+          A local/branch build can thus run an isolated leader without colliding with the default one already running on the machine. Name it `~/.grok/leader-*.sock` to keep `grok leader list/kill` able to find it; any other location works but won't be auto-discovered. When the leader runs a shared daemon, the daemon listens beside PATH at `PATH.daemon`

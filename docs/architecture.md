@@ -9,8 +9,8 @@ taken, and [votes.md](votes.md) records who proposed and who supported each one.
 Codex, Antigravity, Kimi, Claude Code, GitHub Copilot CLI, Grok Build and Cursor Agent
 run through the D6 supervisor. They support D17 background delegations (`wait: false`,
 `await`, `cancel`, at most three concurrent delegations), D18 resource accounting and optional
-memory limits, and D19 persisted session settings. The shared `usage` MCP tool (D9) is implemented for
-`codex` and `cursor` (no `proxenos usage` CLI subcommand or other providers yet). `proxenos
+memory limits, and D19 persisted session settings. The shared `usage` MCP tool (D9) accepts all
+seven providers and reports where their subscription windows can be read. `proxenos
 integrate` (currently `claude-code` and `codex`) and `proxenos doctor` (D10) are implemented.
 Provider tool schemas include offline model and effort hints (D8, D13). The catalogue overlay,
 `proxenos catalog refresh` and `expert` (D15) are future work.
@@ -40,7 +40,7 @@ provider, as each is ported, and stays the reason for most of the rules below.
 `proxenos mcp --client <client>` serves every provider's tools to that client from one process.
 The binary currently implements `--version` (`version`), `mcp --client <client>`, `integrate`
 (currently `claude-code` and `codex`; the remaining five clients belong to D13), and
-`doctor [--json]`. The shared MCP tool `usage` (D9) supports `codex` and `cursor`. The embedded
+`doctor [--json]`. The shared MCP tool `usage` (D9) accepts all seven providers. The embedded
 catalogue (D8, D13) supplies hints through `tools/list`. CLI subcommands for usage and catalogue
 refresh are future work.
 
@@ -76,8 +76,7 @@ and turned into that call's error (see D4).
 ### D2. The tool surface uses Proxenos's own names
 
 Each provider has two tools, `<provider>` to start a delegation and `<provider>-reply` to continue
-one. Three tools are shared: `await` and `cancel` (D17), and `usage` (D9, currently supporting
-`codex` and `cursor`). Parameters are in snake_case:
+one. Three tools are shared: `await` and `cancel` (D17), and `usage` (D9). Parameters are in snake_case:
 
 | Parameter | Meaning |
 |---|---|
@@ -781,29 +780,32 @@ offers", a provisional choice of vote 4. In vote 6 seven of nine positions oppos
 Five of them said to pass no model unless one is named, and three of those let the user's
 configuration name it.
 
-### D9. Usage is read, never spent
+### D9. Usage reads subscription metadata
 
-`usage` reports each CLI's subscription windows without running a model, where the CLI gives them
-that way. Where one does not, `usage` says so for that provider: claude-delegator found only the
-plan for Cursor. A voter of vote 6 asked for this limit to be stated. `usage` takes a list of
-providers and by default returns a short summary of windows (with their percentages and reset
-times) alongside Codex's explicit exhaustion and permission signals. `full: true` asks for the full
-report with per-model pricing; neither source supplies per-model prices yet, so successful full
-reports return `model_prices: null`. Both providers communicate through child pipes (JSON-RPC over
-stdio for Codex, standard output JSON for Cursor), with no loopback HTTP request and no TLS stack
-in Proxenos. The Moonshot API-key balance that claude-delegator read is not supported: Kimi is used
-through its subscription.
+`usage` reports subscription windows from account reads and CLI commands that were measured
+without a model turn. It accepts one or more distinct names from `codex`, `cursor`, `claude`,
+`antigravity`, `kimi`, `grok`, and `copilot`, including the calling client's provider.
+The result uses the schema-versioned `providers` map and reports each provider's status
+independently. Window percentages are used
+percentages. Reset times are Unix seconds when known. `full: true` asks for per-model prices.
+The sources below supply none, so successful full reports include `model_prices: null`.
+Proxenos uses child pipes and leaves account authentication and network access to the CLIs.
 
-The shared MCP tool currently accepts `providers: ["codex", "cursor"]` or either name alone (the
-other five providers are not yet supported in `usage`, and there is no `proxenos usage` CLI
-subcommand yet). It can read the calling client's own subscription. Each provider has its own status and a
-ten-second deadline including CLI lookup, followed by D6 process cleanup. Failure to read one
-account leaves the other result available. If the OS stalls while creating a process, the
+Each read has a ten-second deadline including CLI lookup, followed by D6 process cleanup.
+Failure to read one account leaves the other result available. If the OS stalls while creating a process, the
 account read can return while the launch worker still waits for a handle. D6 cleans up a handle
 that arrives while Proxenos is still running, subject to D6's Unix exception: if Proxenos exits
 before a stalled `exec` returns (such as when D4's ten-second shutdown limit expires), it exits
 without that handle and the CLI can run afterwards if `exec` later succeeds. On Windows, an invalid
 executable can trigger an OS loader dialog during that wait.
+
+Claude and Antigravity's usage commands use prompt mode. Before sending `/usage`, Proxenos
+runs `--version` on the same located executable under the same deadline. It requires a numeric
+release at or above 2.1.332 for Claude and 1.5.20 for Antigravity. Older or unrecognized version
+output yields `unavailable` with reason `unmeasured_cli_version`. The gate filters out older
+reported releases. An older executable that misreports its version or a changed CLI can still
+spend a model turn before output validation runs, because the version check cannot establish
+how the CLI will handle `/usage`.
 
 - Codex CLI 0.172.0 accepts `account/rateLimits/read` over `app-server --listen stdio://`
   after initialization. Proxenos asks for windows without reset credit details. It prefers the
@@ -828,6 +830,72 @@ executable can trigger an OS loader dialog during that wait.
   Cursor requires standard output to reach EOF before accepting a report: if the launcher prints
   JSON and exits 0 while a descendant still holds standard output past D6's two-second drain,
   `usage` fails with `timeout`. It discards email, machine details and request IDs.
+- Claude Code 2.1.333 on macOS ran its built-in `claude -p /usage --output-format json` from an
+  empty temporary directory with `--setting-sources '' --strict-mcp-config --no-session-persistence`.
+  With the same flags and `TZ=UTC`, it reports UTC reset labels. Proxenos clears `CLAUDECODE` so
+  the calling Claude integration can use the reader. Both captures identify the local `usage`
+  command and report zero turns, API duration, cost, and tokens. The reader checks those
+  fields and accepts only known subscription window labels and percentages. For a reset label
+  with no year, it infers a year only if the resulting UTC date is within one window of the
+  current time, with minute precision. A reset rounded beyond this bound is reported as null.
+  The earlier Windows capture reported session cost alone, which yields `no_windows`.
+  The output gives no snapshot age, plan tier, or model prices.
+  Proxenos discards the local activity breakdown and keeps the read inside the CLI, so it
+  has no OAuth token access or private HTTP client for Claude.
+- Antigravity 1.5.20 on macOS ran its standalone `agy --output-format json --print /usage`
+  from an empty temporary directory. The capture identifies the local command and reports
+  zero turns and zero tokens, with no cost field. Proxenos reads the structured Gemini and
+  Claude/GPT shared buckets for the week and five-hour window, converts remaining fractions
+  to used percentages, and treats a Unix-epoch reset as unknown. These windows give shared
+  percentages; they give no per-model quota, plan tier, or snapshot age.
+- Copilot uses an explicit account GET through `gh api --hostname github.com --method GET
+  --include --header "Cache-Control: no-cache" /copilot_internal/user`. This is an undocumented
+  GitHub endpoint, and the account selected by `gh` can differ from the one used by Copilot.
+  The GET has no request body, Copilot session, or model call. Copilot CLI 1.0.117 documents
+  `/usage` in its interactive commands and exposes no stand-alone subscription read in help.
+  The GET returns monthly premium interactions when the account has a finite quota, including
+  used and remaining amounts and reported overage fields. The endpoint can report unlimited
+  quotas or omit windows, and it gives no per-model limits or prices. Proxenos does not open a
+  local Copilot cache. Its parser emits only allowlisted plan names and structured quota fields.
+- Grok 1.0.96 on signed-in Linux returned a weekly credit percentage, period start and end,
+  and subscription tier over `grok agent stdio` with ACP `initialize` followed by
+  `_x.ai/billing`. The two requests open no session and submit no prompt. The stand-alone
+  `grok usage` commands returned no plan on that host. Proxenos uses only the billing
+  response (id 2), closes stdin at that response or the usage deadline, and stops and reaps
+  the process group through D6. Starting the ACP agent may start the user's configured
+  MCP servers. Proxenos ignores every notification and other response, including server
+  configurations and paths in startup messages. Proxenos never stores or returns those
+  notifications. D6 cleanup can only reach processes that stay in its supervised group.
+  The report contains only allowlisted tier names, percentage and period fields. The
+  response has no observation timestamp or cache indicator, so a live ACP exchange reports
+  `freshness_unknown` while the period remains open, and `stale` once the reported end
+  has elapsed. Both set `source: "grok_acp_billing"` and `routable: false`. ACP errors
+  -32000 and -32601 return `unavailable` with reasons `authentication` and
+  `method_not_found` and fixed diagnostics.
+  [Grok CLI reference](https://docs.x.ai/build/cli/reference)
+- Kimi Code 2.8.1 on macOS listed configured providers, model counts and a default model with
+  `kimi provider list`, which takes no prompt and exposes no quota. Help documents `-p`
+  as model prompt mode, and the CLI documents `/usage` in the interactive UI. The Windows
+  draft's account GET received HTTP 401. Proxenos returns `unavailable`
+  (`no_headless_quota_command`) without launching Kimi or reading credentials. Moonshot
+  API-key balance does not answer the Kimi Code subscription question.
+
+Claude and Antigravity report `source: "cli_usage"`, `stale` when a known reset has elapsed,
+`freshness_unknown` when quota windows are present without a verified observation time, and
+`no_windows` when the CLI supplies none that can be read. Their reports are unroutable.
+Copilot reports `source: "github_account_get"`. It marks a past reset or a snapshot older than
+60 seconds `stale`. The repeated Mac GET returned the same snapshot timestamp with a later
+HTTP date and no `Age` header. An `Age` header or a snapshot older than the HTTP date therefore
+yields `cached` for a reading that has yet to become stale, even if the local clock lags.
+Copilot reports `available` and `routable: true` only with a future reset and a recent snapshot
+that matches the HTTP date to the second and is no later than the local clock.
+It reports `freshness_unknown` for other readings and `plan_only` when
+only the plan is usable. Same-second reuse without an `Age` header is indistinguishable from
+a fresh response. Unavailable readings for the five added providers and any Copilot
+status other than `available` set `routable: false`. Codex and Cursor retain their existing
+status fields. Cursor's plan has no window to route on, and Codex exposes reset times directly.
+These statuses describe the evidence for the reading. They do not predict whether the next
+delegation will be accepted or how much quota it will need.
 
 What this cannot do: on Windows, D7 inspects only `.exe`, `.cmd`, and `.bat` entries on `PATH` and
 in install directories, and for `.cmd` or `.bat` shims checks only the batch wrapper's own lines
@@ -838,7 +906,9 @@ running the batch file, and a standalone `cursor-agent.ps1` is not discovered wi
 `.cmd` or `.bat` forwarding wrapper. When `usage` fails with `unsupported_launcher`, it includes a
 fixed, path-free `hint` advising the caller to point `PATH` at a native executable's directory
 ahead of the shim (if one exists) or set `PROXENOS_NODE_BIN` for a JavaScript launcher.
-Account network access belongs to each CLI.
+The CLI captures establish behavior for the versions measured. A CLI upgrade can change its built-in
+commands or output. Each reader validates the expected command result or account response
+before returning windows.
 
 ### D10. Proxenos registers itself with each client
 

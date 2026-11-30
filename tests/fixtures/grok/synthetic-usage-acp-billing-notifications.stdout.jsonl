@@ -1,0 +1,6 @@
+{"jsonrpc":"2.0","method":"_x.ai/mcp/servers_updated","params":{"marker":"SYNTHETIC_IGNORED"}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}
+{"jsonrpc":"2.0","method":"_x.ai/announcement","params":{"marker":"SYNTHETIC_IGNORED"}}
+{"jsonrpc":"2.0","id":43,"result":{"marker":"SYNTHETIC_IGNORED"}}
+{"jsonrpc":"2.0","id":2,"method":"_x.ai/announcement","params":{"marker":"SYNTHETIC_IGNORED"}}
+{"jsonrpc":"2.0","id":2,"result":{"config":{"creditUsagePercent":42.5,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"2026-11-27T07:52:19Z","end":"2026-12-04T07:52:19Z"}},"subscription_tier":"SuperGrok Plus"}}

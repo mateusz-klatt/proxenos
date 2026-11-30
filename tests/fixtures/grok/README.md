@@ -1,11 +1,68 @@
 # Grok Build headless output
 
-These files preserve streams from Grok Build 1.0.92 (b06756fd6256).
 Behavioural tests use the compiled Proxenos stub to replay captured streams and synthetic output.
+
+## Subscription usage on macOS
+
+The following captures are from macOS x86_64 on 2026-11-30 UTC. The commands ran
+in a temporary working directory with standard input closed. Each listed
+stream is byte-for-byte, checked for account identifiers and credentials. The
+other stream was empty for each invocation.
+
+| Fixture | Command | Exit |
+| --- | --- | ---: |
+| `captured-usage-version-macos-2026-11-30.stdout.txt` | `grok --version` | 0 |
+| `captured-usage-help-macos-2026-11-30.stdout.txt` | `grok usage --help` | 0 |
+| `captured-usage-macos-2026-11-30.stderr.txt` | `grok usage` | 1 |
+| `captured-usage-json-macos-2026-11-30.stderr.txt` | `grok usage --json` | 1 |
+
+Grok 2.0.5 advertises a plan lookup when no session ID is given. Both lookups
+ended at the sign-in check before returning any quota. The commands took no
+prompt or turn, so there are no model token or cost counters to check. No sign-in
+command ran.
+
+## Subscription usage through ACP
+
+`captured-usage-acp-billing-holzera-2026-12-01.stdout.json` was captured on a
+signed-in Linux host (holzera), grok 1.0.96, 2026-12-01. Only the id:2 response
+line is kept. The CLI identified its build as `d7d7ffad0170` [stable].
+`grok agent stdio` received exactly these two newline-terminated requests on
+standard input, with no prompt or session.
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}
+{"jsonrpc":"2.0","id":2,"method":"_x.ai/billing","params":{}}
+```
+
+| Stream | SHA-256, including final newline |
+| --- | --- |
+| Both request lines | `d38e6631366629676be481c75bce038d3962f0b5c7e3ed233827e822493fc05a` |
+| Kept response line | `461879ea0d7fd0c3da453454050322cb3f262e906ff4e9757178b92bb1c5b88a` |
+
+The measured response supplied a subscription tier, weekly period dates, and
+the percentage of credits used. Both `grok usage` and `grok usage --json`
+exited 1 on this signed-in host, with empty stdout and the unsupported-plan
+message already present in the earlier Windows `usage-plan.stderr.txt` capture.
+
+Starting the ACP agent may start the user's configured MCP servers. The agent
+may emit MCP server configuration, announcements, or other notifications.
+Proxenos uses only the id:2 billing response for quota, and notifications are
+never stored or returned.
+
+`synthetic-usage-acp-billing-notifications.stdout.jsonl` is a synthetic stream
+for the stub. It places notifications around initialization and before billing,
+and includes an unrelated response and a same-id message with a method. It
+contains no MCP server lists or paths.
+
+The earlier Windows ACP error captures are `usage-acp-billing.stdout.json`
+(-32601, method not found) and `usage-acp-billing-extension.stdout.json`
+(-32000, authentication required). The exact CLI version and argv were not
+recorded.
 
 ## Local model start and resume
 
-The Linux x86_64 capture from 2026-11-26 used Grok's own UUID. The test that confirms a
+The Linux x86_64 capture from 2026-11-26 used Grok Build 1.0.92 (b06756fd6256) and
+Grok's own UUID. The test that confirms a
 Proxenos-chosen UUID uses synthetic replay where the stub echoes the `--session-id` it received.
 
 A fresh profile selected a custom model named `proxenos-local` through
