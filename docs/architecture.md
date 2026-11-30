@@ -1126,7 +1126,15 @@ SBOM. On Windows targets (`windows-msvc`, `windows-gnu` and `windows-gnullvm`), 
 the pure-Rust COFF writer in `src/winres.rs` (no `rc.exe`, `windres`, or C compiler) to link a
 deterministic `.rsrc` object into `proxenos.exe` only (`RT_ICON` and `RT_GROUP_ICON` from
 `assets/proxenos.ico`, plus `RT_VERSION` `VS_VERSION_INFO` derived from `Cargo.toml`) before
-Authenticode signing; `proxenos-stub` and `compare_init` do not receive it. Each archive holds
+Authenticode signing. The binary pulls that object in with a `#[link]` attribute compiled only
+for the real executable (`cfg(not(test))`). `cargo::rustc-link-arg-bin` is not used, because it
+also links the object into the bin's unit-test executable. `proxenos-stub` and `compare_init` do
+not receive it. The build script reruns when `Cargo.toml` changes: Cargo does not treat an edit
+to `description` or `license` as a change to the `CARGO_PKG_*` variables named by
+`rerun-if-env-changed`, so a manifest-only edit would otherwise leave the version resource stale.
+The writer rejects a count, length or offset that does not fit in its field, including more than
+65535 relocations. It does not emit the COFF extended relocation record, so an icon set that
+needs more relocations fails the build instead of being truncated. Each archive holds
 `proxenos` (or `proxenos.exe`), `LICENSE` and `NOTICE` with fixed
 `root:root` ownership and the commit timestamp. `.goreleaser.yaml` sets `release: disable: true` and
 defines no `signs:` block so a local `goreleaser release` with a personal token cannot create a
@@ -1206,7 +1214,9 @@ a non-empty `version` input runs:
   `rmcp 3.11.0` and target-specific `windows-sys`, writes the 12-subject `checksums.txt`, and
   uploads **one** shared `release-bundle` artifact together with `checksums.txt`'s SHA-256.
 - **Final archive verification (`verify-macos-archives` on `macos-latest` and `verify-windows` on
-  `windows-latest`, parallel, no permissions, no secrets)**: both jobs download that same shared
+  `windows-latest`, parallel, no secrets)**: `verify-macos-archives` has no permissions.
+  `verify-windows` has `contents: read` only so it can load `assets/proxenos.ico`; that token
+  cannot write. Both jobs download that same shared
   `release-bundle` artifact ID, reject any extra files, subdirectories or symlinks, check
   `checksums.txt`'s SHA-256, verify their platform's final archives against `checksums.txt`, inspect
   archive members and headers, enforce exact tar member metadata on macOS (`0755` for `proxenos`,
@@ -1215,8 +1225,10 @@ a non-empty `version` input runs:
   signing job (`sign-macos` or `sign-windows`), check `lipo -archs` (`x86_64` for amd64 and `arm64`
   for arm64) on macOS and PE machine types on Windows, natively verify signatures (`codesign` and
   `spctl` against the pinned Developer ID on macOS; `signtool` and `Get-AuthenticodeSignature`
-  against the pinned Certum thumbprint on Windows), run the native binary with `--version`, and
-  output the verified `checksums.txt` SHA-256. Both jobs must pass before publication runs.
+  against the pinned Certum thumbprint on Windows), check the Windows version strings, and require
+  the extracted executable's `GRPICONDIR` to name every frame of `assets/proxenos.ico` with matching
+  `RT_ICON` bytes. They run the native binary with `--version` and output the verified
+  `checksums.txt` SHA-256. Both jobs must pass before publication runs.
 - **Checksum signing, provenance and draft release (`publish`, `ubuntu-latest`, `contents: write`,
   `id-token: write`, `attestations: write`, no Cargo, no `environment: release`)**: runs isolated
   Python (`python3 -I`) from outside the downloaded bundle directory, downloads the same shared
@@ -1287,8 +1299,9 @@ repos/mateusz-klatt/proxenos/releases/<draft-id>`, and re-dispatching `release.y
 Pull requests touching the release files and manual `workflow_dispatch` runs of `release.yml` with
 an empty `version` input exercise the six-target snapshot path across `macos-latest` and
 `ubuntu-latest` with no secrets and read-only permissions, checking pinned tool tarball and binary
-digests, static ELF linking, Mach-O and PE architectures, archive members, target-specific SPDX
-crate metadata (including `rmcp 3.11.0`) and the 12-subject `checksums.txt`. Two manual-only
+digests, static ELF linking, Mach-O and PE architectures, Windows `GRPICONDIR` icon groups,
+archive members, target-specific SPDX crate metadata (including `rmcp 3.11.0`) and the 12-subject
+`checksums.txt`. Two manual-only
 signing-proof workflows (`.github/workflows/signing-proof.yml` for Windows/Certum and
 `.github/workflows/macos-signing-proof.yml` for macOS) run only on `workflow_dispatch` on `main`,
 separate compilation from signing, chain unsigned and signed SHA-256 digests across build, sign and

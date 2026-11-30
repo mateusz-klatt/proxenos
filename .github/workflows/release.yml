@@ -241,6 +241,40 @@ jobs:
           import tarfile
           import zipfile
 
+          def verify_icon_group(path: Path, resources: dict[tuple[int, int, int], bytes], ico_bytes: bytes) -> None:
+              if len(ico_bytes) < 6:
+                  raise AssertionError(f"{path}: ICO is truncated")
+              ico_count = struct.unpack_from("<H", ico_bytes, 4)[0]
+              group = resources.get((14, 1, 0x0409))
+              assert group is not None, f"{path}: missing RT_GROUP_ICON"
+              assert len(group) >= 6, f"{path}: RT_GROUP_ICON payload is shorter than a GRPICONDIR header"
+              reserved, icon_type, count = struct.unpack_from("<HHH", group, 0)
+              assert reserved == 0, f"{path}: GRPICONDIR.idReserved is {reserved}, expected 0"
+              assert icon_type == 1, f"{path}: GRPICONDIR.idType is {icon_type}, expected 1 (icon)"
+              assert count == ico_count, (
+                  f"{path}: GRPICONDIR.idCount is {count}, expected {ico_count} ICO frames"
+              )
+              expected_len = 6 + count * 14
+              assert len(group) == expected_len, (
+                  f"{path}: RT_GROUP_ICON is {len(group)} bytes, expected {expected_len}"
+              )
+              for idx in range(count):
+                  base = 6 + idx * 14
+                  dw_bytes, nid = struct.unpack_from("<IH", group, base + 8)
+                  ico_entry = 6 + idx * 16
+                  assert ico_entry + 16 <= len(ico_bytes), f"{path}: ICO directory truncated"
+                  ico_size, ico_off = struct.unpack_from("<II", ico_bytes, ico_entry + 8)
+                  assert dw_bytes == ico_size, (
+                      f"{path}: GRPICONDIR entry {idx} dwBytesInRes {dw_bytes} != ICO frame {ico_size}"
+                  )
+                  icon = resources.get((3, int(nid), 0x0409))
+                  assert icon is not None, (
+                      f"{path}: GRPICONDIR entry {idx} nID {nid} does not refer to an RT_ICON"
+                  )
+                  assert ico_off + ico_size <= len(ico_bytes), f"{path}: ICO frame {idx} is out of range"
+                  frame = ico_bytes[ico_off : ico_off + ico_size]
+                  assert icon == frame, f"{path}: RT_ICON {nid} bytes do not equal ICO frame {idx}"
+
           def verify_pe(path: Path, expected_machine: int, ico_bytes: bytes) -> None:
               data = path.read_bytes()
               assert data[:2] == b"MZ", f"{path}: missing MZ header"
@@ -301,6 +335,7 @@ jobs:
               ver = resources[(16, 1, 0x0409)]
               assert struct.pack("<I", 0xFEEF04BD) in ver, f"{path}: missing VS_FIXEDFILEINFO"
               assert "proxenos.exe\0".encode("utf-16le") in ver, f"{path}: missing OriginalFilename"
+              verify_icon_group(path, resources, ico_bytes)
 
           ico_bytes = Path("assets/proxenos.ico").read_bytes()
           verify_pe(Path("dist/proxenos_x86_64-pc-windows-gnu/proxenos.exe"), 0x8664, ico_bytes)
@@ -639,6 +674,40 @@ jobs:
           from pathlib import Path
           import struct
 
+          def verify_icon_group(path: Path, resources: dict[tuple[int, int, int], bytes], ico_bytes: bytes) -> None:
+              if len(ico_bytes) < 6:
+                  raise AssertionError(f"{path}: ICO is truncated")
+              ico_count = struct.unpack_from("<H", ico_bytes, 4)[0]
+              group = resources.get((14, 1, 0x0409))
+              assert group is not None, f"{path}: missing RT_GROUP_ICON"
+              assert len(group) >= 6, f"{path}: RT_GROUP_ICON payload is shorter than a GRPICONDIR header"
+              reserved, icon_type, count = struct.unpack_from("<HHH", group, 0)
+              assert reserved == 0, f"{path}: GRPICONDIR.idReserved is {reserved}, expected 0"
+              assert icon_type == 1, f"{path}: GRPICONDIR.idType is {icon_type}, expected 1 (icon)"
+              assert count == ico_count, (
+                  f"{path}: GRPICONDIR.idCount is {count}, expected {ico_count} ICO frames"
+              )
+              expected_len = 6 + count * 14
+              assert len(group) == expected_len, (
+                  f"{path}: RT_GROUP_ICON is {len(group)} bytes, expected {expected_len}"
+              )
+              for idx in range(count):
+                  base = 6 + idx * 14
+                  dw_bytes, nid = struct.unpack_from("<IH", group, base + 8)
+                  ico_entry = 6 + idx * 16
+                  assert ico_entry + 16 <= len(ico_bytes), f"{path}: ICO directory truncated"
+                  ico_size, ico_off = struct.unpack_from("<II", ico_bytes, ico_entry + 8)
+                  assert dw_bytes == ico_size, (
+                      f"{path}: GRPICONDIR entry {idx} dwBytesInRes {dw_bytes} != ICO frame {ico_size}"
+                  )
+                  icon = resources.get((3, int(nid), 0x0409))
+                  assert icon is not None, (
+                      f"{path}: GRPICONDIR entry {idx} nID {nid} does not refer to an RT_ICON"
+                  )
+                  assert ico_off + ico_size <= len(ico_bytes), f"{path}: ICO frame {idx} is out of range"
+                  frame = ico_bytes[ico_off : ico_off + ico_size]
+                  assert icon == frame, f"{path}: RT_ICON {nid} bytes do not equal ICO frame {idx}"
+
           def verify_pe(path: Path, expected_machine: int, ico_bytes: bytes) -> None:
               data = path.read_bytes()
               assert data[:2] == b"MZ"
@@ -697,6 +766,7 @@ jobs:
               ver = resources[(16, 1, 0x0409)]
               assert struct.pack("<I", 0xFEEF04BD) in ver
               assert "proxenos.exe\0".encode("utf-16le") in ver
+              verify_icon_group(path, resources, ico_bytes)
 
           ico_bytes = Path("assets/proxenos.ico").read_bytes()
           verify_pe(Path("dist/proxenos_x86_64-pc-windows-gnu/proxenos.exe"), 0x8664, ico_bytes)
@@ -1322,7 +1392,10 @@ jobs:
     if: github.repository == 'mateusz-klatt/proxenos' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.version != ''
     runs-on: windows-latest
     timeout-minutes: 15
-    permissions: {}
+    # contents: read is only so the icon-group check can load assets/proxenos.ico. The job
+    # still cannot write to the repository.
+    permissions:
+      contents: read
     outputs:
       checksums-sha256: ${{ steps.extract.outputs.checksums-sha256 }}
     env:
@@ -1330,6 +1403,10 @@ jobs:
       # Update this pin in both release.yml and signing-proof.yml when renewed.
       EXPECTED_SIGNER_THUMBPRINT: '9C837C68415187A72D88612BDF14FCB0D6623D67'
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.package.outputs.bundle-artifact-id }}
@@ -1505,6 +1582,146 @@ jobs:
             Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
             Select-Object -First 1 -ExpandProperty FullName
           if (-not $signtool) { throw "Windows SDK signtool.exe was not found." }
+          $proxenosIcoPath = Join-Path $env:GITHUB_WORKSPACE 'assets/proxenos.ico'
+          if (-not (Test-Path -LiteralPath $proxenosIcoPath)) { throw "assets/proxenos.ico was not checked out" }
+          $proxenosIcoBytes = [IO.File]::ReadAllBytes($proxenosIcoPath)
+          $dirFlag = [uint32]2147483648
+          function Assert-ProxenosIconGroup([byte[]]$Exe, [byte[]]$Ico, [string]$Label) {
+            function Read-U16([byte[]]$Buf, [int]$Off) {
+              if ($Off -lt 0 -or ($Off + 2) -gt $Buf.Length) { throw "$Label : truncated read at $Off" }
+              return [BitConverter]::ToUInt16($Buf, $Off)
+            }
+            function Read-U32([byte[]]$Buf, [int]$Off) {
+              if ($Off -lt 0 -or ($Off + 4) -gt $Buf.Length) { throw "$Label : truncated read at $Off" }
+              return [BitConverter]::ToUInt32($Buf, $Off)
+            }
+            function Format-ResourceKey([uint32]$TypeId, [uint32]$Id, [uint32]$Lang) {
+              # Invariant culture: a runner locale must not turn 1033 into "1.033" and miss the entry.
+              return [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0},{1},{2}', $TypeId, $Id, $Lang)
+            }
+            if ($null -eq $Exe -or $Exe.Length -lt 0x40 -or $Exe[0] -ne 0x4D -or $Exe[1] -ne 0x5A) {
+              throw "$Label : missing MZ header"
+            }
+            $pe = [int](Read-U32 $Exe 0x3C)
+            if (($pe + 24) -gt $Exe.Length -or $Exe[$pe] -ne 0x50 -or $Exe[$pe + 1] -ne 0x45 -or $Exe[$pe + 2] -ne 0 -or $Exe[$pe + 3] -ne 0) {
+              throw "$Label : missing PE signature"
+            }
+            $numSections = [int](Read-U16 $Exe ($pe + 6))
+            $optSize = [int](Read-U16 $Exe ($pe + 20))
+            $opt = $pe + 24
+            if (($opt + $optSize) -gt $Exe.Length) { throw "$Label : optional header truncated" }
+            $magic = Read-U16 $Exe $opt
+            if ($magic -eq 0x010B) { $dd = $opt + 96 }
+            elseif ($magic -eq 0x020B) { $dd = $opt + 112 }
+            else { throw "$Label : unexpected PE optional header magic $magic" }
+            if (($dd + 24) -gt $Exe.Length) { throw "$Label : data directory truncated" }
+            $rsrcRva = Read-U32 $Exe ($dd + 16)
+            $rsrcSize = Read-U32 $Exe ($dd + 20)
+            if ($rsrcRva -eq 0 -or $rsrcSize -eq 0) { throw "$Label : missing PE .rsrc directory" }
+            $sections = [Collections.Generic.List[object]]::new()
+            $secTable = $opt + $optSize
+            for ($i = 0; $i -lt $numSections; $i++) {
+              $s = $secTable + ($i * 40)
+              if (($s + 24) -gt $Exe.Length) { throw "$Label : section header truncated" }
+              $vsize = Read-U32 $Exe ($s + 8)
+              $va = Read-U32 $Exe ($s + 12)
+              $rawSize = Read-U32 $Exe ($s + 16)
+              $rawPtr = Read-U32 $Exe ($s + 20)
+              $span = $vsize
+              if ($rawSize -gt $span) { $span = $rawSize }
+              $sections.Add(@($va, $span, $rawPtr, $rawSize))
+            }
+            function Convert-Rva([uint32]$Rva, [int]$Len) {
+              foreach ($sec in $sections) {
+                $va = [uint32]$sec[0]
+                $span = [uint32]$sec[1]
+                $rawPtr = [uint32]$sec[2]
+                $rawSize = [uint32]$sec[3]
+                if ($Rva -ge $va -and ($Rva - $va) -lt $span) {
+                  $rel = [int]($Rva - $va)
+                  if (($rel + $Len) -gt [int]$rawSize) { throw "$Label : RVA $Rva exceeds section raw data" }
+                  return ([int]$rawPtr + $rel)
+                }
+              }
+              throw "$Label : unmapped RVA $Rva"
+            }
+            $rsrcBase = Convert-Rva $rsrcRva ([int]$rsrcSize)
+            if (($rsrcBase + [int]$rsrcSize) -gt $Exe.Length) { throw "$Label : resource section truncated" }
+            function Get-DirEntries([int]$DirOff) {
+              $abs = $rsrcBase + $DirOff
+              if (($abs + 16) -gt $Exe.Length) { throw "$Label : resource directory truncated" }
+              $named = [int](Read-U16 $Exe ($abs + 12))
+              $ids = [int](Read-U16 $Exe ($abs + 14))
+              $list = [Collections.Generic.List[object]]::new()
+              for ($j = 0; $j -lt ($named + $ids); $j++) {
+                $e = $abs + 16 + ($j * 8)
+                if (($e + 8) -gt $Exe.Length) { throw "$Label : resource directory entry truncated" }
+                $list.Add(@((Read-U32 $Exe $e), (Read-U32 $Exe ($e + 4))))
+              }
+              # A bare `return` enumerates the list and then each pair, so the caller would see
+              # loose integers instead of directory entries.
+              Write-Output -NoEnumerate $list
+            }
+            $resources = [Collections.Generic.Dictionary[string, byte[]]]::new()
+            foreach ($te in (Get-DirEntries 0)) {
+              $tid = [uint32]$te[0]
+              $tnext = [uint32]$te[1]
+              if ((($tid -band $dirFlag) -ne 0) -or (($tnext -band $dirFlag) -eq 0)) { continue }
+              foreach ($ie in (Get-DirEntries ([int]($tnext -band 0x7FFFFFFF)))) {
+                $iid = [uint32]$ie[0]
+                $inext = [uint32]$ie[1]
+                if ((($iid -band $dirFlag) -ne 0) -or (($inext -band $dirFlag) -eq 0)) { continue }
+                foreach ($le in (Get-DirEntries ([int]($inext -band 0x7FFFFFFF)))) {
+                  $lid = [uint32]$le[0]
+                  $doff = [uint32]$le[1]
+                  if (($doff -band $dirFlag) -ne 0) { continue }
+                  $de = $rsrcBase + [int]$doff
+                  if (($de + 8) -gt $Exe.Length) { throw "$Label : resource data entry truncated" }
+                  $drva = Read-U32 $Exe $de
+                  $dsize = [int](Read-U32 $Exe ($de + 4))
+                  $foff = Convert-Rva $drva $dsize
+                  if (($foff + $dsize) -gt $Exe.Length) { throw "$Label : resource bytes truncated" }
+                  $bytes = New-Object byte[] $dsize
+                  if ($dsize -gt 0) { [Buffer]::BlockCopy($Exe, $foff, $bytes, 0, $dsize) }
+                  # Dictionary storage keeps an empty payload as a byte array. A hashtable would
+                  # turn that empty array into $null and report the group as missing.
+                  $resources[(Format-ResourceKey $tid $iid $lid)] = $bytes
+                }
+              }
+            }
+            if ($null -eq $Ico -or $Ico.Length -lt 6) { throw "$Label : ICO is truncated" }
+            $icoCount = [int](Read-U16 $Ico 4)
+            $groupKey = Format-ResourceKey 14 1 1033
+            if (-not $resources.ContainsKey($groupKey)) { throw "$Label : missing RT_GROUP_ICON" }
+            $group = $resources[$groupKey]
+            if ($group.Length -lt 6) { throw "$Label : RT_GROUP_ICON payload is shorter than a GRPICONDIR header" }
+            $reserved = [int](Read-U16 $group 0)
+            $iconType = [int](Read-U16 $group 2)
+            $count = [int](Read-U16 $group 4)
+            if ($reserved -ne 0) { throw "$Label : GRPICONDIR.idReserved is $reserved, expected 0" }
+            if ($iconType -ne 1) { throw "$Label : GRPICONDIR.idType is $iconType, expected 1" }
+            if ($count -ne $icoCount) { throw "$Label : GRPICONDIR.idCount is $count, expected $icoCount ICO frames" }
+            $expectedLen = 6 + ($count * 14)
+            if ($group.Length -ne $expectedLen) { throw "$Label : RT_GROUP_ICON is $($group.Length) bytes, expected $expectedLen" }
+            for ($idx = 0; $idx -lt $count; $idx++) {
+              $base = 6 + ($idx * 14)
+              $dwBytes = Read-U32 $group ($base + 8)
+              $nid = [int](Read-U16 $group ($base + 12))
+              $icoEntry = 6 + ($idx * 16)
+              if (($icoEntry + 16) -gt $Ico.Length) { throw "$Label : ICO directory truncated" }
+              $icoSize = Read-U32 $Ico ($icoEntry + 8)
+              $icoOff = [int](Read-U32 $Ico ($icoEntry + 12))
+              if ($dwBytes -ne $icoSize) { throw "$Label : GRPICONDIR entry $idx dwBytesInRes $dwBytes != ICO frame $icoSize" }
+              $iconKey = Format-ResourceKey 3 ([uint32]$nid) 1033
+              if (-not $resources.ContainsKey($iconKey)) { throw "$Label : GRPICONDIR entry $idx nID $nid does not refer to an RT_ICON" }
+              $icon = $resources[$iconKey]
+              if ($icoOff -lt 0 -or (($icoOff + [int]$icoSize) -gt $Ico.Length)) { throw "$Label : ICO frame $idx is out of range" }
+              if ($icon.Length -ne [int]$icoSize) { throw "$Label : RT_ICON $nid length $($icon.Length) != ICO frame $icoSize" }
+              for ($b = 0; $b -lt [int]$icoSize; $b++) {
+                if ($icon[$b] -ne $Ico[$icoOff + $b]) { throw "$Label : RT_ICON $nid bytes do not equal ICO frame $idx" }
+              }
+            }
+          }
           foreach ($arch in 'amd64', 'arm64') {
             $file = Join-Path $env:RUNNER_TEMP "windows-verified/$arch/proxenos.exe"
             & $signtool verify /pa /all /v /tw $file
@@ -1522,7 +1739,8 @@ jobs:
                 $verInfo.FileVersion -cne $env:RELEASE_VERSION) {
               throw "Unexpected PE version metadata for ${arch}: ProductName=$($verInfo.ProductName), OriginalFilename=$($verInfo.OriginalFilename), ProductVersion=$($verInfo.ProductVersion), FileVersion=$($verInfo.FileVersion)."
             }
-            "${arch}: valid timestamped signature; signer $($signature.SignerCertificate.Thumbprint); timestamp signer $($signature.TimeStamperCertificate.Subject); ProductName=$($verInfo.ProductName) $($verInfo.ProductVersion)" >> $env:GITHUB_STEP_SUMMARY
+            Assert-ProxenosIconGroup ([IO.File]::ReadAllBytes($file)) $proxenosIcoBytes $arch
+            "${arch}: valid timestamped signature; signer $($signature.SignerCertificate.Thumbprint); timestamp signer $($signature.TimeStamperCertificate.Subject); ProductName=$($verInfo.ProductName) $($verInfo.ProductVersion); icon group matches assets/proxenos.ico" >> $env:GITHUB_STEP_SUMMARY
           }
           $actual = (& (Join-Path $env:RUNNER_TEMP "windows-verified/amd64/proxenos.exe") --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -or $actual -ne "proxenos $env:RELEASE_VERSION") {

@@ -7,7 +7,9 @@
 //!   compiler.
 //!
 //! Also compiled under `#[cfg(test)]` in the crate so every line is covered and verified on every
-//! platform.
+//! platform. Counts, lengths and offsets that do not fit in their COFF or version-info fields are
+//! errors. The writer does not emit COFF extended relocations: more than 65535 relocations fail
+//! the build instead of being truncated.
 
 /// Windows resource type for an individual icon image (`RT_ICON`).
 pub const RT_ICON: u16 = 3;
@@ -187,12 +189,59 @@ pub fn parse_semver_quad(version: &str) -> Result<([u16; 4], bool), String> {
     Ok((nums, prerelease))
 }
 
+/// A field width the COFF, GRPICONDIR, or `VS_VERSION_INFO` layout can store.
+fn fits_u16(value: usize, field: &str) -> Result<u16, String> {
+    u16::try_from(value).map_err(|_| format!("{field} ({value}) does not fit in a u16"))
+}
+
+/// A byte length or file offset the COFF layout can store.
+fn fits_u32(value: usize, field: &str) -> Result<u32, String> {
+    u32::try_from(value).map_err(|_| format!("{field} ({value}) does not fit in a u32"))
+}
+
+fn add_usize(lhs: usize, rhs: usize, field: &str) -> Result<usize, String> {
+    lhs.checked_add(rhs)
+        .ok_or_else(|| format!("{field} ({lhs} + {rhs}) does not fit in a usize"))
+}
+
+fn mul_usize(lhs: usize, rhs: usize, field: &str) -> Result<usize, String> {
+    lhs.checked_mul(rhs)
+        .ok_or_else(|| format!("{field} ({lhs} * {rhs}) does not fit in a usize"))
+}
+
+fn add_u32(lhs: u32, rhs: u32, field: &str) -> Result<u32, String> {
+    lhs.checked_add(rhs)
+        .ok_or_else(|| format!("{field} ({lhs} + {rhs}) does not fit in a u32"))
+}
+
+/// Directory offsets live in the low 31 bits. The high bit marks a subdirectory entry, so an
+/// offset at or above `0x8000_0000` cannot be represented.
+fn subdirectory_offset(offset: u32) -> Result<u32, String> {
+    if offset & DIR_FLAG != 0 {
+        return Err(format!(
+            "resource directory offset {offset:#x} does not fit below the subdirectory flag"
+        ));
+    }
+    Ok(DIR_FLAG | offset)
+}
+
+/// A data-entry offset uses the same 31-bit field with the subdirectory flag clear.
+fn data_entry_offset(offset: u32) -> Result<u32, String> {
+    if offset & DIR_FLAG != 0 {
+        return Err(format!(
+            "resource data-entry offset {offset:#x} does not fit below the subdirectory flag"
+        ));
+    }
+    Ok(offset)
+}
+
 /// Builds the `RT_GROUP_ICON` (`GRPICONDIR`) resource payload referencing `RT_ICON` IDs `1..=N`.
-pub fn build_group_icon(entries: &[IcoEntry<'_>]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(6 + entries.len() * 14);
+pub fn build_group_icon(entries: &[IcoEntry<'_>]) -> Result<Vec<u8>, String> {
+    let count = fits_u16(entries.len(), "GRPICONDIR.idCount")?;
+    let mut out = Vec::new();
     push_u16(&mut out, 0);
     push_u16(&mut out, 1);
-    push_u16(&mut out, entries.len() as u16);
+    push_u16(&mut out, count);
     for (index, entry) in entries.iter().enumerate() {
         out.push(entry.width);
         out.push(entry.height);
@@ -200,10 +249,13 @@ pub fn build_group_icon(entries: &[IcoEntry<'_>]) -> Vec<u8> {
         out.push(0);
         push_u16(&mut out, entry.planes);
         push_u16(&mut out, entry.bit_count);
-        push_u32(&mut out, entry.data.len() as u32);
-        push_u16(&mut out, (index + 1) as u16);
+        push_u32(
+            &mut out,
+            fits_u32(entry.data.len(), "GRPICONDIRENTRY.dwBytesInRes")?,
+        );
+        push_u16(&mut out, fits_u16(index + 1, "GRPICONDIRENTRY.nID")?);
     }
-    out
+    Ok(out)
 }
 
 /// Builds the `RT_VERSION` (`VS_VERSION_INFO`) binary resource payload.
@@ -248,22 +300,43 @@ pub fn build_version_info(info: &VersionInfo<'_>) -> Result<Vec<u8>, String> {
 
     let mut out = Vec::new();
     write_version_node(&mut out, "VS_VERSION_INFO", 0, Some(&fixed), &mut |out| {
-        write_version_node(out, "StringFileInfo", 1, None, &mut |out| {
-            write_version_node(out, "040904b0", 1, None, &mut |out| {
-                for (index, (key, value)) in strings.iter().enumerate() {
-                    if index > 0 {
-                        align4(out);
-                    }
-                    write_version_string(out, key, value);
-                }
-            });
-        });
-        align4(out);
-        write_version_node(out, "VarFileInfo", 1, None, &mut |out| {
-            write_version_node(out, "Translation", 0, Some(&translation), &mut |_| {});
-        });
-    });
-    Ok(out)
+        write_version_children(out, &strings, &translation)
+    })
+    .map(|()| out)
+}
+
+fn write_version_children(
+    out: &mut Vec<u8>,
+    strings: &[(&str, &str)],
+    translation: &[u8],
+) -> Result<(), String> {
+    write_string_file_info(out, strings)?;
+    align4(out);
+    write_var_file_info(out, translation)
+}
+
+fn write_string_file_info(out: &mut Vec<u8>, strings: &[(&str, &str)]) -> Result<(), String> {
+    write_version_node(out, "StringFileInfo", 1, None, &mut |out| {
+        write_version_node(out, "040904b0", 1, None, &mut |out| {
+            write_string_table(out, strings)
+        })
+    })
+}
+
+fn write_string_table(out: &mut Vec<u8>, strings: &[(&str, &str)]) -> Result<(), String> {
+    for (index, (key, value)) in strings.iter().enumerate() {
+        if index > 0 {
+            align4(out);
+        }
+        write_version_string(out, key, value)?;
+    }
+    Ok(())
+}
+
+fn write_var_file_info(out: &mut Vec<u8>, translation: &[u8]) -> Result<(), String> {
+    write_version_node(out, "VarFileInfo", 1, None, &mut |out| {
+        write_version_node(out, "Translation", 0, Some(translation), &mut write_nothing)
+    })
 }
 
 /// Builds a deterministic Windows COFF object file containing `.rsrc` with the icon and version
@@ -274,14 +347,13 @@ pub fn build_rsrc_coff(
     info: &VersionInfo<'_>,
 ) -> Result<Vec<u8>, String> {
     let entries = parse_ico(ico_bytes)?;
-    let group_icon = build_group_icon(&entries);
+    let group_icon = build_group_icon(&entries)?;
     let version_blob = build_version_info(info)?;
 
-    let icon_items: Vec<(u16, &[u8])> = entries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| ((i + 1) as u16, e.data))
-        .collect();
+    let mut icon_items = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        icon_items.push((fits_u16(index + 1, "RT_ICON id")?, entry.data));
+    }
     let group_items = [(1_u16, group_icon.as_slice())];
     let version_items = [(1_u16, version_blob.as_slice())];
 
@@ -301,12 +373,25 @@ pub fn build_rsrc_coff(
         },
     ];
 
-    let (rsrc, reloc_offsets) = build_rsrc_section(&groups);
-    let rsrc_ptr = (COFF_HEADER_LEN + SECTION_HEADER_LEN) as u32;
-    let reloc_ptr = rsrc_ptr + rsrc.len() as u32;
-    let sym_ptr = reloc_ptr + (reloc_offsets.len() * RELOC_LEN) as u32;
+    let (rsrc, reloc_offsets) = build_rsrc_section(&groups)?;
+    // IMAGE_SECTION_HEADER.NumberOfRelocations is a u16. A count of 0xFFFF can be stored.
+    // Larger counts need the COFF extended relocation record, which this writer does not emit.
+    let reloc_count = u16::try_from(reloc_offsets.len()).map_err(|_| {
+        format!(
+            "COFF .rsrc needs {} relocations, which exceeds the u16 NumberOfRelocations field; extended relocation encoding is not used",
+            reloc_offsets.len()
+        )
+    })?;
+    let header_len = COFF_HEADER_LEN + SECTION_HEADER_LEN;
+    let rsrc_ptr = fits_u32(header_len, "COFF PointerToRawData")?;
+    let rsrc_size = fits_u32(rsrc.len(), "COFF SizeOfRawData")?;
+    let reloc_table = mul_usize(reloc_offsets.len(), RELOC_LEN, "COFF relocation table")?;
+    let reloc_bytes = fits_u32(reloc_table, "COFF relocation table")?;
+    let reloc_ptr = add_u32(rsrc_ptr, rsrc_size, "COFF PointerToRelocations")?;
+    let sym_ptr = add_u32(reloc_ptr, reloc_bytes, "COFF PointerToSymbolTable")?;
+    let obj_len = add_usize(sym_ptr as usize, 18 + 4, "COFF object size")?;
 
-    let mut obj = Vec::with_capacity(sym_ptr as usize + 18 + 4);
+    let mut obj = Vec::with_capacity(obj_len);
     // IMAGE_FILE_HEADER (20 bytes)
     push_u16(&mut obj, arch.machine());
     push_u16(&mut obj, 1); // NumberOfSections
@@ -320,11 +405,11 @@ pub fn build_rsrc_coff(
     obj.extend_from_slice(b".rsrc\0\0\0");
     push_u32(&mut obj, 0); // VirtualSize
     push_u32(&mut obj, 0); // VirtualAddress
-    push_u32(&mut obj, rsrc.len() as u32);
+    push_u32(&mut obj, rsrc_size);
     push_u32(&mut obj, rsrc_ptr);
     push_u32(&mut obj, reloc_ptr);
     push_u32(&mut obj, 0); // PointerToLinenumbers
-    push_u16(&mut obj, reloc_offsets.len() as u16);
+    push_u16(&mut obj, reloc_count);
     push_u16(&mut obj, 0); // NumberOfLinenumbers
     push_u32(&mut obj, IMAGE_SCN_RSRC);
 
@@ -357,54 +442,79 @@ struct ResourceGroup<'a> {
     items: &'a [(u16, &'a [u8])],
 }
 
-fn build_rsrc_section(groups: &[ResourceGroup<'_>]) -> (Vec<u8>, Vec<u32>) {
-    let total_items: usize = groups.iter().map(|group| group.items.len()).sum();
+fn build_rsrc_section(groups: &[ResourceGroup<'_>]) -> Result<(Vec<u8>, Vec<u32>), String> {
+    let total_items: usize = groups
+        .iter()
+        .map(|group| group.items.len())
+        .try_fold(0, add_counted)?;
 
-    let root_len = DIR_HEADER_LEN + groups.len() * DIR_ENTRY_LEN;
+    let type_entries = mul_usize(groups.len(), DIR_ENTRY_LEN, "resource type directory")?;
+    let root_len = add_usize(DIR_HEADER_LEN, type_entries, "resource type directory")?;
     let mut type_dir_offsets = Vec::with_capacity(groups.len());
     let mut cursor = root_len;
     for group in groups {
-        type_dir_offsets.push(cursor as u32);
-        cursor += DIR_HEADER_LEN + group.items.len() * DIR_ENTRY_LEN;
+        type_dir_offsets.push(fits_u32(cursor, "resource type directory offset")?);
+        let id_entries = mul_usize(group.items.len(), DIR_ENTRY_LEN, "resource id directory")?;
+        let dir_len = add_usize(DIR_HEADER_LEN, id_entries, "resource id directory")?;
+        cursor = add_usize(cursor, dir_len, "resource directory cursor")?;
     }
 
     let lang_dirs_start = cursor;
     let lang_dir_len = DIR_HEADER_LEN + DIR_ENTRY_LEN;
-    let data_entries_start = lang_dirs_start + total_items * lang_dir_len;
-    let payloads_start = data_entries_start + total_items * DATA_ENTRY_LEN;
+    let lang_bytes = mul_usize(total_items, lang_dir_len, "language directories")?;
+    let data_entries_start = add_usize(lang_dirs_start, lang_bytes, "language directories")?;
+    let data_bytes = mul_usize(total_items, DATA_ENTRY_LEN, "resource data entries")?;
+    let payloads_start = add_usize(data_entries_start, data_bytes, "resource data entries")?;
 
     let mut payload_offsets = Vec::with_capacity(total_items);
     let mut data_cursor = payloads_start;
     for group in groups {
         for (_, payload) in group.items {
-            payload_offsets.push(data_cursor as u32);
-            data_cursor = align4_len(data_cursor + payload.len());
+            payload_offsets.push(fits_u32(data_cursor, "resource payload offset")?);
+            let next = add_usize(data_cursor, payload.len(), "resource payload end")?;
+            data_cursor = align4_len(next)?;
         }
     }
 
     let mut rsrc = Vec::with_capacity(data_cursor);
     // Level 1 (Type) directory
-    push_dir_header(&mut rsrc, groups.len() as u16);
+    push_dir_header(&mut rsrc, fits_u16(groups.len(), "resource type count")?);
     for (group, &dir_offset) in groups.iter().zip(&type_dir_offsets) {
-        push_dir_entry(&mut rsrc, u32::from(group.type_id), DIR_FLAG | dir_offset);
+        push_dir_entry(
+            &mut rsrc,
+            u32::from(group.type_id),
+            subdirectory_offset(dir_offset)?,
+        );
     }
 
     // Level 2 (ID) directories
     let mut item_index = 0_usize;
     for group in groups {
-        push_dir_header(&mut rsrc, group.items.len() as u16);
+        push_dir_header(&mut rsrc, fits_u16(group.items.len(), "resource id count")?);
         for (item_id, _) in group.items {
-            let lang_offset = (lang_dirs_start + item_index * lang_dir_len) as u32;
-            push_dir_entry(&mut rsrc, u32::from(*item_id), DIR_FLAG | lang_offset);
-            item_index += 1;
+            let lang_index = mul_usize(item_index, lang_dir_len, "language directory offset")?;
+            let lang_at = add_usize(lang_dirs_start, lang_index, "language directory offset")?;
+            let lang_offset = fits_u32(lang_at, "language directory offset")?;
+            push_dir_entry(
+                &mut rsrc,
+                u32::from(*item_id),
+                subdirectory_offset(lang_offset)?,
+            );
+            item_index = add_usize(item_index, 1, "resource item index")?;
         }
     }
 
     // Level 3 (Language) directories
     for idx in 0..total_items {
         push_dir_header(&mut rsrc, 1);
-        let data_entry_offset = (data_entries_start + idx * DATA_ENTRY_LEN) as u32;
-        push_dir_entry(&mut rsrc, u32::from(LANG_EN_US), data_entry_offset);
+        let data_index = mul_usize(idx, DATA_ENTRY_LEN, "resource data-entry offset")?;
+        let data_at = add_usize(data_entries_start, data_index, "resource data-entry offset")?;
+        let entry_at = fits_u32(data_at, "resource data-entry offset")?;
+        push_dir_entry(
+            &mut rsrc,
+            u32::from(LANG_EN_US),
+            data_entry_offset(entry_at)?,
+        );
     }
 
     // IMAGE_RESOURCE_DATA_ENTRY records
@@ -412,12 +522,12 @@ fn build_rsrc_section(groups: &[ResourceGroup<'_>]) -> (Vec<u8>, Vec<u32>) {
     let mut idx = 0_usize;
     for group in groups {
         for (_, payload) in group.items {
-            reloc_offsets.push(rsrc.len() as u32);
+            reloc_offsets.push(fits_u32(rsrc.len(), "relocation offset")?);
             push_u32(&mut rsrc, payload_offsets[idx]); // OffsetToData (relocated via ADDR32NB)
-            push_u32(&mut rsrc, payload.len() as u32); // Size
+            push_u32(&mut rsrc, fits_u32(payload.len(), "resource payload size")?);
             push_u32(&mut rsrc, 0); // CodePage
             push_u32(&mut rsrc, 0); // Reserved
-            idx += 1;
+            idx = add_usize(idx, 1, "resource payload index")?;
         }
     }
 
@@ -429,7 +539,11 @@ fn build_rsrc_section(groups: &[ResourceGroup<'_>]) -> (Vec<u8>, Vec<u32>) {
         }
     }
 
-    (rsrc, reloc_offsets)
+    Ok((rsrc, reloc_offsets))
+}
+
+fn add_counted(total: usize, count: usize) -> Result<usize, String> {
+    add_usize(total, count, "resource item count")
 }
 
 fn push_dir_header(out: &mut Vec<u8>, id_entries: u16) {
@@ -446,16 +560,23 @@ fn push_dir_entry(out: &mut Vec<u8>, id: u32, offset: u32) {
     push_u32(out, offset);
 }
 
+// `children` is a trait object so every caller shares this one copy. A generic `impl FnMut`
+// would monomorphize a copy per closure, and coverage keeps only the best copy: a branch that
+// no single copy takes would stay uncovered even though the callers together take it.
 fn write_version_node(
     out: &mut Vec<u8>,
     key: &str,
     w_type: u16,
     binary_value: Option<&[u8]>,
-    children: &mut dyn FnMut(&mut Vec<u8>),
-) {
+    children: &mut dyn FnMut(&mut Vec<u8>) -> Result<(), String>,
+) -> Result<(), String> {
     let start = out.len();
     push_u16(out, 0); // wLength (patched below)
-    push_u16(out, binary_value.map_or(0, |v| v.len() as u16));
+    let value_len = match binary_value {
+        Some(value) => fits_u16(value.len(), "version node wValueLength")?,
+        None => 0,
+    };
+    push_u16(out, value_len);
     push_u16(out, w_type);
     push_utf16_nul(out, key);
     align4(out);
@@ -465,25 +586,33 @@ fn write_version_node(
     let before_children = out.len();
     align4(out);
     let aligned_before_children = out.len();
-    children(out);
+    children(out)?;
     if out.len() == aligned_before_children {
         out.truncate(before_children);
     }
-    let len = (out.len() - start) as u16;
+    let len = fits_u16(out.len() - start, "version node wLength")?;
     out[start..start + 2].copy_from_slice(&len.to_le_bytes());
+    Ok(())
 }
 
-fn write_version_string(out: &mut Vec<u8>, key: &str, value: &str) {
+fn write_nothing(_out: &mut Vec<u8>) -> Result<(), String> {
+    Ok(())
+}
+
+fn write_version_string(out: &mut Vec<u8>, key: &str, value: &str) -> Result<(), String> {
     let start = out.len();
     let utf16_units = value.encode_utf16().count() + 1;
+    // wValueLength is in UTF-16 code units including the terminating NUL.
+    let value_len = fits_u16(utf16_units, "version string wValueLength")?;
     push_u16(out, 0); // wLength (patched below)
-    push_u16(out, utf16_units as u16); // wValueLength is in UTF-16 code units including NUL
+    push_u16(out, value_len);
     push_u16(out, 1); // wType = text
     push_utf16_nul(out, key);
     align4(out);
     push_utf16_nul(out, value);
-    let len = (out.len() - start) as u16;
+    let len = fits_u16(out.len() - start, "version string wLength")?;
     out[start..start + 2].copy_from_slice(&len.to_le_bytes());
+    Ok(())
 }
 
 fn push_utf16_nul(out: &mut Vec<u8>, s: &str) {
@@ -499,8 +628,8 @@ fn align4(out: &mut Vec<u8>) {
     }
 }
 
-fn align4_len(len: usize) -> usize {
-    (len + 3) & !3
+fn align4_len(len: usize) -> Result<usize, String> {
+    Ok(add_usize(len, 3, "aligned resource offset")? & !3)
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> u16 {
@@ -722,7 +851,7 @@ mod tests {
             }
             assert_eq!(
                 found[&(u32::from(RT_GROUP_ICON), 1, u32::from(LANG_EN_US))],
-                build_group_icon(&entries)
+                build_group_icon(&entries).expect("group icon")
             );
             assert_eq!(
                 found[&(u32::from(RT_VERSION), 1, u32::from(LANG_EN_US))],
@@ -732,5 +861,129 @@ mod tests {
 
         assert!(build_rsrc_coff(CoffArch::X86_64, b"bad", &info).is_err());
         assert!(build_rsrc_coff(CoffArch::X86_64, REPO_ICO, &sample_version_info("bad")).is_err());
+    }
+
+    #[test]
+    fn group_icon_rejects_a_count_the_directory_cannot_store() {
+        let pixel = [0x11_u8];
+        let mut entries = Vec::with_capacity(65_536);
+        for _ in 0..65_536 {
+            entries.push(IcoEntry {
+                width: 1,
+                height: 1,
+                color_count: 0,
+                planes: 1,
+                bit_count: 32,
+                data: &pixel,
+            });
+        }
+        let err = build_group_icon(&entries).expect_err("65536 images do not fit in idCount");
+        assert!(err.contains("GRPICONDIR.idCount"), "{err}");
+        assert!(err.contains("65536"), "{err}");
+        assert!(err.contains("does not fit in a u16"), "{err}");
+    }
+
+    #[test]
+    fn version_resource_rejects_lengths_the_u16_header_cannot_store() {
+        let mut long_description = sample_version_info("0.1.0");
+        let description = "d".repeat(33_000);
+        long_description.file_description = &description;
+        let err = build_version_info(&long_description)
+            .expect_err("a 33000-character description overflows wLength");
+        assert!(err.contains("version string wLength"), "{err}");
+        assert!(err.contains("does not fit in a u16"), "{err}");
+
+        let mut wide = Vec::new();
+        let value = "v".repeat(70_000);
+        let err = write_version_string(&mut wide, "FileDescription", &value)
+            .expect_err("70000 UTF-16 units do not fit in wValueLength");
+        assert!(wide.is_empty(), "a rejected string is not emitted");
+        assert!(err.contains("version string wValueLength"), "{err}");
+
+        let blob = vec![0_u8; 70_000];
+        let err = write_version_node(
+            &mut Vec::new(),
+            "VS_VERSION_INFO",
+            0,
+            Some(&blob),
+            &mut write_nothing,
+        )
+        .expect_err("a 70000-byte binary value does not fit in wValueLength");
+        assert!(err.contains("version node wValueLength"), "{err}");
+
+        let err = write_version_node(&mut Vec::new(), "VS_VERSION_INFO", 1, None, &mut |out| {
+            out.resize(out.len() + 70_000, 0);
+            Ok(())
+        })
+        .expect_err("a node longer than 65535 bytes does not fit in wLength");
+        assert!(err.contains("version node wLength"), "{err}");
+    }
+
+    #[test]
+    fn coff_rejects_more_relocations_than_the_section_header_can_store() {
+        // 65535 icon images plus the group and version resources are 65537 relocations.
+        // NumberOfRelocations is a u16, so a wrapping writer would advertise 1.
+        let ico = synthetic_ico(65_535);
+        let err = build_rsrc_coff(CoffArch::X86_64, &ico, &sample_version_info("0.1.0"))
+            .expect_err("65537 relocations must fail the build");
+        assert!(err.contains("65537"), "{err}");
+        assert!(err.contains("NumberOfRelocations"), "{err}");
+        assert!(
+            err.contains("extended relocation encoding is not used"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn field_arithmetic_rejects_values_the_coff_fields_cannot_store() {
+        let err = add_usize(usize::MAX, 1, "resource offset").expect_err("usize add");
+        assert!(err.contains("resource offset"), "{err}");
+        assert!(err.contains("does not fit in a usize"), "{err}");
+
+        let err = mul_usize(usize::MAX, 2, "resource table").expect_err("usize mul");
+        assert!(err.contains("resource table"), "{err}");
+
+        let err = add_u32(u32::MAX, 1, "COFF PointerToRelocations").expect_err("u32 add");
+        assert!(err.contains("PointerToRelocations"), "{err}");
+        assert!(err.contains("does not fit in a u32"), "{err}");
+
+        let err = subdirectory_offset(DIR_FLAG).expect_err("high directory offset");
+        assert!(err.contains("subdirectory flag"), "{err}");
+        assert_eq!(
+            subdirectory_offset(16).expect("low directory offset"),
+            DIR_FLAG | 16
+        );
+
+        let err = data_entry_offset(DIR_FLAG).expect_err("high data-entry offset");
+        assert!(err.contains("data-entry offset"), "{err}");
+        assert_eq!(data_entry_offset(32).expect("low data-entry offset"), 32);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn fits_u32_rejects_a_length_past_the_field() {
+        let too_big = u32::MAX as usize + 1;
+        let err = fits_u32(too_big, "resource length").expect_err("u32 length");
+        assert!(err.contains("resource length"), "{err}");
+        assert!(err.contains("4294967296"), "{err}");
+        assert!(err.contains("does not fit in a u32"), "{err}");
+    }
+
+    fn synthetic_ico(count: u16) -> Vec<u8> {
+        let frames = usize::from(count);
+        let data_base = 6 + frames * 16;
+        let mut bytes = Vec::with_capacity(data_base + frames);
+        bytes.extend_from_slice(&0_u16.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&count.to_le_bytes());
+        for index in 0..frames {
+            bytes.extend_from_slice(&[1, 1, 0, 0]);
+            bytes.extend_from_slice(&1_u16.to_le_bytes());
+            bytes.extend_from_slice(&32_u16.to_le_bytes());
+            bytes.extend_from_slice(&1_u32.to_le_bytes());
+            bytes.extend_from_slice(&u32::try_from(data_base + index).unwrap().to_le_bytes());
+        }
+        bytes.resize(data_base + frames, 0xAB);
+        bytes
     }
 }
