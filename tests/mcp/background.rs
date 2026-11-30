@@ -906,7 +906,18 @@ fn waiting_in_preflight_occupies_slots_before_background_handles_are_returned() 
         "{done}"
     );
     assert!(server.finish().0.success());
-    assert_eq!(fleet.records().len(), before + 3, "{done}");
+    // Each admitted reply probes on its own. Those probes are not turns.
+    let turns = fleet
+        .records()
+        .iter()
+        .skip(before)
+        .filter(|record| {
+            record["args"]
+                .as_array()
+                .is_none_or(|args| args.iter().all(|arg| arg.as_str() != Some("--version")))
+        })
+        .count();
+    assert_eq!(turns, 3, "{:?}", fleet.records());
 }
 
 #[test]

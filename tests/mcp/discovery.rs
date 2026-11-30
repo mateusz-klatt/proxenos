@@ -444,10 +444,18 @@ fn discovery_waits_are_bounded_by_each_callers_deadline_and_cancellation() {
     let fleet = Fleet::new(&["agy"]);
     let ready = fleet.root.join("scan.ready");
     let release = fleet.root.join("scan.release");
+    // The grandchild ignores SIGTERM and holds the pipes, so D6 pays its full grace after the
+    // deadline. The stop marker is the deadline; the response has its own cleanup watchdog.
+    let descendant = fleet.root.join("held-descendant");
     version(
         &fleet,
         "agy",
-        json!({"ready": &ready, "wait_for": &release, "stdout": "1.2.3"}),
+        json!({
+            "stdout": "1.2.3",
+            "pipe_holding_descendant": &descendant,
+            "ready": &ready,
+            "wait_for": &release
+        }),
     );
     fleet.script("agy", json!([turn("recovered")]));
     let mut server = fleet.server("claude");
@@ -455,9 +463,9 @@ fn discovery_waits_are_bounded_by_each_callers_deadline_and_cancellation() {
     assert!(!ready.exists(), "tools/list started a version probe");
     assert!(fleet.records().is_empty());
 
-    // The probe stays held, so a response inside this bound is the call deadline, not the
-    // ten-second probe cap.
-    let bound = Instant::now() + Duration::from_secs(6);
+    // The probe stays held. Stopping starts at the call deadline. The response waits for D6
+    // cleanup, whose SIGTERM grace is 3 s, so that wait has its own watchdog.
+    let started = Instant::now();
     server.start_call(
         2,
         "antigravity",
@@ -468,9 +476,15 @@ fn discovery_waits_are_bounded_by_each_callers_deadline_and_cancellation() {
         assert!(Instant::now() < until, "the short call did not probe");
         std::thread::sleep(Duration::from_millis(10));
     }
+    server.wait_for_stderr("proxenos: supervisor stopping child");
+    let until_stop = started.elapsed();
+    assert!(
+        (Duration::from_millis(2_500)..Duration::from_millis(5_000)).contains(&until_stop),
+        "stop started at {until_stop:?}; expected the 3 s deadline, before D6's grace"
+    );
     let frame = server
-        .next_frame(bound)
-        .expect("the short call returns before the 10s probe cap");
+        .next_frame(Instant::now() + Duration::from_secs(15))
+        .expect("probe cleanup finished");
     assert_eq!(frame["id"], 2);
     let short: Value = serde_json::from_str(text(&frame)).unwrap();
     assert_observed_failure(&short, "timeout", "Version check exceeded its deadline");
