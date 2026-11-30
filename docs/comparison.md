@@ -184,6 +184,11 @@ medians of 3 samples taken after 60 s idle.
 | claude-delegator Codex server | 2 | 113.7 / 118.6 ms | 114.1 / 118.9 ms | 117.8 / 118.0 ms | 26.4 MiB | 57.9 MiB | 23.4 / 55.7 MiB |
 | claude-delegator Antigravity server | 2 | 240.4 / 249.9 ms | 240.7 / 250.1 ms | 253.2 / 253.4 ms | 26.4 MiB | 57.8 MiB | 23.5 / 55.5 MiB |
 
+Each row is one server process. A Proxenos process lists 13 tools for the six installed
+providers, without the client's own. A claude-delegator process is one bridge for one provider,
+with 2 tools, so the delegator design runs one such process per provider. The rows compare one
+process with one process and are not multiplied.
+
 On the same host, the v0.1.0 control's first `tools/list` p50 was 524.5 ms in this run and
 721 ms on 2026-11-27. Host state and installed CLI versions can vary between runs, so compare
 targets measured together. Dividing their medians by the v0.1.1 median gives ratios of about
