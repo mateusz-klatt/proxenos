@@ -1,0 +1,28 @@
+{
+  "text": "OK",
+  "stopReason": "end_turn",
+  "sessionId": "9b3408e7-947b-4abd-b653-c6744772c908",
+  "requestId": "0dbf5ae0-8694-41d2-8ea5-149e2fd3c686",
+  "cwd": "/tmp/claude-1000/-home-klattm-projects-proxenos/fcfe2963-f576-4244-bc52-27746fe744da/scratchpad/grokcheck",
+  "usage": {
+    "input_tokens": 11859,
+    "cache_read_input_tokens": 7040,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 31,
+    "reasoning_tokens": 30,
+    "total_tokens": 18930
+  },
+  "num_turns": 1,
+  "total_cost_usd": 0.054848,
+  "total_cost_usd_ticks": 548480000,
+  "modelUsage": {
+    "grok-4.7-build-fast": {
+      "inputTokens": 11859,
+      "outputTokens": 31,
+      "cacheReadInputTokens": 7040,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 1,
+      "costUSD": 0.054848
+    }
+  }
+}
