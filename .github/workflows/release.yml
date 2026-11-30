@@ -21,6 +21,7 @@ on:
       - 'rust-toolchain.toml'
       - 'build.rs'
       - 'src/winres.rs'
+      - 'src/embed_icons.rs'
       - 'assets/**'
   workflow_dispatch:
     inputs:
