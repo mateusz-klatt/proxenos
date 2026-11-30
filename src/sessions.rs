@@ -6,12 +6,12 @@
 //! never stored here.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use sha2::{Digest, Sha256};
 
 use crate::providers::{Provider, RememberedStart, Settings, is_valid_model};
 use crate::state;
@@ -66,6 +66,11 @@ pub enum SaveOutcome {
     Saved,
     Ambiguous,
     Unconfigured,
+    #[cfg(unix)]
+    DurabilityUnconfirmed {
+        ambiguous: bool,
+        message: String,
+    },
 }
 
 fn provider_dir_chain(state_dir: &Path, provider: &str) -> [PathBuf; 3] {
@@ -149,9 +154,8 @@ pub fn matches_persisted(disk: &RememberedStart, expected: &RememberedStart) -> 
 }
 
 /// Persists a confirmed start or an ambiguity tombstone (`entry == None`).
-/// Returns `SaveOutcome::Unconfigured` when no durable state directory is configured,
-/// `SaveOutcome::Ambiguous` when the durable record is ambiguous (including on a cross-restart
-/// conflict), or `SaveOutcome::Saved` when persisted cleanly.
+/// An I/O error means the replacement was not installed. On Unix a directory sync failure
+/// after replacement instead returns `SaveOutcome::DurabilityUnconfirmed`.
 pub fn save(
     provider: &Provider,
     thread_id: &str,
@@ -161,6 +165,10 @@ pub fn save(
         return Ok(SaveOutcome::Unconfigured);
     };
     let desired = entry.as_ref().map(stored_from).transpose()?;
+    let base = state_dir.parent().expect("state directory has a parent");
+    #[cfg(unix)]
+    let sync_through = session_sync_boundary(base)?;
+    fs::create_dir_all(base)?;
     let provider_dir = ensure_provider_dir(&state_dir, provider.name)?;
     let key = encode_thread_id(thread_id);
     let _lock = open_lock_file(&provider_dir.join(format!("{key}.lock")))?;
@@ -206,16 +214,11 @@ pub fn save(
             "session payload exceeds size limit",
         ));
     }
-    let staging = provider_dir.join(format!(".tmp-{}", Uuid::new_v4()));
-    let mut options = fs::OpenOptions::new();
-    options.create_new(true).write(true);
+    state::install_atomic(&target, &encoded, None)?;
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let _staging_guard = Staging(staging.clone());
-    let mut file = options.open(&staging)?;
-    file.write_all(&encoded)?;
-    drop(file);
-    fs::rename(&staging, &target)?;
+    if let Some(message) = session_durability_warning(&provider_dir, sync_through) {
+        return Ok(SaveOutcome::DurabilityUnconfirmed { ambiguous, message });
+    }
     Ok(if ambiguous {
         SaveOutcome::Ambiguous
     } else {
@@ -223,12 +226,61 @@ pub fn save(
     })
 }
 
-struct Staging(PathBuf);
-
-impl Drop for Staging {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+/// Include the parent of each missing base ancestor before any mkdir can make it visible.
+#[cfg(unix)]
+fn session_sync_boundary(mut directory: &Path) -> io::Result<&Path> {
+    while !directory.try_exists()? {
+        directory = directory.parent().expect("state base is an absolute path");
     }
+    Ok(directory)
+}
+
+#[cfg(unix)]
+fn session_durability_warning(provider_dir: &Path, sync_through: &Path) -> Option<String> {
+    // Always include the parents of private directories. A competing writer or an earlier
+    // failed save may have made them visible without flushing their entries.
+    let failures: Vec<_> = provider_dir
+        .ancestors()
+        .take_while(|dir| dir.starts_with(sync_through))
+        .filter_map(|dir| {
+            let error = sync_session_directory(dir).err()?;
+            let unsupported = [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS];
+            let description = if error
+                .raw_os_error()
+                .is_some_and(|code| unsupported.contains(&code))
+            {
+                "Directory sync is unsupported for"
+            } else {
+                "Could not sync directory"
+            };
+            Some(format!("{description} {} ({error}).", dir.display()))
+        })
+        .collect();
+    (!failures.is_empty()).then(|| {
+        format!(
+            "The session file was installed. Crash durability is unconfirmed. {}",
+            failures.join(" ")
+        )
+    })
+}
+
+#[cfg(unix)]
+fn sync_session_directory(dir: &Path) -> io::Result<()> {
+    let file = fs::File::open(dir)?;
+    #[cfg(feature = "test-tools")]
+    {
+        if std::env::var_os("PROXENOS_TEST_DIR_SYNC_TRACE").is_some() {
+            eprintln!("proxenos test directory sync: {}", dir.display());
+        }
+        if std::env::var_os("PROXENOS_TEST_DIR_SYNC_PATH").as_deref() == Some(dir.as_os_str()) {
+            let errno = std::env::var("PROXENOS_TEST_DIR_SYNC_ERRNO")
+                .expect("test directory sync errno is configured")
+                .parse()
+                .expect("test directory sync errno is an integer");
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+    }
+    file.sync_all()
 }
 
 fn verify_existing_dir(path: &Path) -> io::Result<()> {
@@ -246,22 +298,19 @@ fn verify_existing_dir(path: &Path) -> io::Result<()> {
 }
 
 fn ensure_provider_dir(state_dir: &Path, provider: &str) -> io::Result<PathBuf> {
-    let parent = state_dir.parent().expect("state directory has a parent");
-    fs::create_dir_all(parent)?;
     let chain = provider_dir_chain(state_dir, provider);
     for dir in &chain {
-        ensure_private_dir(dir)?;
+        #[cfg(all(unix, feature = "test-tools"))]
+        if std::env::var_os("PROXENOS_TEST_SESSION_RACE_DIR").as_deref() == Some(dir.as_os_str()) {
+            state::create_private_dir(dir)?;
+            eprintln!("proxenos test competing session mkdir: {}", dir.display());
+        }
+        // A concurrently created directory is usable only after the same privacy checks.
+        let _ = state::create_private_dir(dir);
+        verify_existing_dir(dir)?;
     }
     let [_, _, provider_dir] = chain;
     Ok(provider_dir)
-}
-
-fn ensure_private_dir(path: &Path) -> io::Result<()> {
-    let builder = &mut fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-    let _ = builder.create(path);
-    verify_existing_dir(path)
 }
 
 fn is_regular_file(meta: &fs::Metadata) -> bool {
@@ -398,76 +447,82 @@ fn validate(
     Err("session file contains unsupported or invalid settings")
 }
 
-/// Pure-Rust SHA-256 hex encoding so arbitrary untrusted thread IDs map safely to fixed-length,
+/// SHA-256 lowercase hex encoding so arbitrary untrusted thread IDs map safely to fixed-length,
 /// case-insensitive-filesystem-safe filenames without path separators or length overflows.
 fn encode_thread_id(thread_id: &str) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let input = thread_id.as_bytes();
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(input.len() + 72);
-    padded.extend_from_slice(input);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.as_chunks::<64>().0 {
-        let mut w = [0_u32; 64];
-        for (index, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[index] = u32::from_be_bytes(*word);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (slot, delta) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *slot = slot.wrapping_add(delta);
-        }
-    }
+    use std::fmt::Write;
+
     let mut hex = String::with_capacity(64);
-    for word in state {
-        use std::fmt::Write;
-        let _ = write!(hex, "{word:08x}");
+    for byte in Sha256::digest(thread_id.as_bytes()) {
+        let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_thread_id;
+
+    #[test]
+    fn encode_thread_id_matches_sha256_compatibility_vectors() {
+        let fixed_vectors = [
+            (
+                "",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                "abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                "thread-αβγ-日本語-🦀",
+                "2bb2c3afab11afb76befa3f970bd94ad0a5a55b52283602f2ec6051c487eafbc",
+            ),
+            (
+                "paper-crane",
+                "a5647388cdfcab6bbc8e90a7d46472ebd167c068defa24914868e0dd8198e8d9",
+            ),
+            (
+                "eeb3a731-d53a-4444-8a6a-4d9d89e76073",
+                "3cc308ff1050ae52863ad8ca87fb1ec9fbf09035a7a53d363ab7094a91d9ef59",
+            ),
+            (
+                "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+        ];
+        for (input, expected) in fixed_vectors {
+            assert_eq!(encode_thread_id(input), expected);
+        }
+
+        let padding_edges = [
+            (
+                55,
+                "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
+            ),
+            (
+                56,
+                "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a",
+            ),
+            (
+                63,
+                "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34",
+            ),
+            (
+                64,
+                "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+            ),
+            (
+                119,
+                "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb",
+            ),
+            (
+                120,
+                "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c",
+            ),
+        ];
+        for (len, expected) in padding_edges {
+            assert_eq!(encode_thread_id(&"a".repeat(len)), expected);
+        }
+    }
 }

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::common::Server;
-use crate::provider_support::{Fleet, call};
+use crate::provider_support::{Fleet, assert_observed_failure, call};
 
 const CODEX_FINISHED: &str = include_str!("../fixtures/codex/finished.jsonl");
 const CODEX_THREAD: &str = "eeb3a731-d53a-4444-8a6a-4d9d89e76073";
@@ -52,6 +52,27 @@ fn single_session_file(dir: &Path) -> PathBuf {
         dir.display()
     );
     files.pop().unwrap()
+}
+
+fn assert_no_staging_files(dir: &Path) {
+    let staging_left: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".proxenos.tmp.") || name.starts_with(".tmp-"))
+        .collect();
+    assert!(
+        staging_left.is_empty(),
+        "left staging files: {staging_left:?}"
+    );
+}
+
+#[cfg(unix)]
+fn session_sync_paths(stderr: &str) -> Vec<&Path> {
+    stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("proxenos test directory sync: "))
+        .map(Path::new)
+        .collect()
 }
 
 fn agy_store(fleet: &Fleet) -> PathBuf {
@@ -138,6 +159,7 @@ fn reply_after_server_restart_uses_persisted_file_and_stores_no_secrets() {
             0o600
         );
     }
+    assert_no_staging_files(&provider_dir);
 
     let raw = fs::read_to_string(&session_file).unwrap();
     for forbidden in [
@@ -277,6 +299,254 @@ fn reply_after_server_restart_uses_persisted_file_and_stores_no_secrets() {
     assert_eq!(refreshed_json["ambiguous"], false);
     assert_eq!(refreshed_json["settings"]["model"], "refreshed-model");
     assert!(refreshed_json["saved_at_epoch_s"].as_u64().unwrap() > 1);
+    assert_no_staging_files(&provider_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn durable_session_save_syncs_the_fresh_directory_chain() {
+    let fleet = Fleet::new(&["codex"]);
+    let provider_dir = sessions_root(&fleet.root).join("codex");
+    let chain: Vec<_> = provider_dir
+        .ancestors()
+        .take_while(|dir| *dir != fleet.root)
+        .collect();
+    assert!(chain.iter().all(|dir| !dir.exists()));
+    fleet.script("codex", json!([{"stdout": CODEX_FINISHED}]));
+
+    let mut command = fleet.command("claude");
+    command.env("PROXENOS_TEST_DIR_SYNC_TRACE", "1");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    let saved = call(
+        &mut server,
+        "codex",
+        json!({"prompt": "save on fresh state", "model": "saved-model"}),
+    );
+    assert_eq!(saved["observed"]["state"], "finished", "{saved}");
+    assert!(
+        saved["observed"]["session_save_failure"].is_null(),
+        "{saved}"
+    );
+    assert!(single_session_file(&provider_dir).is_file());
+    assert!(server.finish().0.success());
+
+    let expected: Vec<_> = chain.into_iter().chain([fleet.root.as_path()]).collect();
+    assert_eq!(session_sync_paths(&server.stderr()), expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn durable_session_save_syncs_the_parent_after_an_already_exists_race() {
+    let fleet = Fleet::new(&["codex"]);
+    let sessions = sessions_root(&fleet.root);
+    let provider_dir = sessions.join("codex");
+    fleet.script("codex", json!([{"stdout": CODEX_FINISHED}]));
+
+    let mut command = fleet.command("claude");
+    command
+        .env("PROXENOS_TEST_DIR_SYNC_TRACE", "1")
+        .env("PROXENOS_TEST_SESSION_RACE_DIR", &sessions);
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    let saved = call(
+        &mut server,
+        "codex",
+        json!({"prompt": "save with a competing directory creator", "model": "saved-model"}),
+    );
+    assert_eq!(saved["observed"]["state"], "finished", "{saved}");
+    assert!(
+        saved["observed"]["session_save_failure"].is_null(),
+        "{saved}"
+    );
+    assert!(single_session_file(&provider_dir).is_file());
+    assert!(server.finish().0.success());
+
+    let stderr = server.stderr();
+    assert!(
+        stderr.contains(&format!(
+            "proxenos test competing session mkdir: {}",
+            sessions.display()
+        )),
+        "{stderr}"
+    );
+    assert!(
+        session_sync_paths(&stderr).contains(&sessions.parent().unwrap()),
+        "missing sync for the parent of the concurrently created directory: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn durable_session_save_reports_unconfirmed_durability_and_keeps_the_installed_file() {
+    for (errno, sync_detail) in [
+        (libc::EINVAL, "Directory sync is unsupported"),
+        (libc::ENOTSUP, "Directory sync is unsupported"),
+        (libc::EOPNOTSUPP, "Directory sync is unsupported"),
+        (libc::ENOSYS, "Directory sync is unsupported"),
+        (libc::EIO, "Could not sync directory"),
+    ] {
+        let fleet = Fleet::new(&["codex"]);
+        let provider_dir = sessions_root(&fleet.root).join("codex");
+        fleet.script(
+            "codex",
+            json!([{"stdout": CODEX_FINISHED}, {"stdout": CODEX_FINISHED}]),
+        );
+
+        let mut command = fleet.command("claude");
+        command
+            .env("PROXENOS_TEST_DIR_SYNC_TRACE", "1")
+            .env("PROXENOS_TEST_DIR_SYNC_PATH", &provider_dir)
+            .env("PROXENOS_TEST_DIR_SYNC_ERRNO", errno.to_string());
+        let mut server = Server::start_command(command);
+        server.initialize("2025-11-25");
+        let saved = call(
+            &mut server,
+            "codex",
+            json!({"prompt": "save when directory sync fails", "model": "saved-model"}),
+        );
+        assert_eq!(saved["observed"]["state"], "finished", "{saved}");
+        assert!(saved["failure"].is_null(), "{saved}");
+        let failure = &saved["observed"]["session_save_failure"];
+        assert_eq!(failure["kind"], "durability_unconfirmed", "{saved}");
+        let message = failure["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("The session file was installed. Crash durability is unconfirmed."),
+            "{saved}"
+        );
+        assert!(message.contains(sync_detail), "{saved}");
+        assert!(
+            message.contains(&std::io::Error::from_raw_os_error(errno).to_string()),
+            "{saved}"
+        );
+        assert!(server.finish().0.success());
+        let stderr = server.stderr();
+        assert!(stderr.contains(message), "{stderr}");
+        assert_eq!(
+            session_sync_paths(&stderr).last().copied(),
+            Some(fleet.root.as_path()),
+            "directory sync must continue after a failure: {stderr}"
+        );
+
+        let installed: Value =
+            serde_json::from_slice(&fs::read(single_session_file(&provider_dir)).unwrap()).unwrap();
+        assert_eq!(installed["settings"]["model"], "saved-model");
+        assert_no_staging_files(&provider_dir);
+
+        let mut restarted = fleet.server("claude");
+        let reply = call(
+            &mut restarted,
+            "codex-reply",
+            json!({"thread_id": CODEX_THREAD, "prompt": "after restart"}),
+        );
+        assert_eq!(reply["observed"]["state"], "finished", "{reply}");
+        assert_eq!(
+            reply["observed"]["passed"]["model"], "saved-model",
+            "{reply}"
+        );
+        assert!(restarted.finish().0.success());
+    }
+}
+
+#[test]
+fn durable_session_save_does_not_install_a_file_when_staged_file_sync_fails() {
+    let fleet = Fleet::new(&["codex"]);
+    fleet.script("codex", json!([{"stdout": CODEX_FINISHED}]));
+
+    let mut command = fleet.command("claude");
+    command.env("PROXENOS_TEST_SESSION_FILE_SYNC_ERROR", "1");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    let saved = call(
+        &mut server,
+        "codex",
+        json!({"prompt": "save when file sync fails", "model": "saved-model"}),
+    );
+    assert_eq!(saved["observed"]["state"], "finished", "{saved}");
+    assert!(saved["failure"].is_null(), "{saved}");
+    let failure = &saved["observed"]["session_save_failure"];
+    assert_eq!(failure["kind"], "unknown", "{saved}");
+    let message = failure["message"].as_str().unwrap();
+    assert!(
+        message.contains("injected staged file sync error"),
+        "{saved}"
+    );
+    assert!(server.finish().0.success());
+    assert!(server.stderr().contains(message));
+
+    let provider_dir = sessions_root(&fleet.root).join("codex");
+    assert!(
+        !fs::read_dir(&provider_dir).unwrap().any(|entry| entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "json")),
+        "failed file sync installed a session file"
+    );
+    assert_no_staging_files(&provider_dir);
+
+    let mut restarted = fleet.server("claude");
+    let reply = call(
+        &mut restarted,
+        "codex-reply",
+        json!({"thread_id": CODEX_THREAD, "prompt": "after restart"}),
+    );
+    assert_observed_failure(&reply, "invalid_request", "no settings");
+    assert!(restarted.finish().0.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn durable_session_save_preserves_installed_ambiguity_when_directory_sync_fails() {
+    let fleet = Fleet::new(&["codex"]);
+    let provider_dir = sessions_root(&fleet.root).join("codex");
+    fleet.script(
+        "codex",
+        json!([{"stdout": CODEX_FINISHED}, {"stdout": CODEX_FINISHED}]),
+    );
+
+    let mut first = fleet.server("claude");
+    let saved = call(
+        &mut first,
+        "codex",
+        json!({"prompt": "first start", "model": "first-model"}),
+    );
+    assert!(
+        saved["observed"]["session_save_failure"].is_null(),
+        "{saved}"
+    );
+    assert!(first.finish().0.success());
+
+    let mut command = fleet.command("claude");
+    command
+        .env("PROXENOS_TEST_DIR_SYNC_PATH", &provider_dir)
+        .env("PROXENOS_TEST_DIR_SYNC_ERRNO", libc::EIO.to_string());
+    let mut second = Server::start_command(command);
+    second.initialize("2025-11-25");
+    let conflict = call(
+        &mut second,
+        "codex",
+        json!({"prompt": "conflicting start", "model": "second-model"}),
+    );
+    assert_eq!(conflict["observed"]["state"], "finished", "{conflict}");
+    assert_eq!(
+        conflict["observed"]["session_save_failure"]["kind"], "durability_unconfirmed",
+        "{conflict}"
+    );
+
+    let path = single_session_file(&provider_dir);
+    let tombstone: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(tombstone["ambiguous"], true, "{tombstone}");
+    let mut restarted = fleet.server("claude");
+    let reply_args = json!({"thread_id": CODEX_THREAD, "prompt": "after conflict"});
+    let refused = call(&mut restarted, "codex-reply", reply_args.clone());
+    assert_observed_failure(&refused, "invalid_request", "conflicting");
+    assert!(restarted.finish().0.success());
+
+    fs::remove_file(path).unwrap();
+    let still_refused = call(&mut second, "codex-reply", reply_args);
+    assert_observed_failure(&still_refused, "invalid_request", "conflicting");
+    assert!(second.finish().0.success());
 }
 
 #[test]
@@ -854,15 +1124,7 @@ fn corrupt_or_unreadable_session_file_fails_safely_and_executes_nothing() {
         json!({"prompt": "save fails cleanly", "model": "seed-model"}),
     );
     assert_eq!(saved_err_turn["observed"]["state"], "finished");
-    let staging_left: Vec<_> = fs::read_dir(&provider_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with(".tmp-"))
-        .collect();
-    assert!(
-        staging_left.is_empty(),
-        "left staging files: {staging_left:?}"
-    );
+    assert_no_staging_files(&provider_dir);
     server2.wait_for_stderr("could not save session settings");
 
     // Replacing the provider sessions directory with a regular file also fails save safely.

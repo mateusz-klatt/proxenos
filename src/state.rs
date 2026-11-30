@@ -379,6 +379,14 @@ fn ensure_one_private_dir(dir: &Path) -> io::Result<()> {
 /// On Unix, files Proxenos owns use mode `0600`; when `preserve_mode` is `Some(mode)`, that
 /// permission mode is applied instead to preserve an existing user file's permissions.
 pub fn write_atomic(path: &Path, content: &[u8], preserve_mode: Option<u32>) -> io::Result<()> {
+    install_atomic(path, content, preserve_mode)?;
+    #[cfg(unix)]
+    fs::File::open(path.parent().expect("atomic target has a parent directory"))?.sync_all()?;
+    Ok(())
+}
+
+/// Flushes the staged file and replaces the target. The caller handles directory durability.
+pub fn install_atomic(path: &Path, content: &[u8], preserve_mode: Option<u32>) -> io::Result<()> {
     let parent = path.parent().expect("atomic target has a parent directory");
     let temp = parent.join(format!(".proxenos.tmp.{}", Uuid::new_v4()));
     let mut options = fs::OpenOptions::new();
@@ -396,12 +404,13 @@ pub fn write_atomic(path: &Path, content: &[u8], preserve_mode: Option<u32>) -> 
             fs::set_permissions(&temp, fs::Permissions::from_mode(mode))?;
         }
         file.write_all(content)?;
+        #[cfg(feature = "test-tools")]
+        if std::env::var_os("PROXENOS_TEST_SESSION_FILE_SYNC_ERROR").is_some() {
+            return Err(io::Error::other("injected staged file sync error"));
+        }
         file.sync_all()?;
         drop(file);
-        fs::rename(&temp, path)?;
-        #[cfg(unix)]
-        fs::File::open(parent)?.sync_all()?;
-        Ok(())
+        fs::rename(&temp, path)
     };
     let result = write_and_rename();
     if result.is_err() {
