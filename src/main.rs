@@ -1,6 +1,7 @@
 //! Proxenos: MCP delegation between coding-agent CLIs.
 
 mod background;
+mod catalog;
 mod client;
 mod delegation;
 mod discovery;

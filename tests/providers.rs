@@ -47,6 +47,9 @@ fn both_pairs_and_shared_tools_are_listed_with_their_own_capabilities() {
     let fleet = Fleet::new(&["codex", "agy"]);
     let mut server = fleet.server("claude");
     let response = server.request(5, "tools/list", json!({}));
+    let repeated = server.request(6, "tools/list", json!({}));
+    assert_eq!(response["result"], repeated["result"]);
+    assert!(fleet.records().is_empty(), "listing must not invoke a CLI");
     let tools: Vec<_> = response["result"]["tools"]
         .as_array()
         .unwrap()
@@ -66,6 +69,28 @@ fn both_pairs_and_shared_tools_are_listed_with_their_own_capabilities() {
         provider_count += 1;
         assert_eq!(fields["thread_id"].is_object(), name.ends_with("-reply"));
         assert_eq!(fields["effort"].is_object(), name.starts_with("codex"));
+        assert_eq!(fields["model"]["type"], "string");
+        assert_eq!(fields["model"]["minLength"], 1);
+        assert!(fields["model"].get("enum").is_none());
+        assert!(fields["model"].get("default").is_none());
+        if name.starts_with("codex") {
+            assert_eq!(
+                fields["model"]["examples"],
+                json!(["gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol"])
+            );
+            assert_eq!(
+                fields["model"]["description"],
+                "Example model IDs include gpt-6-luna, gpt-6.2-astra, gpt-6.2-sol. The CLI may accept other IDs."
+            );
+            assert_eq!(
+                fields["effort"]["enum"],
+                json!(["low", "medium", "high", "xhigh", "max", "ultra"])
+            );
+            assert_eq!(
+                fields["effort"]["description"],
+                "Catalogue effort hints include gpt-6-luna (high, max), gpt-6.2-astra (medium, xhigh), gpt-6.2-sol (medium, xhigh). The CLI decides compatibility."
+            );
+        }
         assert!(fields["access"]["description"].as_str().unwrap().contains(
             if name.starts_with("codex") {
                 "sandbox"

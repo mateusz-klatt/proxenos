@@ -100,6 +100,18 @@ fn claude_tools_and_capabilities_are_listed_for_other_clients_and_hidden_from_cl
             props["effort"]["enum"],
             json!(["low", "medium", "high", "xhigh", "max"])
         );
+        assert_eq!(
+            props["effort"]["description"],
+            "Catalogue effort hints include claude-opus-5-5 (low, medium, high, xhigh, max), claude-sonnet-5-5 (low, medium, high, xhigh, max). The CLI decides compatibility."
+        );
+        assert_eq!(
+            props["model"]["examples"],
+            json!(["claude-opus-5-5", "claude-sonnet-5-5"])
+        );
+        assert_eq!(
+            props["model"]["description"],
+            "Example model IDs include claude-opus-5-5, claude-sonnet-5-5. The CLI may accept other IDs."
+        );
         let access_desc = props["access"]["description"].as_str().unwrap();
         assert!(access_desc.contains("bypassPermissions"), "{access_desc}");
         assert!(access_desc.contains("workspace trust"), "{access_desc}");
@@ -122,7 +134,6 @@ fn claude_tools_and_capabilities_are_listed_for_other_clients_and_hidden_from_cl
                     .unwrap()
                     .contains("keeps its starting mode")
             );
-            assert!(props["model"].get("description").is_none());
         }
     }
 }

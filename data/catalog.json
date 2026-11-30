@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "generated_at_epoch_s": 1796080994,
+  "providers": [
+    {"id": "antigravity", "models": [
+      {"id": "claude-opus-5-5-high"},
+      {"id": "claude-sonnet-5-5-high"},
+      {"id": "gemini-3.8-flash-medium"},
+      {"id": "gemini-4-argon-high"},
+      {"id": "gemini-4-carbon-high"},
+      {"id": "gemini-4-hydrogen-high"},
+      {"id": "gemini-4-hydrogen-xhigh"},
+      {"id": "gemini-4-neon-high"},
+      {"id": "gemini-4-neon-xhigh"}
+    ]},
+    {"id": "claude", "models": [
+      {"id": "claude-opus-5-5", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+      {"id": "claude-sonnet-5-5", "efforts": ["low", "medium", "high", "xhigh", "max"]}
+    ]},
+    {"id": "codex", "models": [
+      {"id": "gpt-6-luna", "efforts": ["high", "max"]},
+      {"id": "gpt-6.2-astra", "efforts": ["medium", "xhigh"]},
+      {"id": "gpt-6.2-sol", "efforts": ["medium", "xhigh"]}
+    ]},
+    {"id": "copilot", "models": [
+      {"id": "gpt-5.6-sol"}
+    ]},
+    {"id": "cursor", "models": [
+      {"id": "claude-opus-5-5-high"},
+      {"id": "composer-2.5"},
+      {"id": "gemini-4-neon-high"},
+      {"id": "gpt-5.6-sol-high"},
+      {"id": "grok-4.7-low-fast"}
+    ]},
+    {"id": "grok", "models": [
+      {"id": "grok-4.7"},
+      {"id": "grok-4.7-build-fast"}
+    ]},
+    {"id": "kimi", "models": [
+      {"id": "kimi-code/k3"}
+    ]}
+  ]
+}

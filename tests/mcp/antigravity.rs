@@ -72,17 +72,39 @@ fn start_and_reply_pass_the_model_workspace_permissions_and_new_guidance() {
     );
     let mut server = fleet.server("claude");
     let list = server.request(2, "tools/list", json!({}));
-    let start_schema = &list["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "antigravity")
-        .unwrap()["inputSchema"];
+    let schema = |name| {
+        &list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()["inputSchema"]
+    };
+    let start_schema = schema("antigravity");
+    let reply_schema = schema("antigravity-reply");
+    let start_model = &start_schema["properties"]["model"];
+    let reply_model = &reply_schema["properties"]["model"];
+    let model_hint = start_model["description"].as_str().unwrap();
+    assert!(model_hint.contains("gemini-4-hydrogen-xhigh"));
+    assert_eq!(
+        reply_model["description"],
+        format!(
+            "Required unless the start passed a model or the provider reported one that this server remembers. {model_hint}"
+        )
+    );
+    assert_eq!(reply_model["examples"], start_model["examples"]);
+    assert!(
+        !start_model["examples"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("fixture-model"))
+    );
     let access = start_schema["properties"]["access"]["description"]
         .as_str()
         .unwrap();
     assert!(access.contains("still write files"), "{access}");
     assert!(start_schema["properties"].get("effort").is_none());
+    assert!(reply_schema["properties"].get("effort").is_none());
     let unsupported = call(
         &mut server,
         "antigravity",
