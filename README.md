@@ -30,8 +30,9 @@ Read section 4 of the [architecture](docs/architecture.md) before relying on any
 
 ## Why Proxenos
 
-The `initialize` and memory figures compare Proxenos v0.1.0 with the claude-delegator 3.5.1
-Codex bridge on one Windows 11 x86-64 host. The `tools/list` and cleanup runs used the same host.
+The `initialize`, memory and cleanup figures come from Proxenos v0.1.0; `initialize` and memory
+are compared with the claude-delegator 3.5.1 Codex bridge. The `tools/list` figures come from
+v0.1.1. All runs used one Windows 11 x86-64 host.
 
 - One Proxenos server per client exposes tools for every provider CLI it finds, except the
   client's own. The claude-delegator design uses one Node process per provider.
@@ -41,9 +42,10 @@ Codex bridge on one Windows 11 x86-64 host. The `tools/list` and cleanup runs us
   [Initialization results](docs/comparison.md#initialize)
 - From process start through the first `tools/list` response, Proxenos v0.1.1 took 17.3 ms
   at p50, versus 114.1 ms for the Codex bridge and 524.5 ms for the v0.1.0 control in the same
-  run. [Windows v0.1.1 footprint results](docs/comparison.md#results-windows-2026-11-30-v011)
+  run. v0.1.1 no longer waits for each CLI's `--version` probe before listing; a provider's
+  first call runs it instead. [Windows v0.1.1 footprint results](docs/comparison.md#results-windows-2026-11-30-v011)
 - At p50 the Codex bridge had about 7× the working set (59.4 MiB versus 8.7 MiB) and 4.5× the
-  private memory (26.5 MiB versus 5.9 MiB) of Proxenos. [Memory measurements](docs/comparison.md#footprint)
+  private memory (26.5 MiB versus 5.9 MiB) of Proxenos v0.1.0. [Memory measurements](docs/comparison.md#footprint)
 - Background cancellation, closure of standard input, and forced server termination each left
   zero surviving descendants at 2 s and 10 s. A process can survive if the server dies before
   assigning it to the Windows job. [Cleanup results](docs/comparison.md#process-cleanup-proxenos-only)
