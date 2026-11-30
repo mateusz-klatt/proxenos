@@ -41,10 +41,10 @@ bridge on one Windows 11 x86-64 host. The cleanup scenarios exercised Proxenos o
   [Initialization results](docs/comparison.md#initialize)
 - In the footprint runs (21 sessions per target, real `PATH`, six provider CLIs installed),
   Proxenos's first `tools/list` was slower than the Codex bridge's. It took 721 ms versus
-  163 ms at p50 and 758 ms versus 224 ms at p95. The list waits for CLI discovery, and a fix
-  is in progress. [Footprint results](docs/comparison.md#footprint),
-  [tracking issue #57](https://github.com/mateusz-klatt/proxenos/issues/57),
-  [fix PR #61](https://github.com/mateusz-klatt/proxenos/pull/61)
+  163 ms at p50 and 758 ms versus 224 ms at p95. In v0.1.0 the list waited for CLI
+  discovery. v0.1.1 includes the fix ([#61](https://github.com/mateusz-klatt/proxenos/pull/61));
+  it has not been re-measured yet. [Footprint results](docs/comparison.md#footprint),
+  [tracking issue #57](https://github.com/mateusz-klatt/proxenos/issues/57)
 - At p50 the Codex bridge had about 7× the working set (59.4 MiB versus 8.7 MiB) and 4.5× the
   private memory (26.5 MiB versus 5.9 MiB) of Proxenos. [Memory measurements](docs/comparison.md#footprint)
 - Background cancellation, closure of standard input, and forced server termination each left
@@ -54,13 +54,13 @@ bridge on one Windows 11 x86-64 host. The cleanup scenarios exercised Proxenos o
 ## Install a release
 
 Download the archive for your system and [checksums.txt][checksums] into the same directory.
-[Proxenos v0.1.0 release](https://github.com/mateusz-klatt/proxenos/releases/tag/v0.1.0)
+[Proxenos v0.1.1 release](https://github.com/mateusz-klatt/proxenos/releases/tag/v0.1.1)
 
 | System | x86-64 (amd64) | ARM64 |
 | --- | --- | --- |
-| Linux | [proxenos_0.1.0_linux_amd64.tar.gz][linux-amd64] | [proxenos_0.1.0_linux_arm64.tar.gz][linux-arm64] |
-| macOS | [proxenos_0.1.0_darwin_amd64.tar.gz][macos-amd64] (Intel) | [proxenos_0.1.0_darwin_arm64.tar.gz][macos-arm64] (Apple silicon) |
-| Windows | [proxenos_0.1.0_windows_amd64.zip][windows-amd64] | [proxenos_0.1.0_windows_arm64.zip][windows-arm64] |
+| Linux | [proxenos_0.1.1_linux_amd64.tar.gz][linux-amd64] | [proxenos_0.1.1_linux_arm64.tar.gz][linux-arm64] |
+| macOS | [proxenos_0.1.1_darwin_amd64.tar.gz][macos-amd64] (Intel) | [proxenos_0.1.1_darwin_arm64.tar.gz][macos-arm64] (Apple silicon) |
+| Windows | [proxenos_0.1.1_windows_amd64.zip][windows-amd64] | [proxenos_0.1.1_windows_arm64.zip][windows-arm64] |
 
 From the download directory, check the archive with GNU `sha256sum` (`gsha256sum` with
 Homebrew Coreutils on macOS, or `sha256sum` in Git Bash on Windows). Confirm that your archive
@@ -75,7 +75,7 @@ attestations. Substitute the name of the archive you downloaded.
 [GitHub CLI verification](https://cli.github.com/manual/gh_attestation_verify)
 
 ```sh
-gh attestation verify proxenos_0.1.0_linux_amd64.tar.gz --repo mateusz-klatt/proxenos
+gh attestation verify proxenos_0.1.1_linux_amd64.tar.gz --repo mateusz-klatt/proxenos
 ```
 
 To also verify the signature on `checksums.txt`, download [checksums.txt.sigstore.json][bundle]
@@ -99,16 +99,16 @@ directory on your `PATH`. If you change `PATH`, open a new terminal before check
 proxenos --version
 ```
 
-It should print `proxenos 0.1.0`. Then [connect a client](#connect-a-client).
+It should print `proxenos 0.1.1`. Then [connect a client](#connect-a-client).
 
-[checksums]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/checksums.txt
-[bundle]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/checksums.txt.sigstore.json
-[linux-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/proxenos_0.1.0_linux_amd64.tar.gz
-[linux-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/proxenos_0.1.0_linux_arm64.tar.gz
-[macos-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/proxenos_0.1.0_darwin_amd64.tar.gz
-[macos-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/proxenos_0.1.0_darwin_arm64.tar.gz
-[windows-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/proxenos_0.1.0_windows_amd64.zip
-[windows-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/proxenos_0.1.0_windows_arm64.zip
+[checksums]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/checksums.txt
+[bundle]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/checksums.txt.sigstore.json
+[linux-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/proxenos_0.1.1_linux_amd64.tar.gz
+[linux-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/proxenos_0.1.1_linux_arm64.tar.gz
+[macos-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/proxenos_0.1.1_darwin_amd64.tar.gz
+[macos-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/proxenos_0.1.1_darwin_arm64.tar.gz
+[windows-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/proxenos_0.1.1_windows_amd64.zip
+[windows-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/proxenos_0.1.1_windows_arm64.zip
 
 ## Install from source
 
