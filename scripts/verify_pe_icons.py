@@ -3,6 +3,28 @@
 
 Release verification tool invoked in isolation (`python3 -I`) by
 `.github/workflows/release.yml` to check cross-built `proxenos.exe` binaries.
+
+Stricter than the inline checks it replaced
+------------------------------------------
+Compared to the two inline Python blocks previously in `release.yml`, this
+script deliberately rejects six additional malformed inputs:
+
+1. Optional-header magic values other than PE32 (`0x010B`) or PE32+ (`0x020B`),
+   such as `0x9999` (previously treated as PE32+).
+2. A `.rsrc` data-directory entry located outside the declared optional header
+   (`dd_off + 24 > opt_off + opt_size`).
+3. A declared resource span extending past the end of the file even when all
+   referenced bytes fit before EOF (`rptr + rel + length > len(data)`).
+4. A reference `.ico` with a nonzero header reserved field (`idReserved != 0`).
+5. A reference `.ico` with a non-icon header type (`idType != 1`).
+6. A zero-frame `.ico` (`idCount == 0`) even when paired with a zero-count
+   `GRPICONDIR`.
+
+The verified input is always Proxenos's own Rust-built executable linking the
+`.rsrc` object produced by `src/winres.rs` and `src/embed_icons.rs` from
+`assets/proxenos.ico` (6 frames, `idReserved == 0`, `idType == 1`, valid
+PE32/PE32+ headers, and bounded section spans), so these stricter checks
+cannot reject a valid release.
 """
 
 from __future__ import annotations
@@ -127,8 +149,12 @@ def verify_icon_group(
     if len(ico_bytes) < 6:
         raise IconVerificationError(f"{path}: ICO is truncated")
     ico_reserved, ico_type, ico_count = struct.unpack_from("<HHH", ico_bytes, 0)
-    if ico_reserved != 0 or ico_type != 1 or ico_count == 0:
-        raise IconVerificationError(f"{path}: ICO header is invalid or empty")
+    if ico_reserved != 0:
+        raise IconVerificationError(f"{path}: ICO idReserved is {ico_reserved}, expected 0")
+    if ico_type != 1:
+        raise IconVerificationError(f"{path}: ICO idType is {ico_type}, expected 1 (icon)")
+    if ico_count == 0:
+        raise IconVerificationError(f"{path}: ICO idCount is 0, expected at least 1 frame")
 
     group = resources.get((RT_GROUP_ICON, 1, LANG_EN_US))
     if group is None:

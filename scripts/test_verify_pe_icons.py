@@ -36,13 +36,19 @@ def _load_verifier():
 
 
 verify_pe_icons = _load_verifier()
-
-DIR_FLAG = verify_pe_icons.DIR_FLAG
-LANG_EN_US = verify_pe_icons.LANG_EN_US
-RT_GROUP_ICON = verify_pe_icons.RT_GROUP_ICON
-RT_ICON = verify_pe_icons.RT_ICON
-RT_VERSION = verify_pe_icons.RT_VERSION
 IconVerificationError = verify_pe_icons.IconVerificationError
+
+# Independent PE/COFF and Windows resource constants from the spec and matching
+# `src/winres.rs`. Never imported from `verify_pe_icons` so wrong constants in
+# the checker fail these tests.
+RT_ICON = 3
+RT_GROUP_ICON = 14
+RT_VERSION = 16
+LANG_EN_US = 0x0409
+DIR_FLAG = 0x8000_0000
+PE32_MAGIC = 0x010B
+PE32_PLUS_MAGIC = 0x020B
+VS_FFI_SIGNATURE = 0xFEEF_04BD
 
 
 @dataclass(frozen=True)
@@ -89,7 +95,7 @@ def build_group_icon(frames: list[tuple[int, int, int, int, int, bytes]]) -> byt
 
 
 def minimal_version_resource() -> bytes:
-    return struct.pack("<I", 0xFEEF_04BD) + "proxenos.exe\0".encode("utf-16le")
+    return struct.pack("<I", VS_FFI_SIGNATURE) + "proxenos.exe\0".encode("utf-16le")
 
 
 def build_rsrc_section(
@@ -185,7 +191,7 @@ def build_synthetic_pe(
     struct.pack_into("<I", dos, 0x3C, pe_offset)
 
     opt_size = 224 if pe32 else 240
-    magic = 0x010B if pe32 else 0x020B
+    magic = PE32_MAGIC if pe32 else PE32_PLUS_MAGIC
     num_sections = 1 if include_rsrc else 0
 
     coff = struct.pack(
@@ -253,6 +259,7 @@ def build_shared_fixtures(ico_bytes: bytes) -> list[FixtureCase]:
     frames = parse_ico_frames(ico_bytes)
     base_icons = [(idx + 1, LANG_EN_US, frame[5]) for idx, frame in enumerate(frames)]
     base_group = build_group_icon(frames)
+    last_idx = len(frames) - 1
 
     def mutated_group(mutate_fn) -> bytes:
         buf = bytearray(base_group)
@@ -393,6 +400,15 @@ def build_shared_fixtures(ico_bytes: bytes) -> list[FixtureCase]:
             expect_ok=False,
             expected_error=f"RT_GROUP_ICON is {len(base_group) + 1} bytes, expected {len(base_group)}",
         ),
+        FixtureCase(
+            name="bad_last_bWidth",
+            pe_bytes=_make_pe_from_parts(
+                base_icons,
+                mutated_group(lambda b: b.__setitem__(6 + last_idx * 14, 255)),
+            ),
+            expect_ok=False,
+            expected_error=f"GRPICONDIR entry {last_idx} bWidth 255 != ICO bWidth {frames[last_idx][0]}",
+        ),
     ]
     return cases
 
@@ -469,11 +485,13 @@ class VerifyPeIconsTests(unittest.TestCase):
         cls.base_group = build_group_icon(cls.frames)
 
     def test_accepts_valid_pe_and_shared_fixtures_reject_each_mutation(self) -> None:
+        self.assertEqual(self.frames[-1][:2], (0, 0))
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             manifest_path = write_shared_fixtures(tmp_dir)
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            self.assertGreaterEqual(len(manifest), 13)
+            self.assertGreaterEqual(len(manifest), 14)
+            self.assertIn("bad_last_bWidth", {entry["name"] for entry in manifest})
 
             for entry in manifest:
                 pe_path = tmp_dir / entry["file"]
@@ -485,19 +503,115 @@ class VerifyPeIconsTests(unittest.TestCase):
                             verify_pe_icons.verify_pe(pe_path, self.ico_bytes, check_version=True)
                         self.assertIn(entry["expected_error"], str(ctx.exception))
 
-    def test_accepts_last_256x256_zero_dimensions_and_rejects_mutation_on_nonzero_index(self) -> None:
-        self.assertEqual(self.frames[-1][0], 0)
-        self.assertEqual(self.frames[-1][1], 0)
-        last_idx = len(self.frames) - 1
-        bad_group = bytearray(self.base_group)
-        bad_group[6 + last_idx * 14] = 255
-        pe_bytes = _make_pe_from_parts(self.base_icons, bytes(bad_group))
+    def test_rejects_unexpected_optional_header_magic(self) -> None:
+        pe = bytearray(_make_pe_from_parts(self.base_icons, bytes(self.base_group)))
+        struct.pack_into("<H", pe, 0x40 + 24, 0x9999)
         with tempfile.TemporaryDirectory() as tmp:
-            pe_path = Path(tmp) / "last_entry_bad_width.exe"
-            pe_path.write_bytes(pe_bytes)
+            pe_path = Path(tmp) / "bad_magic.exe"
+            pe_path.write_bytes(bytes(pe))
             with self.assertRaises(IconVerificationError) as ctx:
                 verify_pe_icons.verify_pe(pe_path, self.ico_bytes)
-            self.assertIn(f"GRPICONDIR entry {last_idx} bWidth 255 != ICO bWidth 0", str(ctx.exception))
+            self.assertIn("unexpected PE optional header magic 0x9999", str(ctx.exception))
+
+    def test_rejects_resource_directory_outside_optional_header(self) -> None:
+        section_va = 0x1000
+        rsrc = build_rsrc_section(
+            [
+                (RT_ICON, sorted(self.base_icons, key=lambda item: item[0])),
+                (RT_GROUP_ICON, [(1, LANG_EN_US, bytes(self.base_group))]),
+                (RT_VERSION, [(1, LANG_EN_US, minimal_version_resource())]),
+            ],
+            section_va,
+        )
+        pe_offset = 0x40
+        opt_size = 16
+        opt_off = pe_offset + 24
+        dd_off = opt_off + 112
+        rsrc_ptr = dd_off + 24  # Place .rsrc after the out-of-bounds data directory entry.
+        image = bytearray(rsrc_ptr)
+        image[0:2] = b"MZ"
+        struct.pack_into("<I", image, 0x3C, pe_offset)
+        struct.pack_into(
+            "<4sHHIIIHH",
+            image,
+            pe_offset,
+            b"PE\x00\x00",
+            0x8664,
+            1,
+            0,
+            0,
+            0,
+            opt_size,
+            0x0022,
+        )
+        struct.pack_into("<H", image, opt_off, PE32_PLUS_MAGIC)
+        struct.pack_into("<II", image, dd_off + 16, section_va, len(rsrc))
+        struct.pack_into(
+            "<8sIIIIIIHHI",
+            image,
+            opt_off + opt_size,
+            b".rsrc\0\0\0",
+            len(rsrc),
+            section_va,
+            len(rsrc),
+            rsrc_ptr,
+            0,
+            0,
+            0,
+            0,
+            0x4000_0040,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pe_path = Path(tmp) / "rsrc_dd_outside_opt_header.exe"
+            pe_path.write_bytes(bytes(image) + rsrc)
+            with self.assertRaises(IconVerificationError) as ctx:
+                verify_pe_icons.verify_pe(pe_path, self.ico_bytes)
+            self.assertIn("truncated PE data directory", str(ctx.exception))
+
+    def test_rejects_resource_span_extending_one_byte_past_eof(self) -> None:
+        pe = bytearray(_make_pe_from_parts(self.base_icons, bytes(self.base_group)))
+        opt_off = 0x40 + 24
+        dd_off = opt_off + 112
+        sec_off = opt_off + 240
+        rsrc_size = struct.unpack_from("<I", pe, dd_off + 20)[0]
+        struct.pack_into("<I", pe, dd_off + 20, rsrc_size + 1)
+        struct.pack_into("<I", pe, sec_off + 8, rsrc_size + 1)
+        struct.pack_into("<I", pe, sec_off + 16, rsrc_size + 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            pe_path = Path(tmp) / "rsrc_one_byte_past_eof.exe"
+            pe_path.write_bytes(bytes(pe))
+            with self.assertRaises(IconVerificationError) as ctx:
+                verify_pe_icons.verify_pe(pe_path, self.ico_bytes)
+            self.assertIn("RVA 0x1000 out of raw section", str(ctx.exception))
+
+    def test_rejects_ico_with_nonzero_reserved_field(self) -> None:
+        bad_ico = struct.pack("<H", 1) + self.ico_bytes[2:]
+        with tempfile.TemporaryDirectory() as tmp:
+            pe_path = Path(tmp) / "valid.exe"
+            pe_path.write_bytes(_make_pe_from_parts(self.base_icons, bytes(self.base_group)))
+            with self.assertRaises(IconVerificationError) as ctx:
+                verify_pe_icons.verify_pe(pe_path, bad_ico)
+            self.assertIn("ICO idReserved is 1, expected 0", str(ctx.exception))
+
+    def test_rejects_ico_with_non_icon_type(self) -> None:
+        bad_ico = self.ico_bytes[:2] + struct.pack("<H", 2) + self.ico_bytes[4:]
+        with tempfile.TemporaryDirectory() as tmp:
+            pe_path = Path(tmp) / "valid.exe"
+            pe_path.write_bytes(_make_pe_from_parts(self.base_icons, bytes(self.base_group)))
+            with self.assertRaises(IconVerificationError) as ctx:
+                verify_pe_icons.verify_pe(pe_path, bad_ico)
+            self.assertIn("ICO idType is 2, expected 1 (icon)", str(ctx.exception))
+
+    def test_rejects_zero_frame_ico_with_zero_count_group(self) -> None:
+        empty_ico = struct.pack("<HHH", 0, 1, 0)
+        empty_group = struct.pack("<HHH", 0, 1, 0)
+        pe_bytes = _make_pe_from_parts([], empty_group)
+        with tempfile.TemporaryDirectory() as tmp:
+            pe_path = Path(tmp) / "zero_frames.exe"
+            pe_path.write_bytes(pe_bytes)
+            with self.assertRaises(IconVerificationError) as ctx:
+                verify_pe_icons.verify_pe(pe_path, empty_ico)
+            self.assertIn("ICO idCount is 0, expected at least 1 frame", str(ctx.exception))
 
     def test_checks_machine_version_and_sequential_icon_ids(self) -> None:
         pe_aarch64 = _make_pe_from_parts(self.base_icons, bytes(self.base_group), machine=0xAA64)
@@ -558,7 +672,7 @@ class VerifyPeIconsTests(unittest.TestCase):
                 [
                     (RT_ICON, sorted(self.base_icons, key=lambda item: item[0])),
                     (RT_GROUP_ICON, [(1, LANG_EN_US, bytes(self.base_group))]),
-                    (RT_VERSION, [(1, LANG_EN_US, struct.pack("<I", 0xFEEF_04BD))]),
+                    (RT_VERSION, [(1, LANG_EN_US, struct.pack("<I", VS_FFI_SIGNATURE))]),
                 ]
             )
             no_orig_path = tmp_dir / "no_orig.exe"
@@ -576,10 +690,6 @@ class VerifyPeIconsTests(unittest.TestCase):
             with self.assertRaises(IconVerificationError) as ctx:
                 verify_pe_icons.verify_pe(arm64_path, b"short")
             self.assertIn("ICO is truncated", str(ctx.exception))
-
-            with self.assertRaises(IconVerificationError) as ctx:
-                verify_pe_icons.verify_pe(arm64_path, struct.pack("<HHH", 0, 1, 0))
-            self.assertIn("ICO header is invalid or empty", str(ctx.exception))
 
     def test_cli_isolated_mode_accepts_valid_and_reports_specific_error_on_stderr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
