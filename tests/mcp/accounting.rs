@@ -44,6 +44,12 @@ fn accounting_reports_platform_method_caveats_memory_and_cpu() {
             assert!(caveats.contains("leave the process group"), "{caveats}");
             assert!(caveats.contains("double-counts"), "{caveats}");
             assert!(caveats.contains("4096"), "{caveats}");
+            assert!(caveats.contains("evicted"), "{caveats}");
+            assert!(
+                caveats
+                    .contains("4096-row cap can omit enough rss to miss a memory-limit crossing"),
+                "{caveats}"
+            );
         }
         #[cfg(target_os = "macos")]
         {
@@ -55,6 +61,12 @@ fn accounting_reports_platform_method_caveats_memory_and_cpu() {
             assert!(caveats.contains("leave the process group"), "{caveats}");
             assert!(caveats.contains("double-counts"), "{caveats}");
             assert!(caveats.contains("4096"), "{caveats}");
+            assert!(caveats.contains("evicted"), "{caveats}");
+            assert!(
+                caveats
+                    .contains("4096-row cap can omit enough rss to miss a memory-limit crossing"),
+                "{caveats}"
+            );
         }
         #[cfg(windows)]
         {
@@ -77,6 +89,38 @@ fn accounting_reports_platform_method_caveats_memory_and_cpu() {
             "{accounting}"
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_accounting_ignores_a_listed_pid_in_another_group() {
+    use crate::common::Server;
+
+    let fleet = Fleet::new(&["agy"]);
+    let mut step = turn("replacement ignored");
+    step["sleep_ms"] = json!(250);
+    fleet.script("agy", json!([step]));
+
+    let mut command = fleet.command("claude");
+    // The live test process is outside the stub's new session and process group.
+    command.env(
+        "PROXENOS_TEST_MACOS_SAMPLE_PID",
+        std::process::id().to_string(),
+    );
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    let result = call(
+        &mut server,
+        "antigravity",
+        json!({"prompt": "sample a replaced PID", "memory_limit_bytes": 1}),
+    );
+
+    assert_eq!(result["observed"]["state"], "finished", "{result}");
+    let accounting = &result["observed"]["accounting"];
+    assert!(accounting["samples"].as_u64().unwrap() > 1, "{accounting}");
+    assert_eq!(accounting["peak_memory_bytes"], Value::Null, "{accounting}");
+    assert_eq!(accounting["cpu_time_ms"], Value::Null, "{accounting}");
+    assert_eq!(accounting["memory_limit_exceeded"], false, "{accounting}");
 }
 
 #[test]
