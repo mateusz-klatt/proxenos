@@ -258,7 +258,7 @@ impl Registry {
     ) -> Result<(), Failure> {
         let exe = match self
             .discovery
-            .resolve(p.name, cancel, call_deadline, activity.clone())
+            .resolve(p, cancel, call_deadline, activity.clone())
             .await
         {
             Ok(exe) => exe,

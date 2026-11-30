@@ -1,4 +1,4 @@
-//! Cursor print mode emits one JSON object on a successful turn.
+//! Cursor documents one JSON object on a successful print-mode turn.
 use std::path::Path;
 
 use serde::Deserialize;
@@ -7,7 +7,7 @@ use super::{CommandLine, Failure, Provider, Report, Turn, is_canonical_uuid};
 use crate::envelope::FailureKind;
 use crate::supervise::Finished;
 
-pub(super) const SPEC: Provider = Provider {
+pub(crate) const SPEC: Provider = Provider {
     name: "cursor",
     cli: "cursor-agent",
     #[cfg(unix)]
@@ -19,7 +19,7 @@ pub(super) const SPEC: Provider = Provider {
     reply_settings: &["cwd", "access", "mode", "instructions"],
     access: &[(
         "full",
-        "Cursor receives --force to allow commands except those explicitly denied. Proxenos leaves workspace trust, MCP approval and sandbox settings to Cursor.",
+        "Proxenos passes --force to request unattended command execution subject to Cursor's deny rules. Cursor controls workspace trust, MCP approval and sandboxing. Read-only is unavailable.",
     )],
     fixed_instructions: false,
     reply_model: false,
@@ -34,14 +34,7 @@ pub(super) const SPEC: Provider = Provider {
 };
 
 fn prepare(turn: &mut Turn) -> Result<(), String> {
-    if turn
-        .thread_id
-        .as_deref()
-        .is_some_and(|id| !is_canonical_uuid(id))
-    {
-        return Err("Cursor thread_id must be a canonical session UUID.".into());
-    }
-    Ok(())
+    turn.require_session_uuid("Cursor")
 }
 
 fn argv(turn: &Turn, _output: &Path) -> CommandLine {
@@ -82,7 +75,7 @@ fn parse(run: &Finished, _output: &str, expected: Option<&str>) -> Report {
     if run.code != Some(0) {
         if run.code == Some(1)
             && run.stdout.total == 0
-            && run.stderr.total == run.stderr.bytes.len() as u64
+            && !run.stderr.truncated()
             && run.stderr.bytes.trim_ascii_end() == AUTH.as_bytes()
         {
             report.failure = Some(Failure::new(FailureKind::Authentication, AUTH));
@@ -90,9 +83,7 @@ fn parse(run: &Finished, _output: &str, expected: Option<&str>) -> Report {
         return report;
     }
     // Serde also permits a positional array when deserializing a struct. Cursor specifies an object.
-    if run.stdout.total != run.stdout.bytes.len() as u64
-        || !run.stdout.bytes.trim_ascii_start().starts_with(b"{")
-    {
+    if run.stdout.truncated() || !run.stdout.bytes.trim_ascii_start().starts_with(b"{") {
         return report;
     }
     let Ok(terminal) = serde_json::from_slice::<Terminal>(&run.stdout.bytes) else {

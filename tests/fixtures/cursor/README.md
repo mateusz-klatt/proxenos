@@ -1,7 +1,7 @@
 # Cursor CLI print mode
 
-The native evidence for the Cursor provider candidate is from Linux x86_64,
-using `cursor-agent` version `2026.11.22-e9042b2` on 2026-11-26.
+The native print-mode capture for the Cursor provider candidate is from Linux
+x86_64, using `cursor-agent` version `2026.11.22-e9042b2` on 2026-11-26.
 A successful native start and resume still need to be recorded.
 
 ## Authentication failure
@@ -39,12 +39,19 @@ resuming and omits the start model on reply. See the
 [Cursor JSON output reference](https://cursor.com/docs/cli/reference/output-format)
 and [Cursor parameter reference](https://cursor.com/docs/cli/reference/parameters).
 
-Only full access is available in the candidate. Local help describes
-`--force` as allowing commands subject to explicit denials. The adapter
-passes no workspace trust, sandbox override or MCP auto-approval flag.
-Help describes plan and ask modes as read-only. Their effective restrictions
-during print-mode execution still need measurement. See
-[Cursor headless CLI](https://cursor.com/docs/cli/headless).
+## Access and version checks
+
+Full access passes `--force` to request unattended command execution subject
+to Cursor's deny rules. Cursor controls workspace trust, MCP approval and
+sandboxing. The restrictions of `--mode ask` in print mode still need
+measurement. See the [Cursor CLI guide](https://cursor.com/docs/cli/using).
+
+On macOS, with the login keychain locked, `cursor-agent --version` failed
+and advised running `security unlock-keychain` before retrying. The text in
+`synthetic-locked-keychain-version.txt` reproduces the reported lines for
+the stub tests. The tests simulate exit status 1 and exercise output on
+both stdout and stderr. The exact native exit status and stream still need
+recording, along with the transition to a successful probe after unlock.
 
 ## Native acceptance after included quota returns
 
@@ -67,4 +74,8 @@ cannot read the first prompt or answer from a file.
    MCP server and stub. Record any difference from the documented shape
    before changing the parser. Keep the synthetic fixtures identified as such.
 
-A quota or authentication error leaves this acceptance check pending.
+A quota or authentication error leaves this acceptance check pending. Also
+measure workspace trust in a fresh workspace, exit statuses and output for
+native failures, model selection on starts and replies, and whether
+`--mode ask` denies writes and commands in print mode or only changes the agent's
+response.

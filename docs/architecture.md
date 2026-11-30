@@ -6,17 +6,17 @@ changes it. [ADR 001](adr/001-decisions-by-the-families-that-can-answer.md) says
 taken, and [votes.md](votes.md) records who proposed and who supported each one.
 
 **D13 milestone 2 is in progress.** `proxenos mcp --client <client>` serves the MCP layer of D4.
-Codex, Antigravity, Kimi, Claude Code, GitHub Copilot CLI and Grok Build run through the D6
-supervisor. They support D17 background delegations (`wait: false`, `await`,
-`cancel`, at most three concurrent delegations), D18 resource accounting and optional memory
-limits, and D19 persisted session settings. The shared `usage` MCP tool (D9) is implemented for
+Codex, Antigravity, Kimi, Claude Code, GitHub Copilot CLI, Grok Build and the Cursor Agent
+candidate run through the D6 supervisor. They support D17 background delegations (`wait: false`,
+`await`, `cancel`, at most three concurrent delegations), D18 resource accounting and optional
+memory limits, and D19 persisted session settings. The shared `usage` MCP tool (D9) is implemented for
 `codex` and `cursor` (no `proxenos usage` CLI subcommand or other providers yet). `proxenos
 integrate` (currently `claude-code` and `codex`) and `proxenos doctor` (D10) are implemented.
 `catalog` (D8, D13) and `expert` (D15: v0.1 ships no role texts) are not yet implemented.
-Behavioural tests install the crate’s stub in a private search path. Cursor Agent delegation and
-the full comparison with claude-delegator (beyond the `compare_init` initialization benchmark) are
-remaining work in this milestone; remaining client integrations, releases (workflows in D11) and
-the rollout to the four hosts are later D13 work.
+Behavioural tests install the crate’s stub in a private search path. Native validation for Cursor
+Agent and the full comparison with claude-delegator (beyond the `compare_init` initialization
+benchmark) are remaining work in this milestone. Remaining client integrations, releases
+(workflows in D11) and the rollout to the four hosts are later D13 work.
 
 ## 1. Terms
 
@@ -152,7 +152,7 @@ zero-exit version-probe output are decided as single fields):
 - When `reported.failure.kind` is `authentication`, both `reported.failure.message` and top-level
   `failure.message` (when `source` is `"reported"`) become the fixed sentence `"The provider
   reported that it is not signed in."`, any `reset_at` is removed, `reported.content` is omitted
-  (whenever a provider reports `reported.failure` across the six adapters, including Antigravity
+  (whenever a provider reports `reported.failure` across the seven adapters, including Antigravity
   `ERROR` records and `authentication`, it does not populate `reported.content`), the raw stderr
   fallback into `reported.diagnostic` is skipped, and `reported.diagnostic` becomes the unified
   provider-neutral sentence `"The provider CLI is not signed in. Its sign-in output was omitted
@@ -261,9 +261,11 @@ receive the cancellation result during the drain described in D4.
 The supervisor keeps the first 4 MiB from each stream and reads up to 4 MiB of the Codex
 final-message file. Output beyond the limit can include a terminal record that the parser cannot
 see. Answers and provider-controlled failure messages longer than 16 KiB have a UTF-8 excerpt and
-an archive path; a version-probe failure keeps only the executable and exit status in `observed`
-and places captured CLI text in `reported.diagnostic`. This step keeps the
-eight most recent long answers per server, up to 4 MiB apiece, in a separate temporary directory.
+an archive path. On a version-probe failure, `observed` includes the executable and exit status,
+and `reported.diagnostic` carries the captured CLI text subject to D2 redaction. When Cursor
+reports a locked macOS login keychain during the probe, the `launch` failure includes a fixed
+explanation that is also shown by `doctor`. This step keeps the eight most recent long answers per
+server, up to 4 MiB apiece, in a separate temporary directory.
 An orderly exit removes its files where permitted. An abrupt exit or a denied deletion can leave
 them behind. Unix directories use mode 0700 and answer files 0600. Windows inherits the user's
 temporary directory permissions. A caller inside another sandbox may only be able to read the
@@ -616,6 +618,18 @@ including servers from `~/.claude.json` and Claude Code plugins. An operator can
 `disabled_mcp_servers` in `~/.grok/config.toml` to reduce the servers Grok starts. Proxenos
 leaves the user's MCP configuration in place and cannot repair the startup race.
 
+For Cursor Agent, Proxenos invokes `cursor-agent --print --output-format json --force`, with
+`--model <model>` on starts that name one and `--resume=<uuid>` on replies. The guidance and
+prompt follow `--` as one argument. Proxenos accepts a single non-empty success result from a
+zero-exit process and requires a canonical session UUID. A reply must return the requested UUID
+before Proxenos accepts its content. A signed-out Linux capture establishes the authentication
+failure shape. Successful native starts and replies remain to be verified.
+
+Cursor offers only `access: full`. Proxenos passes `--force` to request unattended command
+execution subject to Cursor's deny rules. Cursor controls workspace trust, MCP approval and
+sandboxing. The restrictions of `--mode ask` in print mode remain unmeasured by Proxenos.
+The [Cursor fixture notes](../tests/fixtures/cursor/README.md) record the evidence and pending checks.
+
 Across the seven providers, `reported.model`, `reported.usage`, and `reported.session_cost_usd`
 (omitted on every provider except Claude when present) are populated as follows:
 
@@ -627,7 +641,7 @@ Across the seven providers, `reported.model`, `reported.usage`, and `reported.se
 | `kimi` | Never set (`null`). (`kimi 2.8.0` emits none in `stream-json`.) | Never set (`null`). (`kimi 2.8.0` emits none in `stream-json`.) |
 | `copilot` | On a completed turn: validated `data.model` from the final main `assistant.message`; otherwise `null`. | On a completed turn: `{"premium_requests": <number>}` when terminal `result.usage.premiumRequests` is a non-negative number; otherwise `null` (no token counters). |
 | `grok` | On a completed turn: sole valid key in `modelUsage` with `modelCalls > 0`; otherwise `null` (also when several models contributed). | On a completed turn, independently of `reported.model`: allowlisted per-invocation `u64` fields from `usage` (`input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`, `reasoning_tokens`, `total_tokens`), or `null` if none match. |
-| `cursor` | Not yet implemented as a delegation provider (D13 milestone 2 remaining work). | Not yet implemented for delegation (`usage` MCP tool reads subscription tier only; D9). |
+| `cursor` | Never set (`null`). | Never set for delegation (`null`). The separate `usage` MCP tool reads the subscription tier (D9). |
 
 ### D6. Children are supervised to the end
 

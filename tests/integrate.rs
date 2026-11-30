@@ -2466,6 +2466,13 @@ mod with_stubs {
             json!({"code": 1, "stderr": "broken binary"}).to_string(),
         )
         .unwrap();
+        install_stub(&bin_dir, "cursor-agent");
+        let locked_keychain = include_str!("fixtures/cursor/synthetic-locked-keychain-version.txt");
+        fs::write(
+            sb.root.join("cursor-agent.version"),
+            json!({"code": 1, "stdout": locked_keychain}).to_string(),
+        )
+        .unwrap();
 
         assert!(sb.run(&["integrate", "claude-code"]).status.success());
 
@@ -2485,6 +2492,17 @@ mod with_stubs {
             "warn",
             "{report}"
         );
+        let cursor = find_check(&report, "cli.cursor");
+        assert_eq!(cursor["status"], "fail", "{cursor}");
+        assert_eq!(cursor["details"]["cli"], "cursor-agent", "{cursor}");
+        assert!(cursor["details"]["path"].is_string(), "{cursor}");
+        let message = cursor["message"].as_str().unwrap();
+        assert!(message.contains("failed (exit code 1)"), "{cursor}");
+        assert!(
+            message.contains("macOS login keychain is locked"),
+            "{cursor}"
+        );
+        assert!(message.contains("security unlock-keychain"), "{cursor}");
     }
 
     #[test]

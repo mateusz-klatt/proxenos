@@ -69,21 +69,19 @@ pub async fn call(
     }
     let mut reports = Map::new();
     for source in request.providers {
-        let (name, cli, dirs) = match source {
-            Source::Codex => {
-                let spec = &crate::providers::CODEX;
-                (spec.name, spec.cli, spec.install_dirs)
-            }
-            Source::Cursor => {
-                #[cfg(unix)]
-                const DIRS: &[(&str, &str)] = &[("HOME", ".local/bin")];
-                #[cfg(windows)]
-                const DIRS: &[(&str, &str)] = &[];
-                ("cursor", "cursor-agent", DIRS)
-            }
+        let provider = match source {
+            Source::Codex => &crate::providers::CODEX,
+            Source::Cursor => &crate::providers::CURSOR,
         };
         let deadline = Instant::now() + READ_TIMEOUT;
-        let report = match discovery::locate_for_usage(cli, dirs, cancel, deadline).await {
+        let report = match discovery::locate_for_usage(
+            provider.cli,
+            provider.install_dirs,
+            cancel,
+            deadline,
+        )
+        .await
+        {
             Err(error) => {
                 let reason = match error.failure.kind {
                     crate::envelope::FailureKind::Cancellation => json!("cancelled"),
@@ -117,7 +115,7 @@ pub async fn call(
                 }
             }
         };
-        reports.insert(name.to_owned(), report);
+        reports.insert(provider.name.to_owned(), report);
     }
     ToolOutcome {
         is_error: false,

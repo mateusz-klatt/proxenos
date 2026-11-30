@@ -20,6 +20,7 @@ use crate::mcp::ToolSpec;
 use crate::supervise::Finished;
 
 pub(crate) use codex::SPEC as CODEX;
+pub(crate) use cursor::SPEC as CURSOR;
 
 pub const ALL: &[Provider] = &[
     codex::SPEC,
@@ -28,7 +29,7 @@ pub const ALL: &[Provider] = &[
     claude::SPEC,
     copilot::SPEC,
     grok::SPEC,
-    cursor::SPEC,
+    CURSOR,
 ];
 pub const DEFAULT_TIMEOUT_MS: u64 = 3_600_000;
 const MAX_MODEL_LEN: usize = 256;

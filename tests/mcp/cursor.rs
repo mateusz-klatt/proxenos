@@ -1,11 +1,15 @@
 use serde_json::{Value, json};
 
-use crate::provider_support::{Fleet, assert_observed_failure, assert_reported_failure, call};
+use crate::provider_support::{
+    AUTHENTICATION_FAILURE_MESSAGE, Fleet, assert_observed_failure, assert_reported_failure, call,
+};
 
 const START: &str = include_str!("../fixtures/cursor/synthetic-start.stdout.json");
 const REPLY: &str = include_str!("../fixtures/cursor/synthetic-reply.stdout.json");
 const LOGIN_OUT: &str = include_str!("../fixtures/cursor/captured-missing-login.stdout.txt");
 const LOGIN_ERR: &str = include_str!("../fixtures/cursor/captured-missing-login.stderr.txt");
+const LOCKED_KEYCHAIN: &str =
+    include_str!("../fixtures/cursor/synthetic-locked-keychain-version.txt");
 const SESSION: &str = "00000000-0000-4000-8000-000000000001";
 const OTHER: &str = "00000000-0000-4000-8000-000000000002";
 
@@ -36,6 +40,9 @@ fn start_and_explicit_reply_use_the_documented_json_shape_and_distinct_model_rul
         assert_eq!(result["reported"]["content"], answer);
         assert!(result["reported"]["model"].is_null());
         assert!(result["reported"]["usage"].is_null());
+        let access = result["observed"]["access_mechanism"].as_str().unwrap();
+        assert!(access.contains("--force"));
+        assert!(access.contains("Cursor controls workspace trust, MCP approval and sandboxing."));
     }
     assert_eq!(start["observed"]["passed"]["model"], "fixture-model");
     assert!(reply["observed"]["passed"].get("model").is_none());
@@ -94,6 +101,10 @@ fn schemas_and_validation_require_explicit_sessions_and_offer_only_full_access()
         let props = &tool["inputSchema"]["properties"];
         assert_eq!(props.get("model").is_some(), name == "cursor");
         assert_eq!(props["access"]["enum"], json!(["full"]));
+        let access = props["access"]["description"].as_str().unwrap();
+        assert!(access.contains("--force"));
+        assert!(access.contains("subject to Cursor's deny rules"));
+        assert!(access.contains("Read-only is unavailable."));
         assert!(props.get("effort").is_none());
     }
     for id in ["sample title", "00000000", "-1", "--continue"] {
@@ -102,7 +113,11 @@ fn schemas_and_validation_require_explicit_sessions_and_offer_only_full_access()
             "cursor-reply",
             json!({"prompt":"resume","thread_id":id,"cwd":fleet.root,"access":"full","mode":"advisory"}),
         );
-        assert_observed_failure(&value, "invalid_request", "canonical");
+        assert_observed_failure(
+            &value,
+            "invalid_request",
+            "Cursor thread_id must be a canonical session UUID.",
+        );
     }
     let model = call(
         &mut server,
@@ -116,12 +131,42 @@ fn schemas_and_validation_require_explicit_sessions_and_offer_only_full_access()
         json!({"prompt":"check","access":"read-only"}),
     );
     assert_observed_failure(&access, "invalid_request", "read-only");
+    assert!(fleet.records().is_empty(), "{:?}", fleet.records());
+}
+
+#[test]
+fn a_locked_keychain_fails_the_probe_and_the_next_call_retries() {
+    let fleet = Fleet::new(&["cursor-agent"]);
+    let version = fleet.root.join("cursor-agent.version");
+    std::fs::write(
+        &version,
+        json!({"code":1,"stderr":LOCKED_KEYCHAIN}).to_string(),
+    )
+    .unwrap();
+    fleet.script("cursor-agent", json!([{"stdout":START}]));
+    let mut server = fleet.server("codex");
+    let listed = server.request(10, "tools/list", json!({}));
     assert!(
-        fleet
-            .records()
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap()
             .iter()
-            .all(|r| r["args"] == json!(["--version"]))
+            .any(|t| t["name"] == "cursor")
     );
+    assert!(fleet.records().is_empty(), "{:?}", fleet.records());
+
+    let failure = call(&mut server, "cursor", json!({"prompt":"check"}));
+    assert_observed_failure(&failure, "launch", "macOS login keychain is locked");
+    assert_eq!(failure["reported"]["diagnostic"], LOCKED_KEYCHAIN.trim());
+    assert_eq!(fleet.records().len(), 1);
+    assert_eq!(fleet.records()[0]["args"], json!(["--version"]));
+    fleet.assert_steps_remaining("cursor-agent", 1);
+
+    std::fs::remove_file(version).unwrap();
+    let success = call(&mut server, "cursor", json!({"prompt":"retry"}));
+    assert_eq!(success["observed"]["state"], "finished", "{success}");
+    assert_eq!(success["reported"]["thread_id"], SESSION);
+    fleet.assert_steps_remaining("cursor-agent", 0);
 }
 
 #[test]
@@ -142,9 +187,17 @@ fn native_authentication_failure_is_reported_separately_from_process_status() {
         &auth,
         Some(("abnormal_exit", "exit code 1")),
         "authentication",
-        "Authentication required",
+        AUTHENTICATION_FAILURE_MESSAGE,
     );
-    assert_eq!(auth["reported"]["diagnostic"], LOGIN_ERR);
+    assert!(auth["reported"]["content"].is_null());
+    assert!(auth["reported"]["thread_id"].is_null());
+    let serialized = auth.to_string();
+    for raw in ["Authentication required", "agent login", "CURSOR_API_KEY"] {
+        assert!(
+            !serialized.contains(raw),
+            "login text {raw:?} leaked: {auth}"
+        );
+    }
     for code in [1, 1, 2] {
         let other = call(&mut server, "cursor", json!({"prompt":"check"}));
         assert_observed_failure(&other, "abnormal_exit", &format!("exit code {code}"));
