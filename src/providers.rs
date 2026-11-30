@@ -233,7 +233,7 @@ impl Provider {
             "mode": {"enum": ["advisory", "implementation"], "description": "An instruction to the provider. It cannot restrict writes or commands."},
             "access": {"enum": access, "description": mechanisms.join(" ")},
             "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 86400000},
-            "wait": {"type": "boolean", "default": true, "description": "Wait for the delegation to finish (default true). With false, an admitted delegation returns a process-local handle immediately."},
+            "wait": {"type": "boolean", "default": true, "description": "Wait for the delegation to finish (default true). With false, a background delegation returns a process-local handle after preflight."},
             "memory_limit_bytes": {"type": "integer", "minimum": 1, "description": "Optional memory limit in bytes (none by default). On Windows, the job refuses allocations above the limit and the CLI may fail or carry on. On Linux and macOS, the supervised process group is sampled periodically and crossing the threshold triggers a stop; sampling can miss brief peaks, short-lived children, or descendants that leave the group."},
             "coordination": {"type": "object", "properties": {"caller_agent_name": string}, "required": ["caller_agent_name"], "additionalProperties": false}
         });

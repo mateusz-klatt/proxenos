@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::common::{Server, WAIT, text};
-use crate::provider_support::{Fleet, WITHHELD_OBSERVED_FAILURE_MESSAGE, call, turn};
+use crate::provider_support::{
+    Fleet, WITHHELD_OBSERVED_FAILURE_MESSAGE, assert_observed_failure, call, turn,
+};
 
 fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
@@ -784,6 +786,127 @@ fn cancelled_or_expired_wait_false_request_does_not_spawn_background_delegation(
 
     drop(lock);
     assert!(server.finish().0.success());
+}
+
+#[test]
+fn cancellation_and_deadline_at_background_handoff_prevent_launch() {
+    for (mode, timeout_ms) in [("cancel", 60_000), ("deadline", 2_000)] {
+        let fleet = Fleet::new(&["agy"]);
+        fleet.script("agy", json!([turn("unexpected provider turn")]));
+        let mut command = fleet.command("claude");
+        command.env("PROXENOS_TEST_BACKGROUND_HANDOFF", mode);
+        let mut server = Server::start_command(command);
+        server.initialize("2025-11-25");
+        server.request(1, "tools/list", json!({}));
+        let before = fleet.records().len();
+
+        server.start_call(
+            2,
+            "antigravity",
+            json!({"prompt": "handoff", "wait": false, "timeout_ms": timeout_ms}),
+        );
+        server.wait_for_stderr("proxenos test background handoff: preflight complete");
+        if mode == "cancel" {
+            server.send(&json!({
+                "jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": {"requestId": 2}
+            }));
+            // The client connection stays open and rmcp suppresses the cancelled call's reply.
+            // The marker comes from the handoff's bounded check after cancellation reaches it.
+            server.wait_for_stderr(
+                "proxenos test background handoff: Starting the background delegation was cancelled.",
+            );
+            server.start_call(3, "test_echo", json!({"alive": true}));
+            let next = server.exact_next_frame();
+            assert_eq!(next["id"], 3, "{next}");
+            assert_eq!(text(&next), r#"{"alive":true}"#);
+        } else {
+            let reply = server.exact_next_frame();
+            assert_eq!(reply["id"], 2, "{reply}");
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            let timed: Value = serde_json::from_str(text(&reply)).unwrap();
+            assert_observed_failure(
+                &timed,
+                "timeout",
+                "Starting the background delegation exceeded the call's deadline.",
+            );
+            assert!(timed.get("handle").is_none(), "{timed}");
+        }
+
+        server.close_input();
+        let rest = server.frames_until_end();
+        assert!(rest.is_empty(), "{mode}: {rest:?}");
+        assert!(server.finish().0.success());
+        assert_eq!(fleet.records().len(), before, "{mode} launched a provider");
+    }
+}
+
+#[test]
+fn waiting_in_preflight_occupies_slots_before_background_handles_are_returned() {
+    let fleet = Fleet::new(&["codex"]);
+    let lock_path = seed_codex_session(&fleet);
+    let steps = [(); 3].map(|()| json!({"stdout": CODEX_FINISHED}));
+    fleet.script("codex", json!(steps));
+    let mut command = fleet.command("claude");
+    command.env("PROXENOS_TEST_SAVE_LOCK_MARKERS", "1");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    server.request(1, "tools/list", json!({}));
+    let before = fleet.records().len();
+    let session_lock = acquire_exclusive_lock(&lock_path);
+
+    for id in 10..13 {
+        server.start_call(
+            id,
+            "codex-reply",
+            json!({"thread_id": CODEX_THREAD, "prompt": "blocked reply", "wait": false}),
+        );
+    }
+    // One reply holds the key lock during the blocked session load. Two more are waiting for it.
+    server.wait_for_stderr_count("proxenos test session reply: waiting for key lock", 2);
+    server.start_call(
+        13,
+        "codex-reply",
+        json!({
+            "thread_id": CODEX_THREAD, "prompt": "fourth reply", "wait": false, "timeout_ms": 1_000
+        }),
+    );
+    let first = server.exact_next_frame();
+    assert_eq!(first["id"], 13, "{first}");
+    let busy: Value = serde_json::from_str(text(&first)).unwrap();
+    assert_observed_failure(&busy, "busy", "At most 3 delegations may run at once.");
+    assert_eq!(
+        fleet.records().len(),
+        before,
+        "preflight launched a provider"
+    );
+
+    drop(session_lock);
+    let mut reply_ids = Vec::new();
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let reply = server.exact_next_frame();
+        reply_ids.push(reply["id"].as_i64().unwrap());
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        let started: Value = serde_json::from_str(text(&reply)).unwrap();
+        assert_eq!(started["state"], "running", "{started}");
+        handles.push(started["handle"].as_str().unwrap().to_owned());
+    }
+    reply_ids.sort_unstable();
+    assert_eq!(reply_ids, [10, 11, 12]);
+    let (done, is_error) = raw_call(&mut server, 14, "await", json!({"handles": handles}));
+    assert!(!is_error, "{done}");
+    assert_eq!(done["satisfied"], true, "{done}");
+    assert!(
+        done["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["state"] == "finished"),
+        "{done}"
+    );
+    assert!(server.finish().0.success());
+    assert_eq!(fleet.records().len(), before + 3, "{done}");
 }
 
 #[test]

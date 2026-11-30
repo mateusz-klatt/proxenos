@@ -60,20 +60,35 @@ pub struct SlotGuard {
 }
 
 impl SlotGuard {
-    /// Transfers this admitted concurrency slot into a tracked background task.
+    /// Transfers this admitted slot to a background task while the request is still live.
     pub fn start(
         mut self,
         provider: &'static str,
-        cancel: CancellationToken,
+        background_cancel: CancellationToken,
         activity: Activity,
-    ) -> BackgroundTask {
-        let mut state = lock(&self.background.state);
+        request_cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<BackgroundTask, Failure> {
         let handle = Uuid::new_v4().to_string();
+        let mut state = lock(&self.background.state);
+        // Check after taking the lock so time spent waiting for it counts against the call.
+        if request_cancel.is_cancelled() {
+            return Err(Failure::new(
+                FailureKind::Cancellation,
+                "Starting the background delegation was cancelled.",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::new(
+                FailureKind::Timeout,
+                "Starting the background delegation exceeded the call's deadline.",
+            ));
+        }
         state.entries.insert(
             handle.clone(),
             Entry::Running {
                 provider,
-                cancel,
+                cancel: background_cancel,
                 cancel_requested: false,
             },
         );
@@ -87,7 +102,7 @@ impl SlotGuard {
         };
         self.transferred = true;
         task.background.notify();
-        task
+        Ok(task)
     }
 }
 
