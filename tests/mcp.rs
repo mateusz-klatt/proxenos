@@ -56,6 +56,7 @@ fn an_earlier_revision_is_served_after_initialize() {
                 "test_panic",
                 "test_run",
                 "test_wait",
+                "test_background_advance_time",
                 "await",
                 "cancel",
                 "usage"
@@ -65,6 +66,10 @@ fn an_earlier_revision_is_served_after_initialize() {
         let wait = &listed["result"]["tools"][4]["inputSchema"];
         assert_eq!(wait["additionalProperties"], false);
         assert_eq!(wait["required"], json!(["ms"]));
+
+        let clock = &listed["result"]["tools"][5]["inputSchema"];
+        assert_eq!(clock["additionalProperties"], false);
+        assert_eq!(clock["required"], json!(["ms"]));
 
         let echoed = server.call(2, "test_echo", json!({ "a": 1, "b": "two" }));
         assert_eq!(

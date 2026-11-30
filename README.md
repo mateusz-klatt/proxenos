@@ -151,6 +151,8 @@ new prompt and the `thread_id` returned by Codex.
 Calls wait for a result by default. Set `wait` to `false` to get a background handle, pass
 it in the `handles` list to `await`, or pass it as `handle` to `cancel`. An `await` call
 waits up to 20 seconds. If the task is still running, call `await` again on the same server.
+If `await` returns `expired`, the result body is gone. Its tombstone, while available, includes
+the terminal state and any provider thread ID. After a server restart, old handles return `unknown`.
 The [architecture](docs/architecture.md) describes results, provider permissions and session limits.
 
 ## Licence
