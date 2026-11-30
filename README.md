@@ -30,8 +30,8 @@ Read section 4 of the [architecture](docs/architecture.md) before relying on any
 
 ## Why Proxenos
 
-The timing and memory figures compare Proxenos v0.1.0 with the claude-delegator 3.5.1 Codex
-bridge on one Windows 11 x86-64 host. The cleanup scenarios exercised Proxenos on the same host.
+The `initialize` and memory figures compare Proxenos v0.1.0 with the claude-delegator 3.5.1
+Codex bridge on one Windows 11 x86-64 host. The `tools/list` and cleanup runs used the same host.
 
 - One Proxenos server per client exposes tools for every provider CLI it finds, except the
   client's own. The claude-delegator design uses one Node process per provider.
@@ -39,12 +39,9 @@ bridge on one Windows 11 x86-64 host. The cleanup scenarios exercised Proxenos o
 - Across 100 fresh starts per server, the MCP `initialize` response took 11.1 ms at p50
   versus 101.2 ms for the Codex bridge, about one ninth of the time.
   [Initialization results](docs/comparison.md#initialize)
-- In the footprint runs (21 sessions per target, real `PATH`, six provider CLIs installed),
-  Proxenos's first `tools/list` was slower than the Codex bridge's. It took 721 ms versus
-  163 ms at p50 and 758 ms versus 224 ms at p95. In v0.1.0 the list waited for CLI
-  discovery. v0.1.1 includes the fix ([#61](https://github.com/mateusz-klatt/proxenos/pull/61));
-  it has not been re-measured yet. [Footprint results](docs/comparison.md#footprint),
-  [tracking issue #57](https://github.com/mateusz-klatt/proxenos/issues/57)
+- From process start through the first `tools/list` response, Proxenos v0.1.1 took 17.3 ms
+  at p50, versus 114.1 ms for the Codex bridge and 524.5 ms for the v0.1.0 control in the same
+  run. [Windows v0.1.1 footprint results](docs/comparison.md#results-windows-2026-11-30-v011)
 - At p50 the Codex bridge had about 7× the working set (59.4 MiB versus 8.7 MiB) and 4.5× the
   private memory (26.5 MiB versus 5.9 MiB) of Proxenos. [Memory measurements](docs/comparison.md#footprint)
 - Background cancellation, closure of standard input, and forced server termination each left

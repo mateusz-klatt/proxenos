@@ -155,6 +155,40 @@ therefore pays the probe cost: on Windows an npm shim starts Node, which can tak
 milliseconds. A successful check is remembered for the process. A failed, timed-out, or
 cancelled check is not, so the next call runs it again.
 
+## Results: Windows, 2026-11-30, v0.1.1
+
+The Windows verifier used the same host and scripts as the previous footprint run, on
+Windows 11 Pro 10.0.26300 x86_64, from 22:30 to 22:45 UTC. The host was idle during the runs,
+with no Cargo activity on Windows or WSL. CPU load was about 18% before the run.
+
+The verifier ran 21 sessions per target (1 cold and 20 warm) with the real `PATH` and user
+profile. The six installed provider CLIs were `codex` 0.172.0, `agy` 1.5.20, `kimi` 2.8.1,
+`claude` 2.1.332, `copilot` 1.0.117 and `grok` 1.0.92. All targets completed 21 of 21 sessions,
+with one process per target. Timings start at process launch, so the first `tools/list` time
+includes `initialize`. The timing percentiles use the 20 warm runs. Idle memory values are
+medians of 3 samples taken after 60 s idle.
+
+| input | identity | SHA-256 |
+|---|---|---|
+| Proxenos | v0.1.1 release `proxenos.exe` | `853777c6e494048a64e62179c089a297d7b5453fe95d6f248e6798dfd77711ff` |
+| Proxenos control | v0.1.0 release `proxenos.exe` | `b798a30e83dca7c878631120142fb3d55a35430bb3e2d78f1462f4e309eba6bf` |
+| claude-delegator | 3.5.1 `server/codex/index.js` | `50118f6a298f1918f2eb5834622b4cdeec98b6df3ee8006d0f20c6cc0bb48610` |
+| claude-delegator | 3.5.1 `server/agy/index.js` | `8ae46fc9a23772e838bd1f457059d0d608cce3c66e7e670201c181f97ec1035a` |
+| claude-delegator | 3.5.1 `package.json` | `3feb4f57be7453a2afe9d3c94c95cff60679ed7d8299cd1ae05aa130ccf9d05a` |
+| Node | v26.12.1 | `1c63f1417e2e26d83ca9a9ec1d548524ab1305bc7209d90ebca56257ff0d84ed` |
+
+| target | tools | initialize p50 / p95 | first `tools/list` p50 / p95 | cold init / list | private p50 | working set p50 | idle 60 s private / working set |
+|---|---|---|---|---|---|---|---|
+| Proxenos 0.1.1 | 13 | 11.0 / 12.0 ms | 17.3 / 18.2 ms | 15.7 / 25.5 ms | 4.9 MiB | 8.3 MiB | 4.7 / 8.2 MiB |
+| Proxenos 0.1.0 (control) | 13 | 9.3 / 10.2 ms | 524.5 / 539.3 ms | 8.9 / 533.9 ms | 3.8 MiB | 8.4 MiB | 2.9 / 8.0 MiB |
+| claude-delegator Codex server | 2 | 113.7 / 118.6 ms | 114.1 / 118.9 ms | 117.8 / 118.0 ms | 26.4 MiB | 57.9 MiB | 23.4 / 55.7 MiB |
+| claude-delegator Antigravity server | 2 | 240.4 / 249.9 ms | 240.7 / 250.1 ms | 253.2 / 253.4 ms | 26.4 MiB | 57.8 MiB | 23.5 / 55.5 MiB |
+
+On the same host, the v0.1.0 control's first `tools/list` p50 was 524.5 ms in this run and
+721 ms on 2026-11-27. Host state and installed CLI versions can vary between runs, so compare
+targets measured together. Dividing their medians by the v0.1.1 median gives ratios of about
+30× for the v0.1.0 control and 6.6× for the Codex bridge.
+
 ### What these results do not measure
 
 Provider turns, result quality, token cost, steady-state throughput, or the cost of running
