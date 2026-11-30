@@ -1133,8 +1133,10 @@ not receive it. The build script reruns when `Cargo.toml` changes: Cargo does no
 to `description` or `license` as a change to the `CARGO_PKG_*` variables named by
 `rerun-if-env-changed`, so a manifest-only edit would otherwise leave the version resource stale.
 The writer rejects a count, length or offset that does not fit in its field, including more than
-65535 relocations. It does not emit the COFF extended relocation record, so an icon set that
-needs more relocations fails the build instead of being truncated. Each archive holds
+65535 relocations. It checks that count (one relocation per icon image, plus the group and version
+resources) and the COFF sizes before it allocates the `.rsrc` section. It does not emit the COFF
+extended relocation record, so an icon set that needs more relocations fails the build instead of
+being truncated. Each archive holds
 `proxenos` (or `proxenos.exe`), `LICENSE` and `NOTICE` with fixed
 `root:root` ownership and the commit timestamp. `.goreleaser.yaml` sets `release: disable: true` and
 defines no `signs:` block so a local `goreleaser release` with a personal token cannot create a
@@ -1226,8 +1228,10 @@ a non-empty `version` input runs:
   for arm64) on macOS and PE machine types on Windows, natively verify signatures (`codesign` and
   `spctl` against the pinned Developer ID on macOS; `signtool` and `Get-AuthenticodeSignature`
   against the pinned Certum thumbprint on Windows), check the Windows version strings, and require
-  the extracted executable's `GRPICONDIR` to name every frame of `assets/proxenos.ico` with matching
-  `RT_ICON` bytes. They run the native binary with `--version` and output the verified
+  the extracted executable's `GRPICONDIR` to name every frame of `assets/proxenos.ico` with the
+  same width, height, colour count, planes and bit count, a zero reserved byte, and matching
+  `RT_ICON` bytes. Windows selects a frame from that group metadata. They run the native binary
+  with `--version` and output the verified
   `checksums.txt` SHA-256. Both jobs must pass before publication runs.
 - **Checksum signing, provenance and draft release (`publish`, `ubuntu-latest`, `contents: write`,
   `id-token: write`, `attestations: write`, no Cargo, no `environment: release`)**: runs isolated
@@ -1311,6 +1315,12 @@ Proxenos never updates itself.
 
 What this cannot do:
 
+- The Windows `GRPICONDIR` check compares each entry's width, height, colour count, planes, bit
+  count and reserved byte, plus the image bytes, with `assets/proxenos.ico`. It does not ask
+  Windows to paint the icon, and it cannot see a byte changed after the job has read the
+  executable. The COFF writer refuses more than 65535 relocations before allocating `.rsrc` and
+  cannot emit an extended relocation record, so an icon set that needs one fails the build. An
+  icon set that fits in those fields is still written in full: the check is not a memory budget.
 - The macOS binary is a bare Mach-O command-line executable, not an `.app` bundle: Finder shows
   the default Unix executable icon rather than a custom Proxenos icon (custom `com.apple.ResourceFork`
   extended attributes cannot travel inside D11's strict `ustar` tarballs and interfere with

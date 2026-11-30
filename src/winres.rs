@@ -9,7 +9,11 @@
 //! Also compiled under `#[cfg(test)]` in the crate so every line is covered and verified on every
 //! platform. Counts, lengths and offsets that do not fit in their COFF or version-info fields are
 //! errors. The writer does not emit COFF extended relocations: more than 65535 relocations fail
-//! the build instead of being truncated.
+//! the build instead of being truncated. The relocation count (one per icon image, plus the group
+//! and version resources) and the COFF sizes are checked before the `.rsrc` section buffer is
+//! allocated, so a directory that reuses one image cannot reserve image×count bytes before that
+//! error is reported. An icon set that fits in those fields is still written in full: this is not
+//! a memory budget, and the writer cannot emit an extended relocation record for a larger set.
 
 /// Windows resource type for an individual icon image (`RT_ICON`).
 pub const RT_ICON: u16 = 3;
@@ -339,6 +343,116 @@ fn write_var_file_info(out: &mut Vec<u8>, translation: &[u8]) -> Result<(), Stri
     })
 }
 
+/// One relocation per icon image, plus the group icon and the version resource.
+///
+/// `IMAGE_SECTION_HEADER.NumberOfRelocations` is a `u16`. A count of 65535 can be stored. This
+/// writer does not emit the COFF extended relocation record, so a larger count fails the build
+/// instead of being truncated.
+fn relocation_limit(icon_count: usize) -> Result<u16, String> {
+    let total = add_usize(icon_count, 2, "COFF relocation count")?;
+    u16::try_from(total).map_err(|_| {
+        format!(
+            "COFF .rsrc needs {total} relocations, which exceeds the u16 NumberOfRelocations field; extended relocation encoding is not used"
+        )
+    })
+}
+
+#[derive(Debug)]
+struct CoffLocations {
+    rsrc_ptr: u32,
+    rsrc_size: u32,
+    reloc_ptr: u32,
+    sym_ptr: u32,
+    obj_len: usize,
+}
+
+/// COFF pointers for a section of `rsrc_len` bytes and `reloc_count` relocations.
+///
+/// This is arithmetic only. It does not allocate the section whose size it checks.
+fn coff_locations(rsrc_len: usize, reloc_count: u16) -> Result<CoffLocations, String> {
+    let header_len = COFF_HEADER_LEN + SECTION_HEADER_LEN;
+    let rsrc_ptr = fits_u32(header_len, "COFF PointerToRawData")?;
+    let rsrc_size = fits_u32(rsrc_len, "COFF SizeOfRawData")?;
+    let reloc_table = mul_usize(usize::from(reloc_count), RELOC_LEN, "COFF relocation table")?;
+    let reloc_bytes = fits_u32(reloc_table, "COFF relocation table")?;
+    let reloc_ptr = add_u32(rsrc_ptr, rsrc_size, "COFF PointerToRelocations")?;
+    let sym_ptr = add_u32(reloc_ptr, reloc_bytes, "COFF PointerToSymbolTable")?;
+    let obj_len = add_usize(sym_ptr as usize, 18 + 4, "COFF object size")?;
+    Ok(CoffLocations {
+        rsrc_ptr,
+        rsrc_size,
+        reloc_ptr,
+        sym_ptr,
+        obj_len,
+    })
+}
+
+/// Relocation count, resource layout and COFF pointers for `entries`.
+///
+/// Owns the group and version payloads. Does not allocate the `.rsrc` section buffer: a directory
+/// whose images are one shared slice still fails here on the relocation count or a COFF size,
+/// before `image × count` bytes are reserved.
+#[derive(Debug)]
+struct IconCoffPlan {
+    reloc_count: u16,
+    group_icon: Vec<u8>,
+    version_blob: Vec<u8>,
+    layout: RsrcLayout,
+    locations: CoffLocations,
+}
+
+fn plan_icon_coff(
+    entries: &[IcoEntry<'_>],
+    info: &VersionInfo<'_>,
+) -> Result<IconCoffPlan, String> {
+    let reloc_count = relocation_limit(entries.len())?;
+    let group_icon = build_group_icon(entries)?;
+    let version_blob = build_version_info(info)?;
+    let icon_items = icon_resource_items(entries)?;
+    let group_items = [(1_u16, group_icon.as_slice())];
+    let version_items = [(1_u16, version_blob.as_slice())];
+    let groups = resource_groups(&icon_items, &group_items, &version_items);
+    let layout = layout_rsrc_section(&groups)?;
+    let locations = coff_locations(layout.rsrc_len, reloc_count)?;
+    Ok(IconCoffPlan {
+        reloc_count,
+        group_icon,
+        version_blob,
+        layout,
+        locations,
+    })
+}
+
+fn icon_resource_items<'a>(entries: &'a [IcoEntry<'a>]) -> Result<Vec<(u16, &'a [u8])>, String> {
+    let mut icon_items = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        icon_items.push((fits_u16(index + 1, "RT_ICON id")?, entry.data));
+    }
+    Ok(icon_items)
+}
+
+fn resource_groups<'a>(
+    icon_items: &'a [(u16, &'a [u8])],
+    group_items: &'a [(u16, &'a [u8])],
+    version_items: &'a [(u16, &'a [u8])],
+) -> [ResourceGroup<'a>; 3] {
+    // Resource types MUST appear in ascending numeric order per the PE/COFF specification.
+    [
+        ResourceGroup {
+            type_id: RT_ICON,
+            items: icon_items,
+        },
+        ResourceGroup {
+            type_id: RT_GROUP_ICON,
+            items: group_items,
+        },
+        ResourceGroup {
+            type_id: RT_VERSION,
+            items: version_items,
+        },
+    ]
+}
+
 /// Builds a deterministic Windows COFF object file containing `.rsrc` with the icon and version
 /// resources.
 pub fn build_rsrc_coff(
@@ -347,49 +461,19 @@ pub fn build_rsrc_coff(
     info: &VersionInfo<'_>,
 ) -> Result<Vec<u8>, String> {
     let entries = parse_ico(ico_bytes)?;
-    let group_icon = build_group_icon(&entries)?;
-    let version_blob = build_version_info(info)?;
-
-    let mut icon_items = Vec::with_capacity(entries.len());
-    for (index, entry) in entries.iter().enumerate() {
-        icon_items.push((fits_u16(index + 1, "RT_ICON id")?, entry.data));
-    }
-    let group_items = [(1_u16, group_icon.as_slice())];
-    let version_items = [(1_u16, version_blob.as_slice())];
-
-    // Resource types MUST appear in ascending numeric order per the PE/COFF specification.
-    let groups = [
-        ResourceGroup {
-            type_id: RT_ICON,
-            items: &icon_items,
-        },
-        ResourceGroup {
-            type_id: RT_GROUP_ICON,
-            items: &group_items,
-        },
-        ResourceGroup {
-            type_id: RT_VERSION,
-            items: &version_items,
-        },
-    ];
-
-    let (rsrc, reloc_offsets) = build_rsrc_section(&groups)?;
-    // IMAGE_SECTION_HEADER.NumberOfRelocations is a u16. A count of 0xFFFF can be stored.
-    // Larger counts need the COFF extended relocation record, which this writer does not emit.
-    let reloc_count = u16::try_from(reloc_offsets.len()).map_err(|_| {
-        format!(
-            "COFF .rsrc needs {} relocations, which exceeds the u16 NumberOfRelocations field; extended relocation encoding is not used",
-            reloc_offsets.len()
-        )
-    })?;
-    let header_len = COFF_HEADER_LEN + SECTION_HEADER_LEN;
-    let rsrc_ptr = fits_u32(header_len, "COFF PointerToRawData")?;
-    let rsrc_size = fits_u32(rsrc.len(), "COFF SizeOfRawData")?;
-    let reloc_table = mul_usize(reloc_offsets.len(), RELOC_LEN, "COFF relocation table")?;
-    let reloc_bytes = fits_u32(reloc_table, "COFF relocation table")?;
-    let reloc_ptr = add_u32(rsrc_ptr, rsrc_size, "COFF PointerToRelocations")?;
-    let sym_ptr = add_u32(reloc_ptr, reloc_bytes, "COFF PointerToSymbolTable")?;
-    let obj_len = add_usize(sym_ptr as usize, 18 + 4, "COFF object size")?;
+    let plan = plan_icon_coff(&entries, info)?;
+    let icon_items = icon_resource_items(&entries)?;
+    let group_items = [(1_u16, plan.group_icon.as_slice())];
+    let version_items = [(1_u16, plan.version_blob.as_slice())];
+    let groups = resource_groups(&icon_items, &group_items, &version_items);
+    let (rsrc, reloc_offsets) = fill_rsrc_section(&groups, &plan.layout)?;
+    let CoffLocations {
+        rsrc_ptr,
+        rsrc_size,
+        reloc_ptr,
+        sym_ptr,
+        obj_len,
+    } = plan.locations;
 
     let mut obj = Vec::with_capacity(obj_len);
     // IMAGE_FILE_HEADER (20 bytes)
@@ -409,7 +493,7 @@ pub fn build_rsrc_coff(
     push_u32(&mut obj, rsrc_ptr);
     push_u32(&mut obj, reloc_ptr);
     push_u32(&mut obj, 0); // PointerToLinenumbers
-    push_u16(&mut obj, reloc_count);
+    push_u16(&mut obj, plan.reloc_count);
     push_u16(&mut obj, 0); // NumberOfLinenumbers
     push_u32(&mut obj, IMAGE_SCN_RSRC);
 
@@ -442,7 +526,17 @@ struct ResourceGroup<'a> {
     items: &'a [(u16, &'a [u8])],
 }
 
-fn build_rsrc_section(groups: &[ResourceGroup<'_>]) -> Result<(Vec<u8>, Vec<u32>), String> {
+/// Directory and payload offsets for `.rsrc`. Numbers only: the section buffer is allocated later.
+#[derive(Debug)]
+struct RsrcLayout {
+    type_dir_offsets: Vec<u32>,
+    payload_offsets: Vec<u32>,
+    lang_dirs_start: usize,
+    data_entries_start: usize,
+    rsrc_len: usize,
+}
+
+fn layout_rsrc_section(groups: &[ResourceGroup<'_>]) -> Result<RsrcLayout, String> {
     let total_items: usize = groups
         .iter()
         .map(|group| group.items.len())
@@ -476,10 +570,30 @@ fn build_rsrc_section(groups: &[ResourceGroup<'_>]) -> Result<(Vec<u8>, Vec<u32>
         }
     }
 
-    let mut rsrc = Vec::with_capacity(data_cursor);
+    Ok(RsrcLayout {
+        type_dir_offsets,
+        payload_offsets,
+        lang_dirs_start,
+        data_entries_start,
+        rsrc_len: data_cursor,
+    })
+}
+
+fn fill_rsrc_section(
+    groups: &[ResourceGroup<'_>],
+    layout: &RsrcLayout,
+) -> Result<(Vec<u8>, Vec<u32>), String> {
+    let type_dir_offsets = &layout.type_dir_offsets;
+    let payload_offsets = &layout.payload_offsets;
+    let lang_dirs_start = layout.lang_dirs_start;
+    let data_entries_start = layout.data_entries_start;
+    let lang_dir_len = DIR_HEADER_LEN + DIR_ENTRY_LEN;
+    let total_items = payload_offsets.len();
+
+    let mut rsrc = Vec::with_capacity(layout.rsrc_len);
     // Level 1 (Type) directory
     push_dir_header(&mut rsrc, fits_u16(groups.len(), "resource type count")?);
-    for (group, &dir_offset) in groups.iter().zip(&type_dir_offsets) {
+    for (group, &dir_offset) in groups.iter().zip(type_dir_offsets) {
         push_dir_entry(
             &mut rsrc,
             u32::from(group.type_id),
@@ -780,6 +894,15 @@ mod tests {
             let raw_ptr = read_u32(&obj1, 40) as usize;
             let reloc_ptr = read_u32(&obj1, 44) as usize;
             let reloc_count = read_u16(&obj1, 52) as usize;
+            let planned = plan_icon_coff(&parse_ico(REPO_ICO).expect("repo ICO"), &info)
+                .expect("the checked-in icon fits");
+            assert_eq!(usize::from(planned.reloc_count), reloc_count);
+            assert_eq!(planned.layout.rsrc_len, raw_size);
+            assert_eq!(planned.locations.rsrc_size as usize, raw_size);
+            assert_eq!(planned.locations.obj_len, obj1.len());
+            assert_eq!(planned.locations.rsrc_ptr, raw_ptr as u32);
+            assert_eq!(planned.locations.reloc_ptr, reloc_ptr as u32);
+            assert_eq!(planned.locations.sym_ptr, sym_ptr as u32);
             assert_eq!(raw_ptr, 60);
             assert_eq!(reloc_ptr, raw_ptr + raw_size);
             assert_eq!(reloc_count, 8); // 6 RT_ICON + 1 RT_GROUP_ICON + 1 RT_VERSION
@@ -935,6 +1058,114 @@ mod tests {
     }
 
     #[test]
+    fn relocation_limit_checks_the_sum_before_any_image_bytes_exist() {
+        assert_eq!(relocation_limit(6).expect("six icons"), 8);
+        assert_eq!(
+            relocation_limit(65_535).expect_err("65537 relocations"),
+            "COFF .rsrc needs 65537 relocations, which exceeds the u16 NumberOfRelocations field; extended relocation encoding is not used"
+        );
+        assert_eq!(
+            relocation_limit(usize::MAX).expect_err("usize overflow"),
+            format!(
+                "COFF relocation count ({} + 2) does not fit in a usize",
+                usize::MAX
+            )
+        );
+    }
+
+    #[test]
+    fn plan_rejects_a_reused_image_past_the_relocation_limit_before_allocating() {
+        // A ~1 MiB ICO: the directory is the bulk, and every entry points at one shared image.
+        // Copying that image once per entry is hundreds of megabytes. The planner must report
+        // the relocation error without reserving that buffer.
+        let image = vec![0xA5_u8; 9 * 1024];
+        let count = 65_535;
+        let ico = ico_reusing_one_image(count, &image);
+        assert!(ico.len() < 2 * 1024 * 1024, "ICO is {} bytes", ico.len());
+        let entries = parse_ico(&ico).expect("shared-image directory parses");
+        assert_eq!(entries.len(), count);
+        assert!(entries.iter().all(|entry| {
+            entry.data.as_ptr() == entries[0].data.as_ptr() && entry.data.len() == image.len()
+        }));
+        let proportional = image.len() * count;
+        assert!(proportional > 256 * 1024 * 1024);
+        let info = sample_version_info("0.1.0");
+        #[cfg(target_os = "linux")]
+        let before = process_virtual_bytes();
+        let err = plan_icon_coff(&entries, &info).expect_err("65537 relocations");
+        let built = build_rsrc_coff(CoffArch::X86_64, &ico, &info).expect_err("writer agrees");
+        assert_eq!(built, err);
+        assert!(err.contains("65537"), "{err}");
+        assert!(err.contains("NumberOfRelocations"), "{err}");
+        assert!(
+            err.contains("extended relocation encoding is not used"),
+            "{err}"
+        );
+        assert!(
+            err.len() < image.len(),
+            "the error embedded the reused image"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let grew = process_virtual_bytes().saturating_sub(before);
+            assert!(
+                grew < 32 * 1024 * 1024,
+                "planner reserved {grew} bytes; a section of the reused image would be {proportional}"
+            );
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn plan_rejects_a_section_whose_coff_size_does_not_fit_before_allocating() {
+        // 65533 icons plus the group and version resources are 65535 relocations, which the
+        // section header can store. One shared 80000-byte image repeated that many times does
+        // not fit in a u32 COFF size. The planner reports that without reserving the product.
+        let image = vec![0x3C_u8; 80_000];
+        let count = 65_533;
+        let ico = ico_reusing_one_image(count, &image);
+        let entries = parse_ico(&ico).expect("shared-image directory parses");
+        assert_eq!(
+            relocation_limit(count).expect("relocation count fits"),
+            65_535
+        );
+        let proportional = image.len() * count;
+        assert!(proportional > u32::MAX as usize);
+        let info = sample_version_info("0.1.0");
+        #[cfg(target_os = "linux")]
+        let before = process_virtual_bytes();
+        let err = plan_icon_coff(&entries, &info).expect_err("section does not fit");
+        assert!(err.contains("resource payload offset"), "{err}");
+        assert!(err.contains("does not fit in a u32"), "{err}");
+        assert!(
+            err.len() < image.len(),
+            "the error embedded the reused image"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let grew = process_virtual_bytes().saturating_sub(before);
+            assert!(
+                grew < 32 * 1024 * 1024,
+                "planner reserved {grew} bytes; copying the reused image would reserve {proportional}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_virtual_bytes() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").expect("process status");
+        let kilobytes = status
+            .lines()
+            .find_map(|line| {
+                let rest = line.strip_prefix("VmSize:")?;
+                let digits = rest.split_whitespace().next()?;
+                digits.parse::<usize>().ok()
+            })
+            .expect("VmSize");
+        kilobytes.saturating_mul(1024)
+    }
+
+    #[test]
     fn field_arithmetic_rejects_values_the_coff_fields_cannot_store() {
         let err = add_usize(usize::MAX, 1, "resource offset").expect_err("usize add");
         assert!(err.contains("resource offset"), "{err}");
@@ -967,6 +1198,26 @@ mod tests {
         assert!(err.contains("resource length"), "{err}");
         assert!(err.contains("4294967296"), "{err}");
         assert!(err.contains("does not fit in a u32"), "{err}");
+    }
+
+    fn ico_reusing_one_image(count: usize, image: &[u8]) -> Vec<u8> {
+        let count_u16 = u16::try_from(count).expect("count fits in the ICO directory");
+        let data_base = 6 + count * 16;
+        let offset = u32::try_from(data_base).expect("image offset fits in u32");
+        let size = u32::try_from(image.len()).expect("image length fits in u32");
+        let mut bytes = Vec::with_capacity(data_base + image.len());
+        bytes.extend_from_slice(&0_u16.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&count_u16.to_le_bytes());
+        for _ in 0..count {
+            bytes.extend_from_slice(&[1, 1, 0, 0]);
+            bytes.extend_from_slice(&1_u16.to_le_bytes());
+            bytes.extend_from_slice(&32_u16.to_le_bytes());
+            bytes.extend_from_slice(&size.to_le_bytes());
+            bytes.extend_from_slice(&offset.to_le_bytes());
+        }
+        bytes.extend_from_slice(image);
+        bytes
     }
 
     fn synthetic_ico(count: u16) -> Vec<u8> {

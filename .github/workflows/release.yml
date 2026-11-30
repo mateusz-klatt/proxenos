@@ -258,11 +258,46 @@ jobs:
               assert len(group) == expected_len, (
                   f"{path}: RT_GROUP_ICON is {len(group)} bytes, expected {expected_len}"
               )
+              # Windows selects a frame from this metadata, so equal image bytes are not enough.
               for idx in range(count):
                   base = 6 + idx * 14
+                  (
+                      width,
+                      height,
+                      color_count,
+                      entry_reserved,
+                      planes,
+                      bit_count,
+                  ) = struct.unpack_from("<BBBBHH", group, base)
                   dw_bytes, nid = struct.unpack_from("<IH", group, base + 8)
                   ico_entry = 6 + idx * 16
                   assert ico_entry + 16 <= len(ico_bytes), f"{path}: ICO directory truncated"
+                  (
+                      ico_width,
+                      ico_height,
+                      ico_color,
+                      _ico_reserved,
+                      ico_planes,
+                      ico_bit,
+                  ) = struct.unpack_from("<BBBBHH", ico_bytes, ico_entry)
+                  assert width == ico_width, (
+                      f"{path}: GRPICONDIR entry {idx} bWidth {width} != ICO bWidth {ico_width}"
+                  )
+                  assert height == ico_height, (
+                      f"{path}: GRPICONDIR entry {idx} bHeight {height} != ICO bHeight {ico_height}"
+                  )
+                  assert color_count == ico_color, (
+                      f"{path}: GRPICONDIR entry {idx} bColorCount {color_count} != ICO bColorCount {ico_color}"
+                  )
+                  assert entry_reserved == 0, (
+                      f"{path}: GRPICONDIR entry {idx} bReserved is {entry_reserved}, expected 0"
+                  )
+                  assert planes == ico_planes, (
+                      f"{path}: GRPICONDIR entry {idx} wPlanes {planes} != ICO wPlanes {ico_planes}"
+                  )
+                  assert bit_count == ico_bit, (
+                      f"{path}: GRPICONDIR entry {idx} wBitCount {bit_count} != ICO wBitCount {ico_bit}"
+                  )
                   ico_size, ico_off = struct.unpack_from("<II", ico_bytes, ico_entry + 8)
                   assert dw_bytes == ico_size, (
                       f"{path}: GRPICONDIR entry {idx} dwBytesInRes {dw_bytes} != ICO frame {ico_size}"
@@ -691,11 +726,46 @@ jobs:
               assert len(group) == expected_len, (
                   f"{path}: RT_GROUP_ICON is {len(group)} bytes, expected {expected_len}"
               )
+              # Windows selects a frame from this metadata, so equal image bytes are not enough.
               for idx in range(count):
                   base = 6 + idx * 14
+                  (
+                      width,
+                      height,
+                      color_count,
+                      entry_reserved,
+                      planes,
+                      bit_count,
+                  ) = struct.unpack_from("<BBBBHH", group, base)
                   dw_bytes, nid = struct.unpack_from("<IH", group, base + 8)
                   ico_entry = 6 + idx * 16
                   assert ico_entry + 16 <= len(ico_bytes), f"{path}: ICO directory truncated"
+                  (
+                      ico_width,
+                      ico_height,
+                      ico_color,
+                      _ico_reserved,
+                      ico_planes,
+                      ico_bit,
+                  ) = struct.unpack_from("<BBBBHH", ico_bytes, ico_entry)
+                  assert width == ico_width, (
+                      f"{path}: GRPICONDIR entry {idx} bWidth {width} != ICO bWidth {ico_width}"
+                  )
+                  assert height == ico_height, (
+                      f"{path}: GRPICONDIR entry {idx} bHeight {height} != ICO bHeight {ico_height}"
+                  )
+                  assert color_count == ico_color, (
+                      f"{path}: GRPICONDIR entry {idx} bColorCount {color_count} != ICO bColorCount {ico_color}"
+                  )
+                  assert entry_reserved == 0, (
+                      f"{path}: GRPICONDIR entry {idx} bReserved is {entry_reserved}, expected 0"
+                  )
+                  assert planes == ico_planes, (
+                      f"{path}: GRPICONDIR entry {idx} wPlanes {planes} != ICO wPlanes {ico_planes}"
+                  )
+                  assert bit_count == ico_bit, (
+                      f"{path}: GRPICONDIR entry {idx} wBitCount {bit_count} != ICO wBitCount {ico_bit}"
+                  )
                   ico_size, ico_off = struct.unpack_from("<II", ico_bytes, ico_entry + 8)
                   assert dw_bytes == ico_size, (
                       f"{path}: GRPICONDIR entry {idx} dwBytesInRes {dw_bytes} != ICO frame {ico_size}"
@@ -1705,12 +1775,30 @@ jobs:
             if ($group.Length -ne $expectedLen) { throw "$Label : RT_GROUP_ICON is $($group.Length) bytes, expected $expectedLen" }
             for ($idx = 0; $idx -lt $count; $idx++) {
               $base = 6 + ($idx * 14)
+              # Windows selects a frame from this metadata, so equal image bytes are not enough.
+              $width = [int]$group[$base]
+              $height = [int]$group[$base + 1]
+              $colorCount = [int]$group[$base + 2]
+              $entryReserved = [int]$group[$base + 3]
+              $planes = [int](Read-U16 $group ($base + 4))
+              $bitCount = [int](Read-U16 $group ($base + 6))
               $dwBytes = Read-U32 $group ($base + 8)
               $nid = [int](Read-U16 $group ($base + 12))
               $icoEntry = 6 + ($idx * 16)
               if (($icoEntry + 16) -gt $Ico.Length) { throw "$Label : ICO directory truncated" }
+              $icoWidth = [int]$Ico[$icoEntry]
+              $icoHeight = [int]$Ico[$icoEntry + 1]
+              $icoColor = [int]$Ico[$icoEntry + 2]
+              $icoPlanes = [int](Read-U16 $Ico ($icoEntry + 4))
+              $icoBit = [int](Read-U16 $Ico ($icoEntry + 6))
               $icoSize = Read-U32 $Ico ($icoEntry + 8)
               $icoOff = [int](Read-U32 $Ico ($icoEntry + 12))
+              if ($width -ne $icoWidth) { throw "$Label : GRPICONDIR entry $idx bWidth $width != ICO bWidth $icoWidth" }
+              if ($height -ne $icoHeight) { throw "$Label : GRPICONDIR entry $idx bHeight $height != ICO bHeight $icoHeight" }
+              if ($colorCount -ne $icoColor) { throw "$Label : GRPICONDIR entry $idx bColorCount $colorCount != ICO bColorCount $icoColor" }
+              if ($entryReserved -ne 0) { throw "$Label : GRPICONDIR entry $idx bReserved is $entryReserved, expected 0" }
+              if ($planes -ne $icoPlanes) { throw "$Label : GRPICONDIR entry $idx wPlanes $planes != ICO wPlanes $icoPlanes" }
+              if ($bitCount -ne $icoBit) { throw "$Label : GRPICONDIR entry $idx wBitCount $bitCount != ICO wBitCount $icoBit" }
               if ($dwBytes -ne $icoSize) { throw "$Label : GRPICONDIR entry $idx dwBytesInRes $dwBytes != ICO frame $icoSize" }
               $iconKey = Format-ResourceKey 3 ([uint32]$nid) 1033
               if (-not $resources.ContainsKey($iconKey)) { throw "$Label : GRPICONDIR entry $idx nID $nid does not refer to an RT_ICON" }
