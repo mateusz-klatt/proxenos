@@ -306,6 +306,9 @@ async fn run_inner(
                 () = cancel.cancelled() => Ending::Cancelled,
                 () = tokio::time::sleep(remaining) => Ending::TimedOut,
             };
+            // Tests time this line, which is before D6's grace. A release build prints nothing.
+            #[cfg(feature = "test-tools")]
+            eprintln!("proxenos: supervisor stopping child");
             child.stop().await?;
             Ok(ending)
         };

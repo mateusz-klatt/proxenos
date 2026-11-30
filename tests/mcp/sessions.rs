@@ -89,16 +89,25 @@ fn argument<'a>(record: &'a Value, flag: &str) -> Option<&'a str> {
 }
 
 fn wait_for_codex_output_removed(fleet: &Fleet, before_records: usize) {
+    // A `--version` probe is also a codex invocation, and it can be recorded after the caller
+    // samples `before_records`. Only a turn carries `-o`.
     let until = Instant::now() + crate::common::WAIT;
-    while fleet.records().len() <= before_records {
+    let output_path = loop {
+        if let Some(path) = fleet
+            .records()
+            .iter()
+            .skip(before_records)
+            .filter(|record| record["cli"] == "codex")
+            .find_map(|record| argument(record, "-o"))
+        {
+            break PathBuf::from(path);
+        }
         assert!(
             Instant::now() < until,
-            "codex stub did not record invocation"
+            "codex stub did not record a turn with -o"
         );
         std::thread::sleep(Duration::from_millis(10));
-    }
-    let records = fleet.records();
-    let output_path = PathBuf::from(argument(records.last().unwrap(), "-o").unwrap());
+    };
     let until = Instant::now() + crate::common::WAIT;
     while output_path.exists() {
         assert!(
