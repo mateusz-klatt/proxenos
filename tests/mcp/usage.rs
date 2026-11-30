@@ -101,15 +101,20 @@ fn shared_usage_reports_selected_windows_and_plan_without_private_fields() {
             &json!({"id":2,"method":"account/rateLimits/read","params":{"excludeResetCreditDetails":true}})
         );
     }
-    for invocation in fleet.records() {
-        let args = &invocation["args"];
-        assert!(
-            args == &json!(["--version"])
-                || args == &json!(["app-server", "--listen", "stdio://"])
-                || args == &json!(["about", "--format", "json"]),
-            "{invocation}"
-        );
-    }
+    let args: Vec<Value> = fleet
+        .records()
+        .into_iter()
+        .map(|record| record["args"].clone())
+        .collect();
+    assert_eq!(
+        args,
+        [
+            json!(["app-server", "--listen", "stdio://"]),
+            json!(["about", "--format", "json"]),
+            json!(["about", "--format", "json"]),
+            json!(["app-server", "--listen", "stdio://"]),
+        ]
+    );
 }
 
 #[test]

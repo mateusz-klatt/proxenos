@@ -1,0 +1,1 @@
+rc=1 secs=1 cwd=/Users/Shared/proxenos-cursor-trust (fresh empty dir)

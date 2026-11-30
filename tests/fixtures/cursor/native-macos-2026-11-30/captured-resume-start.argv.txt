@@ -1,0 +1,1 @@
+cursor-agent --print --output-format json --force --model grok-4.7-low-fast -- Remember\ this\ token:\ 37353ff6.\ Reply\ with\ exactly\ READY.\ Do\ not\ call\ tools\ or\ write\ files. 

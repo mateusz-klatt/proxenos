@@ -1186,6 +1186,7 @@ fn doctor_json_shape_and_real_binary_handshake_and_usage_errors() {
             "cli.claude",
             "cli.copilot",
             "cli.grok",
+            "cli.cursor",
             "claude-code.handshake"
         ]
     );
@@ -2343,6 +2344,12 @@ mod with_stubs {
             json!({"stdout": "grok 1.0.92 (b06756fd6256)\n"}).to_string(),
         )
         .unwrap();
+        install_stub(&bin_dir, "cursor-agent");
+        fs::write(
+            sb.root.join("cursor-agent.version"),
+            json!({"stdout": "2026.11.22-e9042b2\n"}).to_string(),
+        )
+        .unwrap();
         install_stub(&bin_dir, "copilot");
         fs::write(
             sb.root.join("copilot.version"),
@@ -2406,6 +2413,10 @@ mod with_stubs {
             find_check(&report, "cli.grok")["details"]["version"],
             "grok 1.0.92 (b06756fd6256)"
         );
+        assert_eq!(
+            find_check(&report, "cli.cursor")["details"]["version"],
+            "2026.11.22-e9042b2"
+        );
         let tools: Vec<&str> = find_check(&report, "claude-code.handshake")["details"]["tools"]
             .as_array()
             .unwrap()
@@ -2421,6 +2432,8 @@ mod with_stubs {
             "copilot-reply",
             "grok",
             "grok-reply",
+            "cursor",
+            "cursor-reply",
         ] {
             assert!(
                 tools.contains(&expected),
@@ -2453,6 +2466,16 @@ mod with_stubs {
             json!({"code": 1, "stderr": "broken binary"}).to_string(),
         )
         .unwrap();
+        install_stub(&bin_dir, "cursor-agent");
+        let locked_stdout =
+            include_str!("fixtures/cursor/captured-locked-keychain-version.stdout.txt");
+        let locked_stderr =
+            include_str!("fixtures/cursor/captured-locked-keychain-version.stderr.txt");
+        fs::write(
+            sb.root.join("cursor-agent.version"),
+            json!({"code": 1, "stdout": locked_stdout, "stderr": locked_stderr}).to_string(),
+        )
+        .unwrap();
 
         assert!(sb.run(&["integrate", "claude-code"]).status.success());
 
@@ -2472,6 +2495,17 @@ mod with_stubs {
             "warn",
             "{report}"
         );
+        let cursor = find_check(&report, "cli.cursor");
+        assert_eq!(cursor["status"], "fail", "{cursor}");
+        assert_eq!(cursor["details"]["cli"], "cursor-agent", "{cursor}");
+        assert!(cursor["details"]["path"].is_string(), "{cursor}");
+        let message = cursor["message"].as_str().unwrap();
+        assert!(message.contains("failed (exit code 1)"), "{cursor}");
+        assert!(
+            message.contains("macOS login keychain is locked"),
+            "{cursor}"
+        );
+        assert!(message.contains("security unlock-keychain"), "{cursor}");
     }
 
     #[test]

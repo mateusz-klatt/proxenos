@@ -40,6 +40,7 @@ pub(super) const SPEC: Provider = Provider {
     ],
     fixed_instructions: true,
     reply_model: false,
+    missing_reply_session: None,
     not_claimed: &[
         "That project settings in the working directory (hooks, env, MCP servers) were withheld; with --print Claude Code skips workspace trust.",
     ],

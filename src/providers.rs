@@ -5,6 +5,7 @@ mod antigravity;
 mod claude;
 mod codex;
 mod copilot;
+mod cursor;
 mod grok;
 mod kimi;
 
@@ -19,6 +20,7 @@ use crate::mcp::ToolSpec;
 use crate::supervise::Finished;
 
 pub(crate) use codex::SPEC as CODEX;
+pub(crate) use cursor::SPEC as CURSOR;
 
 pub const ALL: &[Provider] = &[
     codex::SPEC,
@@ -27,6 +29,7 @@ pub const ALL: &[Provider] = &[
     claude::SPEC,
     copilot::SPEC,
     grok::SPEC,
+    CURSOR,
 ];
 pub const DEFAULT_TIMEOUT_MS: u64 = 3_600_000;
 const MAX_MODEL_LEN: usize = 256;
@@ -45,6 +48,8 @@ pub struct Provider {
     pub access: &'static [(&'static str, &'static str)],
     pub fixed_instructions: bool,
     pub reply_model: bool,
+    /// Reason to refuse a reply when Proxenos has no remembered start settings.
+    pub missing_reply_session: Option<&'static str>,
     pub not_claimed: &'static [&'static str],
     pub read_only_not_claimed: &'static [&'static str],
     pub empty_stdout_timeout_hint: Option<&'static str>,
@@ -80,6 +85,7 @@ macro_rules! full_access_print {
             access: &[("full", $access)],
             fixed_instructions: false,
             reply_model: false,
+            missing_reply_session: None,
             not_claimed: &[],
             read_only_not_claimed: &[],
             empty_stdout_timeout_hint: None,
@@ -258,6 +264,10 @@ impl Provider {
         }
         if reply {
             fields["thread_id"] = string;
+            if self.missing_reply_session.is_some() {
+                fields["thread_id"]["description"] =
+                    json!("Use a thread ID from a start that Proxenos still remembers.");
+            }
             if self.reply_model {
                 fields["model"]["description"] = json!(
                     "Required unless the start passed a model or the provider reported one that this server remembers."
@@ -346,10 +356,7 @@ impl Provider {
             };
             if !valid {
                 if key == "access" && value.as_str() == Some("read-only") {
-                    return Err(format!(
-                        "{} does not support access: read-only; its CLI cannot enforce read-only restrictions.",
-                        self.name
-                    ));
+                    return Err(format!("{} does not support access: read-only.", self.name));
                 }
                 return Err(format!("Unsupported parameter or value for {key}"));
             }
@@ -357,6 +364,7 @@ impl Provider {
         let text = |key: &str| args.get(key).and_then(Value::as_str);
         let unknown = reply && start.is_none();
         if unknown
+            && self.missing_reply_session.is_none()
             && ["access", "mode", "cwd"]
                 .iter()
                 .any(|key| self.reply_settings.contains(key) && !args.contains_key(*key))

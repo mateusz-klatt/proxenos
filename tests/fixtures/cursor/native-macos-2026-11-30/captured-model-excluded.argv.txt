@@ -1,0 +1,1 @@
+cursor-agent --print --output-format json --force --model claude-opus-5-thinking-high-fast -- Reply\ with\ exactly\ OK.\ Do\ not\ call\ tools. 

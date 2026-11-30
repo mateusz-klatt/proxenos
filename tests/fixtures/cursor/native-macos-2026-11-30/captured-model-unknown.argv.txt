@@ -1,0 +1,1 @@
+cursor-agent --print --output-format json --force --model proxenos-no-such-model -- Reply\ with\ exactly\ OK. 

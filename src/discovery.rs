@@ -74,7 +74,7 @@ pub async fn inspect(
             return CliStatus::NotFound(failure);
         }
     };
-    match probe(&exe, cancel, None, activity).await {
+    match probe(provider, &exe, cancel, None, activity).await {
         Ok(version) => CliStatus::Ready {
             program: exe.program,
             version,
@@ -248,13 +248,13 @@ impl Discovery {
 
     pub async fn resolve(
         &self,
-        name: &str,
+        provider: &Provider,
         cancel: &CancellationToken,
         deadline: Instant,
         activity: Activity,
     ) -> Result<Executable, DiscoveryError> {
         // The registry has already matched this tool against the visible provider declarations.
-        let slot = self.slots(activity.clone())[name].clone();
+        let slot = self.slots(activity.clone())[provider.name].clone();
         let entry = await_slot(slot, cancel, Some(deadline)).await?;
         let executable = entry
             .executable
@@ -264,7 +264,7 @@ impl Discovery {
         if entry.verified.load(Ordering::Acquire) {
             return Ok(executable);
         }
-        match probe(&executable, cancel, Some(deadline), activity).await {
+        match probe(provider, &executable, cancel, Some(deadline), activity).await {
             Ok(_) => {
                 entry.verified.store(true, Ordering::Release);
                 Ok(executable)
@@ -319,6 +319,7 @@ async fn wait_for<T>(
 }
 
 async fn probe(
+    provider: &Provider,
     exe: &Executable,
     cancel: &CancellationToken,
     deadline: Option<Instant>,
@@ -386,20 +387,44 @@ async fn probe(
             let (diagnostic, redacted) =
                 crate::envelope::diagnostic_excerpt(raw.trim(), 2048, detail.truncated());
             let status = exit_description(outcome.code, outcome.signal);
+            let mut message = format!(
+                "Version check for {} failed ({status}).",
+                exe.program.display()
+            );
+            if provider.name == providers::CURSOR.name
+                && strip_ansi_csi(&raw)
+                    .lines()
+                    .any(|line| line.trim() == "Error: Your macOS login keychain is locked.")
+            {
+                message.push_str(" Cursor reports that the macOS login keychain is locked. Run `security unlock-keychain` in your terminal, then retry.");
+            }
             Err(DiscoveryError {
-                failure: Failure::new(
-                    FailureKind::Launch,
-                    format!(
-                        "Version check for {} failed ({status}).",
-                        exe.program.display(),
-                    ),
-                ),
+                failure: Failure::new(FailureKind::Launch, message),
                 diagnostic: (!diagnostic.is_empty()).then_some(diagnostic),
                 redacted,
                 scanned: true,
             })
         }
     }
+}
+
+fn strip_ansi_csi(mut text: &str) -> String {
+    let mut plain = String::new();
+    while let Some((before, after_escape)) = text.split_once("\x1b[") {
+        plain.push_str(before);
+        // A CSI sequence has optional parameter and intermediate bytes, then one final byte.
+        let suffix = after_escape
+            .trim_start_matches(|c| matches!(c, '\x30'..='\x3f'))
+            .trim_start_matches(|c| matches!(c, '\x20'..='\x2f'));
+        text = if let Some(after_csi) = suffix.strip_prefix(|c| matches!(c, '\x40'..='\x7e')) {
+            after_csi
+        } else {
+            plain.push_str("\x1b[");
+            after_escape
+        };
+    }
+    plain.push_str(text);
+    plain
 }
 
 pub(crate) fn exit_description(code: Option<i32>, signal: Option<i32>) -> String {
