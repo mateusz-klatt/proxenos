@@ -50,7 +50,8 @@ yet, and `catalog` (D8, D13) is not yet implemented.
   tool list or a call first needs discovery. The tool list waits only until each CLI has been
   found or ruled out, and it does not start a version check. A found CLI is listed before it
   has been version-checked. A call runs that provider's check when no successful check is
-  remembered, bounded by the call's deadline and by a ten-second cap. A check that succeeds is
+  remembered, bounded by the call's deadline and by a ten-second cap. That deadline, and
+  cancellation, are checked after native spawn returns (D6). A check that succeeds is
   remembered for the life of the process. A check that fails, times out, or is cancelled is not
   remembered, so the next call runs it again. Concurrent calls that find no remembered success
   may each run the check. On Windows an npm shim's check starts Node, which can take hundreds
@@ -62,7 +63,9 @@ yet, and `catalog` (D8, D13) is not yet implemented.
 
 What this cannot do: the list can name a CLI that has not been version-checked. The first call
 to that provider pays for the check and can still learn that it failed. A failed check is not
-remembered, so later calls run it again until one succeeds.
+remembered, so later calls run it again until one succeeds. A call's deadline and cancellation
+are checked after native spawn returns, so if the operating system does not return from spawn
+the call can stay pending past its deadline. Main has the same behaviour. Tracked in #76.
 
 Why: one registration for each client instead of seven or eight, and nothing to repair when a CLI
 is installed or removed. A crash now takes every provider's tools with it for that session, which
@@ -628,9 +631,11 @@ Across the seven providers, `reported.model`, `reported.usage`, and `reported.se
   mechanism.
   Proxenos observes the leader's exit with `waitid` and keeps its PID reserved until the last
   group signal, so a reused PID cannot take that signal to another group. Launches run on
-  blocking workers. Their pipe setup and native spawn are serialized, with cancellation and
-  the deadline checked under the lock immediately before spawn. If the OS stalls inside spawn,
-  that launch and the launches queued behind it can return late. Other calls keep their timers.
+  blocking workers. Their pipe setup and native spawn are serialized. Cancellation and the
+  deadline are checked under the lock immediately before the native spawn call, and the
+  deadline wait starts only after native spawn returns. If the operating system does not return
+  from spawn, the call stays pending past its deadline, and the launches queued behind it
+  return late. Other calls keep their timers.
   After the fork, Rust's `Command::spawn` waits for the exec handshake before returning a child
   handle. If the handshake is still stalled when D4's ten-second shutdown limit expires,
   Proxenos exits without that handle. The orphan can run the CLI if exec later succeeds.
@@ -659,12 +664,15 @@ Across the seven providers, `reported.model`, `reported.usage`, and `reported.se
   CLI unlinks an input with a short name and Windows assigns that name as another file's
   short alias, cleanup can delete the other file.
 
-What this cannot do: on Unix, if Proxenos itself is killed outright, its children survive, and a
-descendant that leaves the process group is not reached. Process-group enumeration is not atomic;
-requiring two consecutive confirmed-empty scans makes a miss unlikely but cannot rule out a
-descendant that forks and exits between them, in which case that descendant is killed early by
-SIGKILL instead of receiving the full grace (the same outcome as a descendant that outlives the
-grace; the grace is a courtesy, not a guarantee). If the OS denies a group signal,
+What this cannot do: a call's deadline and cancellation are checked after native spawn returns.
+If the operating system does not return from spawn, the call can stay pending past its deadline.
+Main has the same behaviour. Tracked in #76. On Unix, if Proxenos itself is killed outright, its
+children survive, and a descendant that leaves the process group is not reached. Process-group
+enumeration is not atomic; requiring two consecutive confirmed-empty scans makes a miss unlikely
+but cannot rule out a descendant that forks and exits between them, in which case that
+descendant is killed early by SIGKILL instead of receiving the full grace (the same outcome as
+a descendant that outlives the grace; the grace is a courtesy, not a guarantee). If the OS denies
+a group signal,
 Proxenos reports the error. On macOS, XNU skips exiting and zombie processes when signalling a
 group and returns `EPERM` when the group still exists without any live member that Proxenos can
 signal—for example, when only an exiting or zombie leader remains, or when every remaining live
