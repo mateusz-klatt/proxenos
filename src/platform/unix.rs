@@ -41,7 +41,7 @@ const CAVEATS: &[&str] = &[
     "Values come from periodic samples of the supervised process group; sampling can miss brief peaks, short-lived children, and descendants that leave the process group.",
     "At most 4096 members of the process group are tracked per sample and in retained per-PID CPU state; at capacity the stalest entry is folded and evicted, so an evicted live PID that reappears can double-count CPU time. PID reuse within the same start tick can undercount CPU time.",
     "Summed RSS across group members double-counts pages shared between processes.",
-    "A memory limit is a sampled threshold that triggers a D6 stop, not a hard allocation ceiling.",
+    "A memory limit is a sampled threshold that triggers a D6 stop, not a hard allocation ceiling. The 4096-row cap can omit enough RSS to miss a memory-limit crossing.",
 ];
 
 #[cfg(target_os = "macos")]
@@ -49,7 +49,7 @@ const CAVEATS: &[&str] = &[
     "Values come from periodic samples of the supervised process group; sampling can miss brief peaks, short-lived children, and descendants that leave the process group.",
     "Only the first 4096 members of the process group are sampled, and retained per-PID CPU state is bounded at 4096 entries; at capacity the stalest entry is folded and evicted, so an evicted live PID that reappears can double-count CPU time. PID reuse with an identical start timestamp can undercount CPU time.",
     "Summed RSS across group members double-counts pages shared between processes.",
-    "A memory limit is a sampled threshold that triggers a D6 stop, not a hard allocation ceiling.",
+    "A memory limit is a sampled threshold that triggers a D6 stop, not a hard allocation ceiling. The 4096-row cap can omit enough RSS to miss a memory-limit crossing.",
 ];
 
 pub fn current_uid() -> u32 {
@@ -671,6 +671,12 @@ fn sample_pgrp(pgrp: libc::pid_t) -> Vec<SampleRow> {
     let numer = u128::from(timebase.numer.max(1));
     let denom = u128::from(timebase.denom.max(1));
     let (pids, _) = pgrp_pids(pgrp);
+    #[cfg(feature = "test-tools")]
+    // Simulate a PID list whose member has been replaced before the task lookup.
+    let pids = std::env::var("PROXENOS_TEST_MACOS_SAMPLE_PID")
+        .ok()
+        .and_then(|pid| pid.parse().ok())
+        .map_or(pids, |pid| vec![pid]);
     pids.into_iter()
         .filter_map(|pid| {
             let mut info = MaybeUninit::<libc::proc_taskallinfo>::zeroed();
@@ -685,19 +691,23 @@ fn sample_pgrp(pgrp: libc::pid_t) -> Vec<SampleRow> {
                     size,
                 )
             };
-            (got == size).then(|| {
-                // SAFETY: proc_pidinfo wrote a complete proc_taskallinfo struct.
-                let info = unsafe { info.assume_init() };
-                let start = info.pbsd;
-                let task = info.ptinfo;
-                let cpu_ticks = u128::from(task.pti_total_user) + u128::from(task.pti_total_system);
-                let cpu_ms = ((cpu_ticks * numer / denom) / 1_000_000) as u64;
-                SampleRow {
-                    pid,
-                    identity: ProcessIdentity(start.pbi_start_tvsec, start.pbi_start_tvusec),
-                    memory_bytes: task.pti_resident_size,
-                    cpu_ms,
-                }
+            let info = (got == size).then(|| {
+                // SOUND: proc_pidinfo wrote a complete proc_taskallinfo struct.
+                unsafe { info.assume_init() }
+            })?;
+            let start = info.pbsd;
+            // A listed PID may now belong to another group, for example after PID reuse.
+            if start.pbi_pgid != pgrp.cast_unsigned() {
+                return None;
+            }
+            let task = info.ptinfo;
+            let cpu_ticks = u128::from(task.pti_total_user) + u128::from(task.pti_total_system);
+            let cpu_ms = ((cpu_ticks * numer / denom) / 1_000_000) as u64;
+            Some(SampleRow {
+                pid,
+                identity: ProcessIdentity(start.pbi_start_tvsec, start.pbi_start_tvusec),
+                memory_bytes: task.pti_resident_size,
+                cpu_ms,
             })
         })
         .collect()
