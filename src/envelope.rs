@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::delegation::Attempt;
 use crate::mcp::ToolOutcome;
-use crate::providers::{Provider, Report, Turn};
+use crate::providers::{InterruptedStartNotes, Provider, Report, Turn};
 use crate::supervise::Accounting;
 
 const AUTHENTICATION_FAILURE_MESSAGE: &str = "The provider reported that it is not signed in.";
@@ -132,7 +132,7 @@ pub struct Envelope {
     observed_failure: Option<Failure>,
     observed: Value,
     pub report: Report,
-    pub unconfirmed_start_id: Option<String>,
+    pub unconfirmed_start: Option<(String, &'static InterruptedStartNotes)>,
     report_redacted: bool,
     redacted: bool,
     attempts: Vec<Value>,
@@ -153,7 +153,7 @@ impl Envelope {
             state: "finished",
             observed_failure: None,
             report: Report::default(),
-            unconfirmed_start_id: None,
+            unconfirmed_start: None,
             report_redacted: false,
             redacted: false,
             attempts: Vec::new(),
@@ -240,11 +240,11 @@ impl Envelope {
     }
 
     pub fn fail(&mut self, mut failure: Failure) {
-        if let Some(id) = self.unconfirmed_start_id.take() {
+        if let Some((id, notes)) = self.unconfirmed_start.take() {
             self.report.thread_id = Some(id);
-            self.not_claimed
-                .push("Grok persisted a resumable session for the UUID chosen by Proxenos.");
-            failure.message.push_str(" Proxenos chose the session UUID. You can try it with grok-reply using the original settings. Proxenos has not verified that Grok saved a resumable session.");
+            self.not_claimed.push(notes.not_claimed);
+            failure.message.push(' ');
+            failure.message.push_str(notes.message);
         }
         self.state = if failure.kind == FailureKind::Cancellation {
             "cancelled"

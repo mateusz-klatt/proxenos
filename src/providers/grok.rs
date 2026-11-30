@@ -5,16 +5,32 @@ use std::path::Path;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::{CommandLine, Failure, Provider, Report, Turn, is_valid_model, token_usage};
+use super::{
+    CommandLine, Failure, InterruptedStartNotes, Provider, Report, Turn, is_valid_model,
+    token_usage,
+};
 use crate::envelope::FailureKind;
 use crate::supervise::Finished;
 
-pub(super) const SPEC: Provider = super::full_access_print! {
-    name: "grok",
-    unix_dirs: &[("HOME", ".local/bin"), ("HOME", ".grok/bin")],
-    efforts: &["low", "medium", "high", "xhigh"],
-    full_access: "Grok auto-approves tool executions with --always-approve. We have not verified a read-only configuration across its tools.",
-    handlers: (prepare, argv, parse),
+pub(super) const SPEC: Provider = Provider {
+    empty_stdout_timeout_hint: Some(concat!(
+        "Grok may be waiting on user MCP servers that are still starting. Check `grok mcp list`. ",
+        "An operator can disable servers with `disabled_mcp_servers` in ~/.grok/config.toml.",
+    )),
+    interrupted_start_notes: Some(&InterruptedStartNotes {
+        message: concat!(
+            "Proxenos chose the session UUID. You can try it with grok-reply using the original settings. ",
+            "Proxenos has not verified that Grok saved a resumable session.",
+        ),
+        not_claimed: "Grok persisted a resumable session for the UUID chosen by Proxenos.",
+    }),
+    ..super::full_access_print! {
+        name: "grok",
+        unix_dirs: &[("HOME", ".local/bin"), ("HOME", ".grok/bin")],
+        efforts: &["low", "medium", "high", "xhigh"],
+        full_access: "Grok auto-approves tool executions with --always-approve. We have not verified a read-only configuration across its tools.",
+        handlers: (prepare, argv, parse),
+    }
 };
 
 fn prepare(turn: &mut Turn) -> Result<(), String> {

@@ -45,9 +45,16 @@ pub struct Provider {
     pub reply_model: bool,
     pub not_claimed: &'static [&'static str],
     pub read_only_not_claimed: &'static [&'static str],
+    pub empty_stdout_timeout_hint: Option<&'static str>,
+    pub interrupted_start_notes: Option<&'static InterruptedStartNotes>,
     pub prepare: fn(&mut Turn) -> Result<(), String>,
     pub argv: fn(&Turn, &Path) -> CommandLine,
     pub parse: fn(&Finished, &str, Option<&str>) -> Report,
+}
+
+pub struct InterruptedStartNotes {
+    pub message: &'static str,
+    pub not_claimed: &'static str,
 }
 
 // A static provider declaration. The callbacks contain all executable behaviour.
@@ -71,6 +78,8 @@ macro_rules! full_access_print {
             reply_model: false,
             not_claimed: &[],
             read_only_not_claimed: &[],
+            empty_stdout_timeout_hint: None,
+            interrupted_start_notes: None,
             prepare: $prepare,
             argv: $argv,
             parse: $parse,

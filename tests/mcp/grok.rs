@@ -17,6 +17,9 @@ const MISSING: &str = include_str!("../fixtures/grok/captured-unknown-session.st
 const MISSING_ERR: &str = include_str!("../fixtures/grok/captured-unknown-session.stderr.txt");
 const SESSION: &str = "01a21907-cf8c-7550-ad5c-dadebae7ae4b";
 const ABSENT: &str = "00000000-0000-4000-8000-000000000001";
+const SESSION_PERSISTENCE: &str =
+    "Grok persisted a resumable session for the UUID chosen by Proxenos.";
+const TIMEOUT_MESSAGE: &str = "exceeded the call's deadline. Edits on disk are not rolled back.";
 
 fn echo_session(mut result: Value, flag: &str) -> Value {
     result["sessionId"] = json!("{{arg}}");
@@ -62,6 +65,13 @@ fn start_and_reply_report_per_invocation_usage_and_confirm_the_session() {
             json!({"input_tokens":10*n,"output_tokens":2*n,"total_tokens":12*n,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"reasoning_tokens":0})
         );
         assert!(result["reported"].get("session_cost_usd").is_none());
+        assert!(
+            !result["not_claimed"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(SESSION_PERSISTENCE)),
+            "{result}"
+        );
     }
     let turns: Vec<_> = fleet
         .records()
@@ -131,14 +141,11 @@ fn silent_timeout_suggests_mcp_startup_and_returns_the_id_for_a_reply_attempt() 
         "grok",
         json!({"prompt": "check", "cwd": fleet.root, "timeout_ms": 4_000}),
     );
-    assert_observed_failure(&timed, "timeout", "exceeded the call's deadline");
+    assert_observed_failure(&timed, "timeout", TIMEOUT_MESSAGE);
     assert_interrupted_start(&fleet, &timed, 0);
     let message = timed["failure"]["message"].as_str().unwrap();
     for detail in [
-        "Proxenos chose",
-        "grok-reply",
-        "Edits on disk are not rolled back.",
-        "may be waiting",
+        "Grok may be waiting on user MCP servers that are still starting.",
         "grok mcp list",
         "disabled_mcp_servers",
         "~/.grok/config.toml",
@@ -169,9 +176,13 @@ fn timeout_with_one_stdout_byte_omits_the_mcp_startup_hint() {
         "grok",
         json!({"prompt": "check", "timeout_ms": 4_000}),
     );
-    assert_observed_failure(&timed, "timeout", "exceeded the call's deadline");
+    assert_observed_failure(&timed, "timeout", TIMEOUT_MESSAGE);
     assert_interrupted_start(&fleet, &timed, 1);
     let message = timed["failure"]["message"].as_str().unwrap();
+    assert!(
+        !message.contains("may be waiting on user MCP servers"),
+        "{timed}"
+    );
     assert!(!message.contains("grok mcp list"), "{timed}");
     assert!(!message.contains("disabled_mcp_servers"), "{timed}");
 }
@@ -204,20 +215,30 @@ fn cancelled_background_start_returns_its_chosen_id_without_a_timeout_hint() {
     assert_observed_failure(result, "cancellation", "was cancelled");
     assert_interrupted_start(&fleet, result, 0);
     let message = result["failure"]["message"].as_str().unwrap();
+    assert!(
+        !message.contains("may be waiting on user MCP servers"),
+        "{result}"
+    );
     assert!(!message.contains("grok mcp list"), "{result}");
+    assert!(!message.contains("disabled_mcp_servers"), "{result}");
 }
 
 fn assert_interrupted_start(fleet: &Fleet, result: &Value, stdout_bytes: u64) {
     let attempt = &result["observed"]["attempts"][0];
     assert_eq!(attempt["operation"], "start", "{result}");
     assert_eq!(attempt["stdout_bytes"], stdout_bytes, "{result}");
-    assert!(
-        result["failure"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("has not verified that Grok saved a resumable session"),
+    let message = result["failure"]["message"].as_str().unwrap();
+    assert_eq!(
+        result["observed"]["failure"]["message"], message,
         "{result}"
     );
+    for detail in [
+        "Proxenos chose the session UUID.",
+        "You can try it with grok-reply using the original settings.",
+        "Proxenos has not verified that Grok saved a resumable session.",
+    ] {
+        assert!(message.contains(detail), "missing {detail:?}: {result}");
+    }
     assert!(result["reported"]["content"].is_null(), "{result}");
     let records = fleet.records();
     let start = records
@@ -235,9 +256,10 @@ fn assert_interrupted_start(fleet: &Fleet, result: &Value, stdout_bytes: u64) {
     assert_eq!(parsed.get_version_num(), 4);
     assert_eq!(result["reported"]["thread_id"], *id, "{result}");
     assert!(
-        result["not_claimed"].as_array().unwrap().contains(&json!(
-            "Grok persisted a resumable session for the UUID chosen by Proxenos."
-        )),
+        result["not_claimed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(SESSION_PERSISTENCE)),
         "{result}"
     );
 }

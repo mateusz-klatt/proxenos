@@ -45,6 +45,8 @@ pub(super) const SPEC: Provider = Provider {
     read_only_not_claimed: &[
         "Claude Code's plan mode enforced an OS sandbox, applied project or local sandbox settings, or prevented user and managed settings or permission allow-lists from interacting with it.",
     ],
+    empty_stdout_timeout_hint: None,
+    interrupted_start_notes: None,
     prepare,
     argv,
     parse,

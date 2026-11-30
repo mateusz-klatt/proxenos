@@ -553,6 +553,10 @@ only from confirmed successful starts, so a reply after an interrupted start nee
 `cwd`, `access` and `mode`, plus the applicable model, effort and instructions. A timeout does
 not roll back edits on disk. See [issue #62](https://github.com/mateusz-klatt/proxenos/issues/62).
 
+In a WSL run killed after three seconds, Grok resumed the same UUID. The resumed session lacked
+the interrupted prompt. Include any context needed to continue when attempting a reply.
+See the [WSL run report](https://github.com/mateusz-klatt/proxenos/pull/67#issuecomment-7280446555).
+
 On 2026-11-30, direct Grok Build 1.0.92 runs on Windows 11 build 26300 asked
 `grok-4.7-build-fast` to reply `OK`, with a 120 s deadline. With 0, 5 or 6 user MCP servers enabled,
 Grok replied in 5.2, 6.9 and 6.8 s respectively. With 8, 9 or 11 servers starting concurrently,

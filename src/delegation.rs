@@ -305,13 +305,14 @@ impl Registry {
             };
             result.observe(&attempt, p, &turn);
             let finished = &attempt.finished;
-            if let Some(id) = &turn.starting_session_id
+            if let Some(notes) = p.interrupted_start_notes
+                && let Some(id) = &turn.starting_session_id
                 && finished.spawned
                 && (matches!(finished.ending, Ending::TimedOut | Ending::Cancelled)
                     || finished.signal.is_some()
                     || is_memory_limit(finished))
             {
-                result.unconfirmed_start_id = Some(id.clone());
+                result.unconfirmed_start = Some((id.clone(), notes));
             }
             if let Some(error) = attempt.error {
                 result.report = Report {
@@ -359,8 +360,12 @@ impl Registry {
                         FailureKind::Timeout,
                         "The provider exceeded the call's deadline. Edits on disk are not rolled back.",
                     );
-                    if p.name == "grok" && finished.spawned && finished.stdout.total == 0 {
-                        failure.message.push_str(" Grok may be waiting on user MCP servers that are still starting. Check `grok mcp list`. An operator can disable servers with `disabled_mcp_servers` in ~/.grok/config.toml.");
+                    if let Some(hint) = p.empty_stdout_timeout_hint
+                        && finished.spawned
+                        && finished.stdout.total == 0
+                    {
+                        failure.message.push(' ');
+                        failure.message.push_str(hint);
                     }
                     break Err(failure);
                 }
