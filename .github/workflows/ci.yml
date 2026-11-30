@@ -28,6 +28,74 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Test PE icon verifier
+        if: matrix.os != 'windows-latest'
+        run: python3 -I -m unittest -v
+
+      - name: Test PE icon verifier and Windows Assert-ProxenosIconGroup
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $py = Get-Command python3 -ErrorAction SilentlyContinue |
+            Where-Object { $_.Source -notlike '*\WindowsApps\*' } |
+            Select-Object -First 1 -ExpandProperty Source
+          if (-not $py) {
+            $py = Get-Command python -ErrorAction SilentlyContinue |
+              Where-Object { $_.Source -notlike '*\WindowsApps\*' } |
+              Select-Object -First 1 -ExpandProperty Source
+          }
+          if (-not $py) {
+            $py = Get-ChildItem 'C:\hostedtoolcache\windows\Python\*\*\python.exe' -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $py) {
+            throw 'Python 3 executable was not found on the Windows runner.'
+          }
+
+          & $py -I -m unittest -v
+          if ($LASTEXITCODE -ne 0) {
+            throw "Python PE icon verifier unit tests failed (exit $LASTEXITCODE)."
+          }
+
+          $fixtureDir = Join-Path $env:RUNNER_TEMP 'pe-icon-fixtures'
+          New-Item -ItemType Directory -Path $fixtureDir -Force | Out-Null
+          try {
+            & $py -I scripts/test_verify_pe_icons.py --write-fixtures $fixtureDir
+            if ($LASTEXITCODE -ne 0) {
+              throw "Generating PE icon fixtures failed (exit $LASTEXITCODE)."
+            }
+
+            . (Join-Path $fixtureDir 'Assert-ProxenosIconGroup.ps1')
+            $icoBytes = [IO.File]::ReadAllBytes((Join-Path $env:GITHUB_WORKSPACE 'assets/proxenos.ico'))
+            $manifest = Get-Content -LiteralPath (Join-Path $fixtureDir 'manifest.json') -Raw | ConvertFrom-Json
+            foreach ($case in $manifest) {
+              $exeBytes = [IO.File]::ReadAllBytes((Join-Path $fixtureDir $case.file))
+              if ($case.expect_ok) {
+                Assert-ProxenosIconGroup $exeBytes $icoBytes $case.name
+              } else {
+                $threw = $false
+                try {
+                  Assert-ProxenosIconGroup $exeBytes $icoBytes $case.name
+                } catch {
+                  $threw = $true
+                  $msg = $_.Exception.Message
+                  if (-not $msg.Contains([string]$case.expected_error, [StringComparison]::Ordinal)) {
+                    throw "Case '$($case.name)' threw '$msg', expected substring '$($case.expected_error)'"
+                  }
+                }
+                if (-not $threw) {
+                  throw "Case '$($case.name)' unexpectedly succeeded in Assert-ProxenosIconGroup"
+                }
+              }
+            }
+          } finally {
+            Remove-Item -LiteralPath $fixtureDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
       # rust-toolchain.toml pins the toolchain; rustup installs it on first use.
       - name: Show the toolchain
         run: cargo --version --verbose
