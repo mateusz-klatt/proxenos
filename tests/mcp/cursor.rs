@@ -385,6 +385,23 @@ fn schemas_and_validation_require_explicit_sessions_and_offer_only_full_access()
                 props["thread_id"]["description"],
                 "Use a thread ID from a start that Proxenos still remembers."
             );
+        } else {
+            assert_eq!(props["model"]["type"], "string");
+            assert_eq!(props["model"]["minLength"], 1);
+            assert_eq!(
+                props["model"]["examples"],
+                json!([
+                    "claude-opus-5-5-high",
+                    "composer-2.5",
+                    "gemini-4-neon-high",
+                    "gpt-5.6-sol-high",
+                    "grok-4.7-low-fast"
+                ])
+            );
+            assert_eq!(
+                props["model"]["description"],
+                "Example model IDs include claude-opus-5-5-high, composer-2.5, gemini-4-neon-high, gpt-5.6-sol-high, grok-4.7-low-fast. The CLI may accept other IDs."
+            );
         }
     }
     for id in ["sample title", "00000000", "-1", "--continue"] {

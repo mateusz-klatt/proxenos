@@ -292,13 +292,18 @@ impl Provider {
         fields
     }
 
-    pub fn tool(&self, reply: bool) -> ToolSpec {
-        let required = if reply {
-            json!(["prompt", "thread_id"])
+    fn required(reply: bool) -> &'static [&'static str] {
+        if reply {
+            &["prompt", "thread_id"]
         } else {
-            json!(["prompt"])
-        };
-        let schema = json!({"type":"object","properties":self.fields(reply),"required":required,"additionalProperties":false});
+            &["prompt"]
+        }
+    }
+
+    pub fn tool(&self, reply: bool) -> ToolSpec {
+        let mut fields = self.fields(reply);
+        crate::catalog::annotate(self.name, &mut fields);
+        let schema = json!({"type":"object","properties":fields,"required":Self::required(reply),"additionalProperties":false});
         ToolSpec {
             name: if reply {
                 format!("{}-reply", self.name)
@@ -320,15 +325,14 @@ impl Provider {
         reply: bool,
         start: Option<RememberedStart>,
     ) -> Result<Turn, String> {
-        let schema = self.tool(reply).input_schema;
-        for field in schema["required"].as_array().unwrap() {
-            let key = field.as_str().unwrap();
+        let fields = self.fields(reply);
+        for &key in Self::required(reply) {
             if !args.contains_key(key) {
                 return Err(format!("Missing {key}"));
             }
         }
         for (key, value) in args {
-            let field = &schema["properties"][key];
+            let field = &fields[key];
             let valid = if let Some(choices) = field["enum"].as_array() {
                 choices.contains(value)
             } else {

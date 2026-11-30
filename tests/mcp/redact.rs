@@ -28,7 +28,7 @@ const KIMI_LOGIN_ERR: &str = include_str!("../fixtures/kimi/captured-missing-log
 const AGY_ID: &str = "paper-crane";
 
 #[test]
-fn authentication_omits_login_material_across_all_six_providers_and_background_await() {
+fn authentication_omits_peer_login_material_in_foreground_and_background() {
     let fleet = Fleet::new(&["agy", "claude", "codex", "copilot", "grok", "kimi"]);
 
     // Synthetic authentication outputs carrying login URLs, device codes, and tokens.
@@ -591,7 +591,7 @@ fn all_detector_patterns_trigger_all_or_nothing_withholding_without_leaks() {
 }
 
 #[test]
-fn all_six_providers_withhold_on_hit_and_preserve_verbatim_on_no_hit() {
+fn peer_diagnostics_are_withheld_on_hit_and_preserved_verbatim_on_no_hit() {
     let fleet = Fleet::new(&["agy", "claude", "codex", "copilot", "grok", "kimi"]);
 
     let agy_oversized_hit = json!({

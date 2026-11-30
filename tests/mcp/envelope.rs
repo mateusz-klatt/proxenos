@@ -33,7 +33,7 @@ const KIMI_NO_ASSISTANT: &str =
     include_str!("../fixtures/kimi/synthetic-no-assistant.stdout.jsonl");
 
 #[test]
-fn top_level_failure_covers_authentication_across_all_six_providers_and_exit_zero_reports() {
+fn top_level_failure_covers_peer_authentication_and_exit_zero_reports() {
     let fleet = Fleet::new(&["agy", "claude", "codex", "copilot", "grok", "kimi"]);
 
     // Synthetic authentication event for Codex (no captured Codex login stream in fixtures).
@@ -112,7 +112,7 @@ fn top_level_failure_covers_authentication_across_all_six_providers_and_exit_zer
         "{success}"
     );
 
-    // Non-zero exit with authentication across all 6 providers:
+    // Non-zero exit with authentication across the Cursor client's peer providers:
     // top-level `failure` has kind=authentication, source=reported, fixed message;
     // `observed.failure` keeps abnormal_exit; `reported.failure` and `reported.diagnostic` omit raw login text.
     for (tool, forbidden_in_envelope) in [
