@@ -37,8 +37,14 @@ bridge on one Windows 11 x86-64 host. The cleanup scenarios exercised Proxenos o
   client's own. The claude-delegator design uses one Node process per provider.
   [Process counts](docs/comparison.md#footprint)
 - Across 100 fresh starts per server, the MCP `initialize` response took 11.1 ms at p50
-  versus 101.2 ms for the Codex bridge, about one ninth of the time. The first `tools/list`
-  still waits for CLI discovery. [Windows results](docs/comparison.md#results-windows-2026-11-27)
+  versus 101.2 ms for the Codex bridge, about one ninth of the time.
+  [Initialization results](docs/comparison.md#initialize)
+- In the footprint runs (21 sessions per target, real `PATH`, six provider CLIs installed),
+  Proxenos's first `tools/list` was slower than the Codex bridge's. It took 721 ms versus
+  163 ms at p50 and 758 ms versus 224 ms at p95. The list waits for CLI discovery, and a fix
+  is in progress. [Footprint results](docs/comparison.md#footprint),
+  [tracking issue #57](https://github.com/mateusz-klatt/proxenos/issues/57),
+  [fix PR #61](https://github.com/mateusz-klatt/proxenos/pull/61)
 - At p50 the Codex bridge had about 7× the working set (59.4 MiB versus 8.7 MiB) and 4.5× the
   private memory (26.5 MiB versus 5.9 MiB) of Proxenos. [Memory measurements](docs/comparison.md#footprint)
 - Background cancellation, closure of standard input, and forced server termination each left
