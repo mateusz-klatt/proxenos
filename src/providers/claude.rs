@@ -24,6 +24,7 @@ pub(super) const SPEC: Provider = Provider {
     install_dirs: &[("HOME", ".local/bin")],
     #[cfg(windows)]
     install_dirs: &[("USERPROFILE", ".local/bin"), ("APPDATA", "npm")],
+    delegation_env: &[],
     efforts: &["low", "medium", "high", "xhigh", "max"],
     start_settings: SETTINGS,
     reply_settings: SETTINGS,

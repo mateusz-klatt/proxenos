@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::common::{WAIT, text};
+use crate::common::{Server, WAIT, text};
 use crate::provider_support::{
     AUTHENTICATION_DIAGNOSTIC, AUTHENTICATION_FAILURE_MESSAGE, Fleet, assert_observed_failure,
     assert_reported_failure, call,
@@ -25,6 +25,52 @@ const TIMEOUT_MESSAGE: &str = "exceeded the call's deadline. Edits on disk are n
 fn echo_session(mut result: Value, flag: &str) -> Value {
     result["sessionId"] = json!("{{arg}}");
     json!({"stdout": result.to_string(), "stdout_arg": flag})
+}
+
+#[test]
+fn only_grok_turns_get_the_iris_no_wake_override() {
+    const NO_WAKE: &str = "IRIS_GROK_NO_WAKE";
+    let fleet = Fleet::new(&["grok", "codex"]);
+    fleet.script(
+        "grok",
+        json!([
+            echo_session(serde_json::from_str(START).unwrap(), "--session-id"),
+            echo_session(serde_json::from_str(REPLY).unwrap(), "--resume")
+        ]),
+    );
+    fleet.script(
+        "codex",
+        json!([{"stdout": include_str!("../fixtures/codex/finished.jsonl")}]),
+    );
+    let mut command = fleet.command("claude");
+    command.env_remove(NO_WAKE);
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+
+    let start = call(&mut server, "grok", json!({"prompt": "Start."}));
+    assert!(start["failure"].is_null(), "{start}");
+    let reply = call(
+        &mut server,
+        "grok-reply",
+        json!({"prompt": "Reply.", "thread_id": start["reported"]["thread_id"]}),
+    );
+    assert!(reply["failure"].is_null(), "{reply}");
+    let codex = call(&mut server, "codex", json!({"prompt": "Check."}));
+    assert!(codex["failure"].is_null(), "{codex}");
+
+    let records = fleet.records();
+    for (cli, arg, expected) in [
+        ("grok", "--session-id", json!("1")),
+        ("grok", "--resume", json!("1")),
+        ("grok", "--version", Value::Null),
+        ("codex", "exec", Value::Null),
+    ] {
+        let record = records
+            .iter()
+            .find(|r| r["cli"] == cli && r["args"].as_array().unwrap().contains(&json!(arg)))
+            .unwrap_or_else(|| panic!("missing invocation for {cli} {arg}: {records:?}"));
+        assert_eq!(record["env"][NO_WAKE], expected, "{record}");
+    }
 }
 
 #[test]

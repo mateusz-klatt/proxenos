@@ -557,6 +557,14 @@ only when exactly one model-usage entry reports a positive call count. With seve
 enforcement of read-only access across Grok tools is unverified. The
 [Grok fixtures](../tests/fixtures/grok/README.md) record the local measurement and its limits.
 
+Proxenos sets `IRIS_GROK_NO_WAKE=1` in the child environment on Grok starts and replies.
+In Iris 0.1.18 or later, the Grok Stop hook skips its wake-monitor requirement. Iris and other
+MCP servers still follow the user's configuration. Hosts running Iris 0.1.17 or earlier ignore
+the variable, so a finished headless turn can still wait until the deadline.
+See [Iris #492](https://github.com/mateusz-klatt/iris/pull/492),
+[issue #70](https://github.com/mateusz-klatt/proxenos/issues/70), and
+[issue #46](https://github.com/mateusz-klatt/proxenos/issues/46).
+
 On 2026-11-30, a headless Grok Build 1.0.92 start on WSL with `grok-4.7-build-fast` and
 `--session-id` exited 0 and echoed the chosen UUID. Starting again with that UUID exited 1 and
 reported that it was already in use in both JSON and stderr. The

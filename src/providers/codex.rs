@@ -20,6 +20,7 @@ pub(crate) const SPEC: Provider = Provider {
         ("LOCALAPPDATA", "Programs/OpenAI/Codex/bin"),
         ("APPDATA", "npm"),
     ],
+    delegation_env: &[],
     efforts: &["low", "medium", "high", "xhigh", "max", "ultra"],
     start_settings: SETTINGS,
     reply_settings: SETTINGS,

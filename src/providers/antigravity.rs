@@ -18,6 +18,7 @@ pub(super) const SPEC: Provider = Provider {
     install_dirs: &[("HOME", ".local/bin")],
     #[cfg(windows)]
     install_dirs: &[("LOCALAPPDATA", "agy/bin")],
+    delegation_env: &[],
     efforts: &[],
     start_settings: SETTINGS,
     reply_settings: SETTINGS,

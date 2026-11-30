@@ -149,7 +149,7 @@ fn replay(root: &Path) -> Result<ExitCode, Box<dyn Error>> {
             (key.ends_with("_DEPTH")
                 || matches!(
                     key,
-                    "IRIS_EXECUTION" | "CLAUDECODE" | "PROXENOS_STUB_MARKER"
+                    "IRIS_EXECUTION" | "CLAUDECODE" | "PROXENOS_STUB_MARKER" | "IRIS_GROK_NO_WAKE"
                 ))
             .then(|| (key.to_owned(), json!(value.to_string_lossy())))
         })
