@@ -48,6 +48,8 @@ pub struct Provider {
     pub access: &'static [(&'static str, &'static str)],
     pub fixed_instructions: bool,
     pub reply_model: bool,
+    /// Reason to refuse a reply when Proxenos has no remembered start settings.
+    pub missing_reply_session: Option<&'static str>,
     pub not_claimed: &'static [&'static str],
     pub read_only_not_claimed: &'static [&'static str],
     pub empty_stdout_timeout_hint: Option<&'static str>,
@@ -83,6 +85,7 @@ macro_rules! full_access_print {
             access: &[("full", $access)],
             fixed_instructions: false,
             reply_model: false,
+            missing_reply_session: None,
             not_claimed: &[],
             read_only_not_claimed: &[],
             empty_stdout_timeout_hint: None,
@@ -261,6 +264,10 @@ impl Provider {
         }
         if reply {
             fields["thread_id"] = string;
+            if self.missing_reply_session.is_some() {
+                fields["thread_id"]["description"] =
+                    json!("Use a thread ID from a start that Proxenos still remembers.");
+            }
             if self.reply_model {
                 fields["model"]["description"] = json!(
                     "Required unless the start passed a model or the provider reported one that this server remembers."
@@ -357,6 +364,7 @@ impl Provider {
         let text = |key: &str| args.get(key).and_then(Value::as_str);
         let unknown = reply && start.is_none();
         if unknown
+            && self.missing_reply_session.is_none()
             && ["access", "mode", "cwd"]
                 .iter()
                 .any(|key| self.reply_settings.contains(key) && !args.contains_key(*key))

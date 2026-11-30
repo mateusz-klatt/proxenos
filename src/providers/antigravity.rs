@@ -34,6 +34,7 @@ pub(super) const SPEC: Provider = Provider {
     ],
     fixed_instructions: false,
     reply_model: true,
+    missing_reply_session: None,
     not_claimed: &[],
     read_only_not_claimed: &[],
     empty_stdout_timeout_hint: None,

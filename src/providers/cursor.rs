@@ -19,11 +19,14 @@ pub(crate) const SPEC: Provider = Provider {
     reply_settings: &["cwd", "access", "mode", "instructions"],
     access: &[(
         "full",
-        "Proxenos passes --force to request unattended command execution subject to Cursor's deny rules. Cursor controls workspace trust, MCP approval and sandboxing. Read-only is unavailable.",
+        "Proxenos passes --force to accept workspace trust and request unattended command execution subject to Cursor's deny rules. Cursor controls MCP approval and sandboxing. Read-only is unavailable.",
     )],
     fixed_instructions: false,
     reply_model: false,
-    not_claimed: &[],
+    missing_reply_session: Some(
+        "Proxenos has no saved start for this thread. Cursor would silently start an empty session under the same ID if that ID is unknown to Cursor.",
+    ),
+    not_claimed: &["Cursor retained the earlier conversation behind a matching reply UUID."],
     read_only_not_claimed: &[],
     empty_stdout_timeout_hint: None,
     interrupted_start_notes: None,

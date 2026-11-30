@@ -6,16 +6,16 @@ changes it. [ADR 001](adr/001-decisions-by-the-families-that-can-answer.md) says
 taken, and [votes.md](votes.md) records who proposed and who supported each one.
 
 **D13 milestone 2 is in progress.** `proxenos mcp --client <client>` serves the MCP layer of D4.
-Codex, Antigravity, Kimi, Claude Code, GitHub Copilot CLI, Grok Build and the Cursor Agent
-candidate run through the D6 supervisor. They support D17 background delegations (`wait: false`,
+Codex, Antigravity, Kimi, Claude Code, GitHub Copilot CLI, Grok Build and Cursor Agent
+run through the D6 supervisor. They support D17 background delegations (`wait: false`,
 `await`, `cancel`, at most three concurrent delegations), D18 resource accounting and optional
 memory limits, and D19 persisted session settings. The shared `usage` MCP tool (D9) is implemented for
 `codex` and `cursor` (no `proxenos usage` CLI subcommand or other providers yet). `proxenos
 integrate` (currently `claude-code` and `codex`) and `proxenos doctor` (D10) are implemented.
 `catalog` (D8, D13) and `expert` (D15: v0.1 ships no role texts) are not yet implemented.
-Behavioural tests install the crate’s stub in a private search path. Native validation for Cursor
-Agent and the full comparison with claude-delegator (beyond the `compare_init` initialization
-benchmark) are remaining work in this milestone. Remaining client integrations, releases
+Behavioural tests install the crate’s stub in a private search path. Native Cursor start and reply
+have been recorded on macOS. The full comparison with claude-delegator (beyond the `compare_init`
+initialization benchmark) remains in this milestone. Remaining client integrations, releases
 (workflows in D11) and the rollout to the four hosts are later D13 work.
 
 ## 1. Terms
@@ -622,13 +622,24 @@ For Cursor Agent, Proxenos invokes `cursor-agent --print --output-format json --
 `--model <model>` on starts that name one and `--resume=<uuid>` on replies. The guidance and
 prompt follow `--` as one argument. Proxenos accepts a single non-empty success result from a
 zero-exit process and requires a canonical session UUID. A reply must return the requested UUID
-before Proxenos accepts its content. A signed-out Linux capture establishes the authentication
-failure shape. Successful native starts and replies remain to be verified.
+before Proxenos accepts its content. The native macOS start and reply returned the same ID and
+the reply recalled a token supplied only at the start. Cursor also returned success when asked
+to resume an unknown UUID, starting an empty session under that ID. Proxenos refuses replies
+without remembered start settings (D19). A matching UUID cannot establish that Cursor retained
+the earlier conversation. The result records this limitation in `not_claimed`.
 
-Cursor offers only `access: full`. Proxenos passes `--force` to request unattended command
-execution subject to Cursor's deny rules. Cursor controls workspace trust, MCP approval and
-sandboxing. The restrictions of `--mode ask` in print mode remain unmeasured by Proxenos.
-The [Cursor fixture notes](../tests/fixtures/cursor/README.md) record the evidence and pending checks.
+A signed-out Linux capture establishes the authentication failure shape. The macOS workspace
+trust error and both model rejection captures surface as `abnormal_exit` with a stderr diagnostic
+subject to D2. The unknown-model diagnostic does not establish a general distinction between
+invalid names and unavailable models. The plan exclusion does not establish quota exhaustion.
+
+Cursor offers only `access: full`. Proxenos passes `--force` to accept workspace trust and request
+unattended command execution subject to Cursor's deny rules. Cursor controls MCP approval and
+sandboxing. On macOS, `--force` alone was enough for workspace trust in both Git and non-Git
+directories. The positive control created both requested files. In all four `--mode ask` runs the
+model declined the requested file and shell calls and created neither file. No call reached the
+permission layer in those four runs, so read-only enforcement remains unverified.
+See the [Cursor fixture notes](../tests/fixtures/cursor/README.md).
 
 Across the seven providers, `reported.model`, `reported.usage`, and `reported.session_cost_usd`
 (omitted on every provider except Claude when present) are populated as follows:
@@ -1450,10 +1461,14 @@ model. Proxenos never guesses a model.
 
 The settings of a session are kept in a file in the user's state directory, without secrets, for a
 limited time (7 days in milestone 1 step 4). When a session is not found there or has expired,
-Proxenos asks for the settings and supplies no defaults of its own. It cannot check that the
-settings a caller then gives match the forgotten start. A reply may change the mode where the CLI
-accepts it. Codex and Claude keep the start's developer instructions, including its mode, for the
-session. Proxenos refuses a change before dispatch.
+Proxenos asks for the settings and supplies no defaults of its own for providers that accept
+explicit settings in this case. It cannot check that the settings a caller then gives match the
+forgotten start. For Cursor, a missing start is an `invalid_request` before CLI launch, including
+when the caller supplies settings. Sessions started outside Proxenos or whose settings are gone
+from both the cache and session store cannot be continued through Proxenos. Cursor can silently
+create an empty session under an unknown ID. See [ADR 004](adr/004-cursor-replies-require-remembered-starts.md).
+A reply may change the mode where the CLI accepts it. Codex and Claude keep the start's developer
+instructions, including its mode, for the session. Proxenos refuses a change before dispatch.
 
 In milestone 1 step 4, the server pairs its bounded in-memory `StartStore` cache (at most 1024
 entries, evicting the oldest entry first) with session files on disk. Both record only

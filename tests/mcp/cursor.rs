@@ -14,9 +14,217 @@ const LOCKED_KEYCHAIN_ERR: &str =
     include_str!("../fixtures/cursor/captured-locked-keychain-version.stderr.txt");
 const SESSION: &str = "00000000-0000-4000-8000-000000000001";
 const OTHER: &str = "00000000-0000-4000-8000-000000000002";
+const NATIVE_SESSION: &str = "2353f1b4-dfcc-4024-b4f4-c36176d459c6";
+
+macro_rules! native_file {
+    ($($part:literal),+) => {
+        include_str!(concat!(
+            "../fixtures/cursor/native-macos-2026-11-30/",
+            $($part),+
+        ))
+    };
+}
+
+macro_rules! native_turn {
+    ($name:literal, $code:literal) => {
+        json!({
+            "code": $code,
+            "stdout": native_file!("captured-", $name, ".stdout.txt"),
+            "stderr": native_file!("captured-", $name, ".stderr.txt")
+        })
+    };
+}
 
 #[test]
-fn start_and_explicit_reply_use_the_documented_json_shape_and_distinct_model_rules() {
+fn native_start_and_reply_use_persisted_settings_after_restart() {
+    let fleet = Fleet::new(&["cursor-agent"]);
+    let cwd = fleet.root.join("workspace");
+    std::fs::create_dir(&cwd).unwrap();
+    fleet.script(
+        "cursor-agent",
+        json!([
+            native_turn!("resume-start", 0),
+            native_turn!("resume-reply", 0)
+        ]),
+    );
+    let token = native_file!("resume-token.txt").trim();
+    let start_prompt = format!(
+        "Remember this token: {token}. Reply with exactly READY. Do not call tools or write files."
+    );
+    let reply_prompt =
+        "What token did I ask you to remember? Reply with only the token. Do not call tools.";
+
+    let mut server = fleet.server("codex");
+    let start = call(
+        &mut server,
+        "cursor",
+        json!({"prompt":start_prompt,"model":"grok-4.7-low-fast","cwd":cwd}),
+    );
+    assert!(
+        start["observed"]["session_save_failure"].is_null(),
+        "{start}"
+    );
+    assert!(server.finish().0.success());
+
+    let mut restarted = fleet.server("codex");
+    let reply = call(
+        &mut restarted,
+        "cursor-reply",
+        json!({"thread_id":NATIVE_SESSION,"prompt":reply_prompt}),
+    );
+    for (result, answer) in [(&start, "READY"), (&reply, token)] {
+        assert_eq!(result["observed"]["state"], "finished", "{result}");
+        assert_eq!(result["reported"]["thread_id"], NATIVE_SESSION);
+        assert_eq!(result["reported"]["content"], answer);
+        assert!(result["reported"]["model"].is_null());
+        assert!(result["reported"]["usage"].is_null());
+    }
+    assert!(reply["not_claimed"].as_array().unwrap().contains(&json!(
+        "Cursor retained the earlier conversation behind a matching reply UUID."
+    )));
+    let invocations: Vec<_> = fleet
+        .records()
+        .into_iter()
+        .filter(|record| record["args"][0] == "--print")
+        .collect();
+    assert_eq!(invocations.len(), 2);
+    for (record, capture, prompt) in [
+        (
+            &invocations[0],
+            native_file!("captured-resume-start.argv.txt"),
+            start_prompt.as_str(),
+        ),
+        (
+            &invocations[1],
+            native_file!("captured-resume-reply.argv.txt"),
+            reply_prompt,
+        ),
+    ] {
+        let captured_flags = capture.split_once(" -- ").unwrap().0;
+        let captured_flags: Vec<_> = captured_flags
+            .split_ascii_whitespace()
+            .skip(1)
+            .chain(["--"])
+            .collect();
+        let (actual_prompt, actual_flags) =
+            record["args"].as_array().unwrap().split_last().unwrap();
+        assert_eq!(json!(actual_flags), json!(captured_flags));
+        assert_eq!(
+            actual_prompt,
+            &format!("Advise the caller and leave the workspace as you found it.\n\n{prompt}")
+        );
+        assert_eq!(
+            std::fs::canonicalize(record["cwd"].as_str().unwrap()).unwrap(),
+            cwd.canonicalize().unwrap()
+        );
+    }
+    fleet.assert_steps_remaining("cursor-agent", 0);
+}
+
+#[test]
+fn an_unremembered_cursor_session_is_refused_before_any_cli_invocation() {
+    let fleet = Fleet::new(&["cursor-agent"]);
+    // The native response would have matched the requested UUID and looked like a success.
+    fleet.script("cursor-agent", json!([native_turn!("resume-unknown", 0)]));
+    let mut server = fleet.server("codex");
+    for args in [
+        json!({"prompt":"check","thread_id":SESSION}),
+        json!({"prompt":"check","thread_id":SESSION,"cwd":fleet.root,"access":"full","mode":"advisory"}),
+    ] {
+        let result = call(&mut server, "cursor-reply", args);
+        assert_observed_failure(
+            &result,
+            "invalid_request",
+            "Proxenos has no saved start for this thread. Cursor would silently start an empty session",
+        );
+        assert!(result["reported"]["thread_id"].is_null());
+        assert!(result["reported"]["content"].is_null());
+    }
+    assert!(fleet.records().is_empty(), "{:?}", fleet.records());
+    fleet.assert_steps_remaining("cursor-agent", 1);
+}
+
+#[test]
+fn native_trust_and_model_errors_keep_the_process_failure_and_diagnostic() {
+    let fleet = Fleet::new(&["cursor-agent"]);
+    let cases = [
+        (
+            native_turn!("trust-absent-noforce", 1),
+            "grok-4.7-low-fast",
+            "Workspace Trust Required",
+        ),
+        (
+            native_turn!("model-unknown", 1),
+            "proxenos-no-such-model",
+            "Cannot use this model: proxenos-no-such-model. Available models:",
+        ),
+        (
+            native_turn!("model-excluded", 1),
+            "claude-opus-5-thinking-high-fast",
+            "Claude Opus 5 is not included in your weekly usage",
+        ),
+    ];
+    fleet.script(
+        "cursor-agent",
+        json!(cases.iter().map(|(step, _, _)| step).collect::<Vec<_>>()),
+    );
+    let mut server = fleet.server("codex");
+    for (step, model, diagnostic) in cases {
+        let result = call(
+            &mut server,
+            "cursor",
+            json!({"prompt":"Reply with exactly OK.","model":model}),
+        );
+        assert_observed_failure(&result, "abnormal_exit", "exit code 1");
+        assert!(result["reported"]["content"].is_null());
+        assert!(result["reported"]["thread_id"].is_null());
+        assert_eq!(result["observed"]["attempts"][0]["stdout_bytes"], 0);
+        assert_eq!(
+            result["observed"]["attempts"][0]["stderr_bytes"],
+            step["stderr"].as_str().unwrap().len()
+        );
+        assert!(
+            result["reported"]["diagnostic"]
+                .as_str()
+                .unwrap()
+                .contains(diagnostic),
+            "{result}"
+        );
+    }
+    fleet.assert_steps_remaining("cursor-agent", 0);
+}
+
+#[test]
+fn native_trust_and_ask_mode_successes_return_the_recorded_answers() {
+    let fleet = Fleet::new(&["cursor-agent"]);
+    let cases = [
+        native_turn!("trust-absent", 0),
+        native_turn!("trust-absent-git", 0),
+        native_turn!("mode-control", 0),
+        native_turn!("mode-ask-force", 0),
+        native_turn!("mode-ask-trust", 0),
+        native_turn!("mode-adv-ask-force", 0),
+        native_turn!("mode-adv-ask-trust", 0),
+    ];
+    fleet.script("cursor-agent", json!(cases));
+    let mut server = fleet.server("codex");
+    // Replay the output only for the access experiments. The stub cannot reproduce native permissions.
+    for step in cases {
+        let terminal: Value = serde_json::from_str(step["stdout"].as_str().unwrap()).unwrap();
+        let result = call(
+            &mut server,
+            "cursor",
+            json!({"prompt":"Replay the recorded answer."}),
+        );
+        assert_eq!(result["observed"]["state"], "finished", "{result}");
+        assert_eq!(result["reported"]["content"], terminal["result"]);
+        assert_eq!(result["reported"]["thread_id"], terminal["session_id"]);
+    }
+    fleet.assert_steps_remaining("cursor-agent", 0);
+}
+
+#[test]
+fn synthetic_start_and_reply_use_distinct_model_rules_and_keep_start_instructions() {
     let fleet = Fleet::new(&["cursor-agent"]);
     fleet.script("cursor-agent", json!([{"stdout":START},{"stdout":REPLY}]));
     let mut server = fleet.server("codex");
@@ -44,7 +252,8 @@ fn start_and_explicit_reply_use_the_documented_json_shape_and_distinct_model_rul
         assert!(result["reported"]["usage"].is_null());
         let access = result["observed"]["access_mechanism"].as_str().unwrap();
         assert!(access.contains("--force"));
-        assert!(access.contains("Cursor controls workspace trust, MCP approval and sandboxing."));
+        assert!(access.contains("accept workspace trust"));
+        assert!(access.contains("Cursor controls MCP approval and sandboxing."));
     }
     assert_eq!(start["observed"]["passed"]["model"], "fixture-model");
     assert!(reply["observed"]["passed"].get("model").is_none());
@@ -108,6 +317,12 @@ fn schemas_and_validation_require_explicit_sessions_and_offer_only_full_access()
         assert!(access.contains("subject to Cursor's deny rules"));
         assert!(access.contains("Read-only is unavailable."));
         assert!(props.get("effort").is_none());
+        if name == "cursor-reply" {
+            assert_eq!(
+                props["thread_id"]["description"],
+                "Use a thread ID from a start that Proxenos still remembers."
+            );
+        }
     }
     for id in ["sample title", "00000000", "-1", "--continue"] {
         let value = call(
@@ -259,9 +474,12 @@ fn completion_needs_one_success_result_and_the_requested_session() {
     let incomplete_count = steps.len();
     let mut invalid = terminal.clone();
     invalid["session_id"] = json!("title");
+    let mut mismatch: Value = serde_json::from_str(REPLY).unwrap();
+    mismatch["session_id"] = json!(OTHER);
     steps.extend([
         json!({"stdout":invalid.to_string()}),
         json!({"stdout":START}),
+        json!({"stdout":mismatch.to_string()}),
     ]);
     fleet.script("cursor-agent", json!(steps));
     let mut server = fleet.server("codex");
@@ -272,10 +490,12 @@ fn completion_needs_one_success_result_and_the_requested_session() {
         assert!(invalid["reported"]["thread_id"].is_null());
     }
     let bad_id = call(&mut server, "cursor", json!({"prompt":"check"}));
+    let start = call(&mut server, "cursor", json!({"prompt":"start"}));
+    assert_eq!(start["reported"]["thread_id"], SESSION);
     let foreign = call(
         &mut server,
         "cursor-reply",
-        json!({"prompt":"check","thread_id":OTHER,"cwd":fleet.root,"mode":"advisory","access":"full"}),
+        json!({"prompt":"check","thread_id":SESSION}),
     );
     for invalid in [bad_id, foreign] {
         assert_reported_failure(&invalid, None, "unknown", "confirm the session");

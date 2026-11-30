@@ -237,11 +237,15 @@ impl Registry {
         } else {
             None
         };
+        let missing_reply_session = reply && start.is_none();
         let mut turn = p
             .turn(args, reply, start)
             .map_err(|message| Failure::new(FailureKind::InvalidRequest, message))?;
         let call_deadline = started + Duration::from_millis(turn.timeout_ms);
         prepare(p, &mut turn, call_deadline, cancel, activity).await?;
+        if missing_reply_session && let Some(message) = p.missing_reply_session {
+            return Err(Failure::new(FailureKind::InvalidRequest, message));
+        }
         Ok((turn, call_deadline))
     }
 

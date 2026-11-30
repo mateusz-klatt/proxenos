@@ -10,7 +10,7 @@ looks after other agents.
 ## Status: v0.1
 
 **What works:**
-- seven provider adapters, including a Cursor Agent candidate with stub-tested start and reply;
+- seven provider adapters, including Cursor Agent with a recorded native start and reply on macOS;
 - start and reply tools for each, with remembered sessions;
 - background delegations with `await` and `cancel`;
 - process-tree supervision with resource accounting;
@@ -142,12 +142,17 @@ over standard I/O. The accepted client names are `claude`, `codex`, `antigravity
 
 The available providers are Claude Code (`claude`), Codex CLI (`codex`), Antigravity
 (`antigravity`, using `agy`), Kimi Code (`kimi`), GitHub Copilot CLI (`copilot`), Grok Build
-(`grok`) and the Cursor Agent candidate (`cursor`, using `cursor-agent`).
+(`grok`) and Cursor Agent (`cursor`, using `cursor-agent`).
 Each provider whose CLI is found offers a start tool and a matching `-reply` tool.
 The server omits the client’s own provider. Copilot, Grok and Cursor support only `access: "full"`.
-Cursor receives `--force` to request unattended command execution subject to Cursor's deny rules.
-Cursor controls workspace trust, MCP approval and sandboxing. Successful native start and resume
-are still pending. [Cursor fixture notes](tests/fixtures/cursor/README.md)
+Cursor receives `--force` to accept workspace trust and request unattended command execution
+subject to Cursor's deny rules. Cursor controls MCP approval and sandboxing.
+
+`cursor-reply` requires settings from a start that Proxenos still remembers. A Cursor session
+started outside Proxenos, or one whose settings are gone from both the session store and cache,
+cannot be continued. Cursor can silently start an empty session under an unknown ID and echo
+that ID back. Even with saved settings, Proxenos cannot tell if Cursor lost the conversation.
+[Cursor fixture notes](tests/fixtures/cursor/README.md)
 
 For example, Claude Code can call `codex` with a `prompt`, then call `codex-reply` with a
 new prompt and the `thread_id` returned by Codex.

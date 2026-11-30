@@ -1,0 +1,1 @@
+rc=1 secs=3 cwd=<fresh empty dir: main>
