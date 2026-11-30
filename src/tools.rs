@@ -247,7 +247,7 @@ async fn extra_call(
 #[cfg(feature = "test-tools")]
 mod test_tools {
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use serde_json::{Map, Value, json};
     use tokio_util::sync::CancellationToken;
@@ -436,8 +436,17 @@ mod test_tools {
             "test_panic" if arguments.get("background") == Some(&Value::Bool(true)) => {
                 let bg_cancel = activity.shutdown_token();
                 let task = background
-                    .try_start("test", bg_cancel, activity)
-                    .expect("slot available for background test_panic");
+                    .try_acquire_slot()
+                    .expect("slot available for background test_panic")
+                    .start(
+                        "test",
+                        bg_cancel,
+                        activity,
+                        cancel,
+                        Instant::now() + Duration::from_secs(10),
+                    )
+                    .ok()
+                    .expect("background test_panic request is still live");
                 let handle = task.handle().to_owned();
                 tokio::spawn(async move {
                     let _guard = task;

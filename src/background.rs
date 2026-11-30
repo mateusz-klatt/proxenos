@@ -52,13 +52,65 @@ struct Retained {
     bytes: usize,
 }
 
+/// Concurrency slot guard that releases the slot on drop unless transferred to a
+/// [`BackgroundTask`] via [`start`](Self::start).
 pub struct SlotGuard {
     background: Arc<Background>,
+    transferred: bool,
+}
+
+impl SlotGuard {
+    /// Transfers this admitted slot to a background task while the request is still live.
+    pub fn start(
+        mut self,
+        provider: &'static str,
+        background_cancel: CancellationToken,
+        activity: Activity,
+        request_cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<BackgroundTask, Failure> {
+        let handle = Uuid::new_v4().to_string();
+        let mut state = lock(&self.background.state);
+        // Check after taking the lock so time spent waiting for it counts against the call.
+        if request_cancel.is_cancelled() {
+            return Err(Failure::new(
+                FailureKind::Cancellation,
+                "Starting the background delegation was cancelled.",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::new(
+                FailureKind::Timeout,
+                "Starting the background delegation exceeded the call's deadline.",
+            ));
+        }
+        state.entries.insert(
+            handle.clone(),
+            Entry::Running {
+                provider,
+                cancel: background_cancel,
+                cancel_requested: false,
+            },
+        );
+        drop(state);
+        let task = BackgroundTask {
+            background: Arc::clone(&self.background),
+            handle,
+            provider,
+            finished: false,
+            _activity: activity,
+        };
+        self.transferred = true;
+        task.background.notify();
+        Ok(task)
+    }
 }
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
-        lock(&self.background.state).running -= 1;
+        if !self.transferred {
+            lock(&self.background.state).running -= 1;
+        }
     }
 }
 
@@ -134,37 +186,7 @@ impl Background {
         state.running += 1;
         Some(SlotGuard {
             background: Arc::clone(self),
-        })
-    }
-
-    pub fn try_start(
-        self: &Arc<Self>,
-        provider: &'static str,
-        cancel: CancellationToken,
-        activity: Activity,
-    ) -> Option<BackgroundTask> {
-        let mut state = lock(&self.state);
-        if state.running >= MAX_CONCURRENT {
-            return None;
-        }
-        state.running += 1;
-        let handle = Uuid::new_v4().to_string();
-        state.entries.insert(
-            handle.clone(),
-            Entry::Running {
-                provider,
-                cancel,
-                cancel_requested: false,
-            },
-        );
-        drop(state);
-        self.notify();
-        Some(BackgroundTask {
-            background: Arc::clone(self),
-            handle,
-            provider,
-            finished: false,
-            _activity: activity,
+            transferred: false,
         })
     }
 

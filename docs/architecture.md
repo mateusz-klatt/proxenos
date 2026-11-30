@@ -74,7 +74,7 @@ one. Three tools are shared: `await` and `cancel` (D17), and `usage` (D9, curren
 | `access` | `full` or `read-only`. What `read-only` enforces differs by provider and is stated in each tool's schema. |
 | `cwd`, `model`, `effort`, `timeout_ms`, `memory_limit_bytes` | As named. Which of `cwd`, `model` and `effort` a provider accepts differs. `memory_limit_bytes` is optional, with no limit by default (D18). |
 | `thread_id` | On a reply: the session to continue. The reply inherits the settings of its start (D19). |
-| `wait` | `true` by default. With `false` a call that is admitted returns a handle at once (D17). |
+| `wait` | `true` by default. With `false`, a call that starts a background delegation returns its handle after preflight (D17). |
 | `coordination` | Optional progress reporting through Iris (D16). |
 
 The answer is a JSON object sent as the text of the result, because MCP clients show a model the
@@ -1238,9 +1238,10 @@ three waits in a row, or a subagent for each that does nothing but wait. Claude 
 call that runs past two minutes to the background by itself, but as a task that its users found
 opaque, that puts the whole answer into the context, and that dies with the session.
 
-- A start or a reply with `wait: false` returns a handle at once, if it is admitted. One that
-  waits gives no handle while it runs. `wait` is true by default, so that one consultation can
-  still be one call.
+- An admitted start or reply with `wait: false` returns a handle after preflight succeeds and
+  the server checks request cancellation and the call deadline at the handoff to a background
+  task. A call with `wait: true` waits for the delegation's result. `wait` is true by default,
+  so one consultation can still be one call.
 - `await` takes handles and a condition, any or all, and waits up to a limit set by the server:
   20 seconds. A client may give up sooner. When a wait runs out, no unfinished delegation is
   cancelled, and waiting longer is another call. It returns the state of every handle: running,
@@ -1252,9 +1253,11 @@ opaque, that puts the whole answer into the context, and that dies with the sess
   crossing of a memory limit starts it too. On Windows the system refuses an allocation above the
   job's limit instead, and the CLI may carry on (D18).
 - Finished results are kept in memory, bounded in number, size and time.
-- At most three delegations run at once in a server. A start or a reply that would be a fourth is
-  refused at once with a failure of kind busy (D2), whether or not it waits. Nothing is queued:
-  a queue would add a state that a handle does not have, and a wait that the caller cannot see.
+- A server has three delegation slots. Each admitted start or reply occupies a slot from the
+  start of preflight, including any wait to load saved session settings for a reply. Three replies
+  blocked in preflight can fill all three slots with zero provider children running. A fourth
+  start or reply immediately gets `busy` (D2) for either value of `wait`. A queue would add a
+  handle state and a wait hidden from the caller.
 
 The refusal follows the count over votes 3 and 6: eight of nine positions chose it, and one a
 short queue. Owner decision (2026-11-25): `await` waits up to 20 seconds; this limit is now final.
@@ -1270,7 +1273,8 @@ drain inside D4's ten-second shutdown limit.
 
 What this cannot do: when the server exits, its handles and the results it held are gone. Nothing
 reliably wakes a client that does not call `await`: an Iris message that a provider has finished
-(D16) is voluntary.
+(D16) is voluntary. A request cancellation observed after the handoff can leave the background
+task running even if the caller misses the handle response.
 
 If a client times out a `wait: true` start or reply, the caller has no handle for that
 delegation. A caller whose `await` times out keeps its handles. Kimi Code documents a

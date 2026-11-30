@@ -44,6 +44,10 @@ impl Registry {
         activity: Activity,
     ) -> ToolOutcome {
         let mut result = Envelope::new(p, &args);
+        let Some(slot) = self.background.try_acquire_slot() else {
+            result.fail(busy_failure());
+            return result.outcome();
+        };
         let (turn, call_deadline) = match self
             .prepare_turn(p, reply, &args, &cancel, activity.clone(), result.started())
             .await
@@ -55,21 +59,23 @@ impl Registry {
             }
         };
         if !turn.wait {
+            #[cfg(feature = "test-tools")]
+            pause_background_handoff(&cancel, call_deadline).await;
             let bg_cancel = activity.shutdown_token();
-            let task = match await_bounded(
-                async {
-                    self.background
-                        .try_start(p.name, bg_cancel.clone(), activity.clone())
-                        .ok_or_else(busy_failure)
-                },
-                call_deadline,
+            let task = match slot.start(
+                p.name,
+                bg_cancel.clone(),
+                activity.clone(),
                 &cancel,
-                "Starting the background delegation",
-            )
-            .await
-            {
+                call_deadline,
+            ) {
                 Ok(task) => task,
                 Err(error) => {
+                    #[cfg(feature = "test-tools")]
+                    write_test_marker(&format!(
+                        "proxenos test background handoff: {}",
+                        error.message
+                    ));
                     result.fail(error);
                     return result.outcome();
                 }
@@ -105,10 +111,6 @@ impl Registry {
                 .to_string(),
             };
         }
-        let Some(_slot) = self.background.try_acquire_slot() else {
-            result.fail(busy_failure());
-            return result.outcome();
-        };
         let outcome = self
             .execute(
                 p,
@@ -123,6 +125,7 @@ impl Registry {
         if let Err(error) = outcome {
             result.fail(error);
         }
+        drop(slot);
         result.outcome()
     }
 
@@ -540,14 +543,29 @@ fn save_lock_markers_enabled() -> bool {
 }
 
 #[cfg(feature = "test-tools")]
-fn write_lock_marker(marker: &str) {
+fn write_test_marker(marker: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{marker}");
+}
+
+#[cfg(feature = "test-tools")]
+async fn pause_background_handoff(cancel: &CancellationToken, deadline: Instant) {
+    let wait_for_cancellation = match std::env::var("PROXENOS_TEST_BACKGROUND_HANDOFF").as_deref() {
+        Ok("cancel") => true,
+        Ok("deadline") => false,
+        _ => return,
+    };
+    write_test_marker("proxenos test background handoff: preflight complete");
+    if wait_for_cancellation {
+        cancel.cancelled().await;
+    } else {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+    }
 }
 
 #[cfg(feature = "test-tools")]
 fn emit_lock_marker(marker: &str) {
     if save_lock_markers_enabled() {
-        write_lock_marker(marker);
+        write_test_marker(marker);
     }
 }
 
@@ -559,9 +577,9 @@ async fn acquire_reply_key_lock(
         match key_lock.try_lock() {
             Ok(guard) => guard,
             Err(_) => {
-                write_lock_marker("proxenos test session reply: waiting for key lock");
+                write_test_marker("proxenos test session reply: waiting for key lock");
                 let guard = key_lock.lock().await;
-                write_lock_marker("proxenos test session reply: acquired key lock");
+                write_test_marker("proxenos test session reply: acquired key lock");
                 guard
             }
         }
