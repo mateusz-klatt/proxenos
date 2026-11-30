@@ -1,4 +1,4 @@
-# 004. Cursor replies require remembered starts
+# 005. Cursor replies require remembered starts
 
 On 2026-11-30, Cursor Agent 2026.11.22-e9042b2 on macOS returned success for a
 reply to a UUID it had never seen. It started an empty session under that UUID,

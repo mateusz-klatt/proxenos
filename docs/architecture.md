@@ -1466,7 +1466,7 @@ explicit settings in this case. It cannot check that the settings a caller then 
 forgotten start. For Cursor, a missing start is an `invalid_request` before CLI launch, including
 when the caller supplies settings. Sessions started outside Proxenos or whose settings are gone
 from both the cache and session store cannot be continued through Proxenos. Cursor can silently
-create an empty session under an unknown ID. See [ADR 004](adr/004-cursor-replies-require-remembered-starts.md).
+create an empty session under an unknown ID. See [ADR 005](adr/005-cursor-replies-require-remembered-starts.md).
 A reply may change the mode where the CLI accepts it. Codex and Claude keep the start's developer
 instructions, including its mode, for the session. Proxenos refuses a change before dispatch.
 
