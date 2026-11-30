@@ -305,6 +305,14 @@ impl Registry {
             };
             result.observe(&attempt, p, &turn);
             let finished = &attempt.finished;
+            if let Some(id) = &turn.starting_session_id
+                && finished.spawned
+                && (matches!(finished.ending, Ending::TimedOut | Ending::Cancelled)
+                    || finished.signal.is_some()
+                    || is_memory_limit(finished))
+            {
+                result.unconfirmed_start_id = Some(id.clone());
+            }
             if let Some(error) = attempt.error {
                 result.report = Report {
                     thread_id: result.report.thread_id.take(),
@@ -313,7 +321,11 @@ impl Registry {
                 break Err(error);
             }
             let prior_thread = retry.then(|| result.report.thread_id.take()).flatten();
-            result.report = (p.parse)(finished, &attempt.output, turn.thread_id.as_deref());
+            let expected = turn
+                .thread_id
+                .as_deref()
+                .or(turn.starting_session_id.as_deref());
+            result.report = (p.parse)(finished, &attempt.output, expected);
             if result.report.thread_id.is_none() {
                 result.report.thread_id = prior_thread;
             }
@@ -343,10 +355,14 @@ impl Registry {
                     ));
                 }
                 Ending::TimedOut => {
-                    break Err(Failure::new(
+                    let mut failure = Failure::new(
                         FailureKind::Timeout,
-                        "The provider exceeded the call's deadline.",
-                    ));
+                        "The provider exceeded the call's deadline. Edits on disk are not rolled back.",
+                    );
+                    if p.name == "grok" && finished.spawned && finished.stdout.total == 0 {
+                        failure.message.push_str(" Grok may be waiting on user MCP servers that are still starting. Check `grok mcp list`. An operator can disable servers with `disabled_mcp_servers` in ~/.grok/config.toml.");
+                    }
+                    break Err(failure);
                 }
                 Ending::Cancelled => {
                     break Err(Failure::new(

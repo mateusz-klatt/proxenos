@@ -1,4 +1,4 @@
-//! D2 wire result. A CLI can supply the fields in `reported` only.
+//! D2 wire result. A CLI can supply only fields in `reported`.
 
 mod content;
 mod redact;
@@ -132,11 +132,12 @@ pub struct Envelope {
     observed_failure: Option<Failure>,
     observed: Value,
     pub report: Report,
+    pub unconfirmed_start_id: Option<String>,
     report_redacted: bool,
     redacted: bool,
     attempts: Vec<Value>,
     accounting: Option<Accounting>,
-    not_claimed: &'static [&'static str],
+    not_claimed: Vec<&'static str>,
     access_not_claimed: &'static [&'static str],
 }
 
@@ -152,11 +153,12 @@ impl Envelope {
             state: "finished",
             observed_failure: None,
             report: Report::default(),
+            unconfirmed_start_id: None,
             report_redacted: false,
             redacted: false,
             attempts: Vec::new(),
             accounting: None,
-            not_claimed: provider.not_claimed,
+            not_claimed: [BASE_NOT_CLAIMED, provider.not_claimed].concat(),
             access_not_claimed: &[],
             observed: json!({
                 "provider": provider.name,
@@ -237,7 +239,13 @@ impl Envelope {
         failure.message
     }
 
-    pub fn fail(&mut self, failure: Failure) {
+    pub fn fail(&mut self, mut failure: Failure) {
+        if let Some(id) = self.unconfirmed_start_id.take() {
+            self.report.thread_id = Some(id);
+            self.not_claimed
+                .push("Grok persisted a resumable session for the UUID chosen by Proxenos.");
+            failure.message.push_str(" Proxenos chose the session UUID. You can try it with grok-reply using the original settings. Proxenos has not verified that Grok saved a resumable session.");
+        }
         self.state = if failure.kind == FailureKind::Cancellation {
             "cancelled"
         } else {
@@ -296,16 +304,14 @@ impl Envelope {
         self.observed["attempts"] = json!(self.attempts);
         self.observed["accounting"] = json!(self.accounting);
         self.observed["redacted"] = json!(self.redacted);
-        let mut not_claimed = BASE_NOT_CLAIMED.to_vec();
-        not_claimed.extend_from_slice(self.not_claimed);
-        not_claimed.extend_from_slice(self.access_not_claimed);
+        self.not_claimed.extend_from_slice(self.access_not_claimed);
         let failure = self.top_level_failure();
         let value = json!({
             "schema_version": 1,
             "failure": failure,
             "observed": self.observed,
             "reported": self.report,
-            "not_claimed": not_claimed
+            "not_claimed": self.not_claimed
         });
         (self.state, value)
     }

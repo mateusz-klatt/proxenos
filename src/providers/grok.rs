@@ -3,10 +3,9 @@
 use std::path::Path;
 
 use serde_json::Value;
+use uuid::Uuid;
 
-use super::{
-    CommandLine, Failure, Provider, Report, Turn, is_canonical_uuid, is_valid_model, token_usage,
-};
+use super::{CommandLine, Failure, Provider, Report, Turn, is_valid_model, token_usage};
 use crate::envelope::FailureKind;
 use crate::supervise::Finished;
 
@@ -19,15 +18,24 @@ pub(super) const SPEC: Provider = super::full_access_print! {
 };
 
 fn prepare(turn: &mut Turn) -> Result<(), String> {
-    turn.require_session_uuid("Grok")
+    turn.require_session_uuid("Grok")?;
+    if turn.thread_id.is_none() {
+        turn.starting_session_id = Some(Uuid::new_v4().to_string());
+    }
+    Ok(())
 }
 
 fn argv(turn: &Turn, _output: &Path) -> CommandLine {
-    let resume = turn
-        .thread_id
-        .iter()
-        .flat_map(|id| ["--resume".into(), id.into()]);
-    CommandLine::for_print_turn(turn, &["--always-approve"], resume)
+    let (flag, id) = match &turn.thread_id {
+        Some(id) => ("--resume", id),
+        None => (
+            "--session-id",
+            turn.starting_session_id
+                .as_ref()
+                .expect("Grok start preflight chose a session UUID"),
+        ),
+    };
+    CommandLine::for_print_turn(turn, &["--always-approve"], [flag.into(), id.into()])
 }
 
 // A model usage entry records model calls. Multiple entries do not identify one answer model.
@@ -64,16 +72,16 @@ fn parse(run: &Finished, _output: &str, expected: Option<&str>) -> Report {
     if run.code != Some(0) {
         return report;
     }
-    let id = value["sessionId"]
+    let Some(id) = value["sessionId"]
         .as_str()
-        .filter(|id| is_canonical_uuid(id));
-    if id.is_none() || expected.is_some() && expected != id {
+        .filter(|id| Some(*id) == expected)
+    else {
         report.failure = Some(Failure::new(
             FailureKind::Unknown,
             "Grok did not confirm the session UUID.",
         ));
         return report;
-    }
+    };
     if value["stopReason"] != "end_turn" || value["num_turns"].as_u64().is_none_or(|n| n == 0) {
         report.failure = Some(Failure::new(
             FailureKind::Unknown,
@@ -89,7 +97,7 @@ fn parse(run: &Finished, _output: &str, expected: Option<&str>) -> Report {
         return report;
     };
     report.completed = true;
-    report.thread_id = id.map(str::to_owned);
+    report.thread_id = Some(id.to_owned());
     report.content = Some(text.to_owned());
     report.model = sole_model(&value["modelUsage"]);
     report.usage = token_usage(

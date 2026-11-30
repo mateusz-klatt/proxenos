@@ -1,5 +1,9 @@
-use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::common::{WAIT, text};
 use crate::provider_support::{
     AUTHENTICATION_DIAGNOSTIC, AUTHENTICATION_FAILURE_MESSAGE, Fleet, assert_observed_failure,
     assert_reported_failure, call,
@@ -14,24 +18,40 @@ const MISSING_ERR: &str = include_str!("../fixtures/grok/captured-unknown-sessio
 const SESSION: &str = "01a21907-cf8c-7550-ad5c-dadebae7ae4b";
 const ABSENT: &str = "00000000-0000-4000-8000-000000000001";
 
+fn echo_session(mut result: Value, flag: &str) -> Value {
+    result["sessionId"] = json!("{{arg}}");
+    json!({"stdout": result.to_string(), "stdout_arg": flag})
+}
+
 #[test]
-fn native_start_and_reply_report_per_invocation_usage_and_explicit_session() {
+fn start_and_reply_report_per_invocation_usage_and_confirm_the_session() {
     let fleet = Fleet::new(&["grok"]);
-    fleet.script("grok", json!([{"stdout":START},{"stdout":REPLY}]));
+    fleet.script(
+        "grok",
+        json!([
+            echo_session(serde_json::from_str(START).unwrap(), "--session-id"),
+            echo_session(serde_json::from_str(REPLY).unwrap(), "--resume"),
+            {"stdout": REPLY}
+        ]),
+    );
     let mut server = fleet.server("codex");
     let start = call(
         &mut server,
         "grok",
         json!({"prompt":"--detail","model":"proxenos-local","effort":"medium","cwd":fleet.root,"instructions":"Check the example."}),
     );
+    let session = start["reported"]["thread_id"].as_str().unwrap();
+    let parsed = Uuid::parse_str(session).unwrap();
+    assert_eq!(parsed.get_version_num(), 4);
+    assert_eq!(session, parsed.to_string());
     let reply = call(
         &mut server,
         "grok-reply",
-        json!({"prompt":"Review it again.","thread_id":SESSION}),
+        json!({"prompt":"Review it again.","thread_id":session}),
     );
     for (result, n) in [(&start, 1), (&reply, 2)] {
         assert_eq!(result["observed"]["state"], "finished", "{result}");
-        assert_eq!(result["reported"]["thread_id"], SESSION);
+        assert_eq!(result["reported"]["thread_id"], session);
         assert_eq!(result["reported"]["model"], "proxenos-local");
         assert_eq!(
             result["reported"]["content"],
@@ -57,9 +77,7 @@ fn native_start_and_reply_report_per_invocation_usage_and_explicit_session() {
             .map(|s| s.as_str().unwrap())
             .collect();
         let mut expected = vec!["--output-format", "json", "--always-approve"];
-        if i == 1 {
-            expected.extend(["--resume", SESSION]);
-        }
+        expected.extend([if i == 0 { "--session-id" } else { "--resume" }, session]);
         expected.extend([
             "--model",
             "proxenos-local",
@@ -77,6 +95,151 @@ fn native_start_and_reply_report_per_invocation_usage_and_explicit_session() {
         }));
         assert_eq!(invocation["env"]["CLAUDE_DELEGATOR_GROK_DEPTH"], "1");
     }
+
+    let captured = call(
+        &mut server,
+        "grok-reply",
+        json!({"prompt":"check","thread_id":SESSION,"cwd":fleet.root,"mode":"advisory","access":"full"}),
+    );
+    assert!(captured["failure"].is_null(), "{captured}");
+    assert_eq!(captured["reported"]["thread_id"], SESSION);
+    assert_eq!(
+        captured["reported"]["content"],
+        reply["reported"]["content"]
+    );
+    assert_eq!(captured["reported"]["usage"], reply["reported"]["usage"]);
+    assert_eq!(
+        captured["observed"]["attempts"][0]["stdout_bytes"],
+        REPLY.len()
+    );
+}
+
+#[test]
+fn silent_timeout_suggests_mcp_startup_and_returns_the_id_for_a_reply_attempt() {
+    let fleet = Fleet::new(&["grok"]);
+    fleet.script(
+        "grok",
+        json!([
+            {"sleep_ms": 60_000},
+            echo_session(serde_json::from_str(REPLY).unwrap(), "--resume")
+        ]),
+    );
+    let mut server = fleet.server("codex");
+    server.request(1, "tools/list", json!({}));
+    let timed = call(
+        &mut server,
+        "grok",
+        json!({"prompt": "check", "cwd": fleet.root, "timeout_ms": 4_000}),
+    );
+    assert_observed_failure(&timed, "timeout", "exceeded the call's deadline");
+    assert_interrupted_start(&fleet, &timed, 0);
+    let message = timed["failure"]["message"].as_str().unwrap();
+    for detail in [
+        "Proxenos chose",
+        "grok-reply",
+        "Edits on disk are not rolled back.",
+        "may be waiting",
+        "grok mcp list",
+        "disabled_mcp_servers",
+        "~/.grok/config.toml",
+    ] {
+        assert!(message.contains(detail), "missing {detail:?}: {timed}");
+    }
+
+    let id = &timed["reported"]["thread_id"];
+    let reply = call(
+        &mut server,
+        "grok-reply",
+        json!({"prompt": "try to resume", "thread_id": id, "cwd": fleet.root, "mode": "advisory", "access": "full"}),
+    );
+    assert!(reply["failure"].is_null(), "{reply}");
+    assert_eq!(reply["reported"]["thread_id"], *id);
+    assert_eq!(reply["reported"]["content"], "Proxenos fixture answer 2.");
+    fleet.assert_steps_remaining("grok", 0);
+}
+
+#[test]
+fn timeout_with_one_stdout_byte_omits_the_mcp_startup_hint() {
+    let fleet = Fleet::new(&["grok"]);
+    fleet.script("grok", json!([{"stdout": " ", "sleep_ms": 60_000}]));
+    let mut server = fleet.server("codex");
+    server.request(1, "tools/list", json!({}));
+    let timed = call(
+        &mut server,
+        "grok",
+        json!({"prompt": "check", "timeout_ms": 4_000}),
+    );
+    assert_observed_failure(&timed, "timeout", "exceeded the call's deadline");
+    assert_interrupted_start(&fleet, &timed, 1);
+    let message = timed["failure"]["message"].as_str().unwrap();
+    assert!(!message.contains("grok mcp list"), "{timed}");
+    assert!(!message.contains("disabled_mcp_servers"), "{timed}");
+}
+
+#[test]
+fn cancelled_background_start_returns_its_chosen_id_without_a_timeout_hint() {
+    let fleet = Fleet::new(&["grok"]);
+    let ready = fleet.root.join("grok.ready");
+    fleet.script(
+        "grok",
+        json!([{"ready": ready, "wait_for": fleet.root.join("never created")}]),
+    );
+    let mut server = fleet.server("codex");
+    let mut control = |id, tool, args| {
+        let response = server.call(id, tool, args);
+        assert_ne!(response["result"]["isError"], true, "{response}");
+        serde_json::from_str::<Value>(text(&response)).unwrap()
+    };
+    let started = control(1, "grok", json!({"prompt": "check", "wait": false}));
+    let handle = started["handle"].as_str().unwrap();
+    let until = Instant::now() + WAIT;
+    while !ready.exists() {
+        assert!(Instant::now() < until, "Grok stub did not start: {started}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let cancelled = control(2, "cancel", json!({"handle": handle}));
+    assert_eq!(cancelled["cancel_requested"], true, "{cancelled}");
+    let done = control(3, "await", json!({"handles": [handle]}));
+    let result = &done["results"][0]["result"];
+    assert_observed_failure(result, "cancellation", "was cancelled");
+    assert_interrupted_start(&fleet, result, 0);
+    let message = result["failure"]["message"].as_str().unwrap();
+    assert!(!message.contains("grok mcp list"), "{result}");
+}
+
+fn assert_interrupted_start(fleet: &Fleet, result: &Value, stdout_bytes: u64) {
+    let attempt = &result["observed"]["attempts"][0];
+    assert_eq!(attempt["operation"], "start", "{result}");
+    assert_eq!(attempt["stdout_bytes"], stdout_bytes, "{result}");
+    assert!(
+        result["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("has not verified that Grok saved a resumable session"),
+        "{result}"
+    );
+    assert!(result["reported"]["content"].is_null(), "{result}");
+    let records = fleet.records();
+    let start = records
+        .iter()
+        .find(|record| record["args"][0] == "--output-format")
+        .expect("Grok stub was not invoked for the start");
+    let id = start["args"]
+        .as_array()
+        .unwrap()
+        .windows(2)
+        .find(|pair| pair[0] == "--session-id")
+        .map(|pair| &pair[1])
+        .expect("Grok stub received no session ID");
+    let parsed = Uuid::parse_str(id.as_str().unwrap()).unwrap();
+    assert_eq!(parsed.get_version_num(), 4);
+    assert_eq!(result["reported"]["thread_id"], *id, "{result}");
+    assert!(
+        result["not_claimed"].as_array().unwrap().contains(&json!(
+            "Grok persisted a resumable session for the UUID chosen by Proxenos."
+        )),
+        "{result}"
+    );
 }
 
 #[test]
@@ -167,10 +330,10 @@ fn native_failure_json_preserves_the_difference_between_login_and_unsearched_rem
     assert_observed_failure(&empty, "abnormal_exit", "exit code 1");
 }
 
-fn altered(field: &str, replacement: Value) -> String {
+fn altered(field: &str, replacement: Value) -> Value {
     let mut event: Value = serde_json::from_str(START).unwrap();
     event[field] = replacement;
-    event.to_string()
+    event
 }
 
 #[test]
@@ -200,18 +363,23 @@ fn incomplete_foreign_and_nonzero_results_never_return_candidate_answer_bytes() 
     fleet.script(
         "grok",
         json!([
-            {"stdout":altered("sessionId",json!("any title"))},
+            {"stdout":altered("sessionId",json!("any title")).to_string()},
+            {"stdout":START},
             {"stdout":REPLY},
-            {"stdout":altered("stopReason",json!("max_tokens"))},
-            {"stdout":altered("num_turns",json!(0))},
-            {"stdout":altered("text",json!("   "))},
+            echo_session(altered("stopReason",json!("max_tokens")), "--session-id"),
+            echo_session(altered("num_turns",json!(0)), "--session-id"),
+            echo_session(altered("text",json!("   ")), "--session-id"),
             {"code":9,"stdout":START},
             {"stdout":"not a JSON result"}
         ]),
     );
     let mut server = fleet.server("codex");
-    let invalid = call(&mut server, "grok", json!({"prompt":"check"}));
-    assert_reported_failure(&invalid, None, "unknown", "confirm the session");
+    for _ in 0..2 {
+        let unmatched = call(&mut server, "grok", json!({"prompt":"check"}));
+        assert_reported_failure(&unmatched, None, "unknown", "confirm the session");
+        assert!(unmatched["reported"]["thread_id"].is_null());
+        assert!(unmatched["reported"]["content"].is_null());
+    }
     let foreign = call(
         &mut server,
         "grok-reply",
@@ -254,11 +422,17 @@ fn model_breakdowns_are_attributed_only_to_one_named_model_and_counts_are_allowl
     fleet.script(
         "grok",
         json!([
-            {"stdout":mixed.to_string()},
-            {"stdout":altered("modelUsage",json!({}))},
-            {"stdout":altered("modelUsage",json!({"a":{"modelCalls":0}}))},
-            {"stdout":altered("modelUsage",Value::Null)},
-            {"stdout":altered("usage",json!({"unrelated":"field"}))}
+            echo_session(mixed, "--session-id"),
+            echo_session(altered("modelUsage", json!({})), "--session-id"),
+            echo_session(
+                altered("modelUsage", json!({"a":{"modelCalls":0}})),
+                "--session-id"
+            ),
+            echo_session(altered("modelUsage", Value::Null), "--session-id"),
+            echo_session(
+                altered("usage", json!({"unrelated":"field"})),
+                "--session-id"
+            )
         ]),
     );
     let mut server = fleet.server("codex");
@@ -280,4 +454,8 @@ fn model_breakdowns_are_attributed_only_to_one_named_model_and_counts_are_allowl
     }
     let no_counts = call(&mut server, "grok", json!({"prompt":"check"}));
     assert!(no_counts["reported"]["usage"].is_null());
+    assert_ne!(
+        no_counts["reported"]["thread_id"],
+        several["reported"]["thread_id"]
+    );
 }

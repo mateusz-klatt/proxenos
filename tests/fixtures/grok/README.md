@@ -6,6 +6,9 @@ stub. Other JSON assembled in the tests is synthetic.
 
 ## Local model start and resume
 
+The captured start used Grok's own UUID. Tests of a Proxenos-chosen UUID use synthetic replay
+where the stub echoes the `--session-id` it received.
+
 A fresh profile selected a custom model named `proxenos-local` through
 `[models].default`. Its `[model.proxenos-local]` entry used the
 `chat_completions` API backend and a loopback `base_url`. The model's

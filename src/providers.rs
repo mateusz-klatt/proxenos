@@ -87,15 +87,15 @@ pub struct CommandLine {
 }
 
 impl CommandLine {
-    /// Build a JSON print invocation around the CLI's own access and resume switches.
+    /// Build a JSON print invocation around the CLI's own access and session switches.
     fn for_print_turn(
         turn: &Turn,
         flags: &[&str],
-        resume: impl IntoIterator<Item = OsString>,
+        session: impl IntoIterator<Item = OsString>,
     ) -> Self {
         let mut args = vec![OsString::from("--output-format"), "json".into()];
         args.extend(flags.iter().copied().map(OsString::from));
-        args.extend(resume);
+        args.extend(session);
         if let Some(model) = &turn.settings.model {
             args.extend(["--model".into(), model.into()]);
         }
@@ -159,6 +159,8 @@ fn serialize_cwd<S: serde::Serializer>(path: &Path, serializer: S) -> Result<S::
 #[derive(Clone)]
 pub struct Turn {
     pub thread_id: Option<String>,
+    /// The session ID supplied to a start, when the provider accepts a caller-chosen ID.
+    pub starting_session_id: Option<String>,
     pub settings: Settings,
     pub timeout_ms: u64,
     pub prompt: String,
@@ -426,6 +428,7 @@ impl Provider {
         }
         Ok(Turn {
             thread_id: text("thread_id").map(str::to_owned),
+            starting_session_id: None,
             settings,
             timeout_ms,
             prompt,
