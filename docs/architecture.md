@@ -46,21 +46,23 @@ yet, and `catalog` (D8, D13) is not yet implemented.
 - The server leaves out the client's own provider, so no client delegates to itself.
 - It lists a provider only when that provider's CLI is found. A CLI that is found but fails its
   version check stays listed, and a call to it answers with the reason.
-- Finding and checking the CLIs never delays the MCP handshake. Both start in parallel, once,
-  when a tool list or a call first needs discovery, and each check has its own time limit. The
-  tool list waits only until each CLI has been found or ruled out. It does not wait for version
-  checks: a CLI that is found is listed while its check is still running, and a failed check
-  stays listed. A call waits for that provider's check. A check that failed, or that was
-  cancelled because the request which started it was cancelled, is run again on the next call.
-  A timeout caused only by the caller's own deadline is that caller's answer and does not
-  replace the shared check, so another caller that still has time runs the check again.
-  Otherwise what was found holds until the server restarts.
+- Finding the CLIs never delays the MCP handshake. Locating starts in parallel, once, when a
+  tool list or a call first needs discovery. The tool list waits only until each CLI has been
+  found or ruled out, and it does not start a version check. A found CLI is listed before it
+  has been version-checked. A call runs that provider's check when no successful check is
+  remembered, bounded by the call's deadline and by a ten-second cap. A check that succeeds is
+  remembered for the life of the process. A check that fails, times out, or is cancelled is not
+  remembered, so the next call runs it again. Concurrent calls that find no remembered success
+  may each run the check. On Windows an npm shim's check starts Node, which can take hundreds
+  of milliseconds; that cost is paid by the call, not by the list. What was found holds until
+  the server restarts.
 - "Not found", "found but its check failed" and "found behind a launcher Proxenos cannot follow"
   are three different answers. Calling an installed CLI missing sends its user looking in the
   wrong place.
 
-What this cannot do: the list can name a CLI whose version check has not finished, so a following
-call can still wait for that check or learn that it failed.
+What this cannot do: the list can name a CLI that has not been version-checked. The first call
+to that provider pays for the check and can still learn that it failed. A failed check is not
+remembered, so later calls run it again until one succeeds.
 
 Why: one registration for each client instead of seven or eight, and nothing to repair when a CLI
 is installed or removed. A crash now takes every provider's tools with it for that session, which
@@ -700,8 +702,8 @@ install locations.
 
 What this cannot do: on macOS, a newly installed or updated CLI binary can incur first-run
 Gatekeeper (`AppleSystemPolicy`) verification on its initial `exec`, which may take several
-seconds or exceed the ten-second version-probe deadline. Because a failed probe is re-checked on
-the next call, a subsequent call can succeed once macOS caches the verification.
+seconds or exceed the ten-second version-probe deadline. A failed probe is not remembered, so
+the next call runs the check again and can succeed once macOS caches the verification.
 
 ### D8. Data ships inside the binary and can be overlaid
 

@@ -1,5 +1,7 @@
-//! Resolve provider CLIs once per server. Version checks use the same process ownership and
-//! cancellation as a turn. A negative check can recover on the next call without a restart.
+//! Resolve provider CLIs once per server. The tool list publishes each location and does not
+//! probe. A call probes that provider when no successful check is remembered. The probe uses
+//! the same process ownership and cancellation as a turn. A failed check is not remembered, so
+//! the next call probes again.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -10,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Mutex, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::client::Client;
@@ -19,8 +21,8 @@ use crate::mcp::Activity;
 use crate::providers::{self, Provider};
 use crate::supervise::{self, Ending, Launch};
 
-/// Own limit of a version probe. A caller's deadline may be sooner; that timeout is the
-/// caller's answer and must not replace the shared check.
+/// Own limit of a version probe. A caller's deadline may be sooner; the probe stops at the
+/// earlier of the two. The result is cached only when the probe succeeds.
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
 
 #[cfg(windows)]
@@ -173,18 +175,9 @@ pub async fn locate_for_usage(
 
 struct Located {
     executable: Result<Executable, Failure>,
-    check: Mutex<Result<(), DiscoveryError>>,
-    /// Set after the first check result is stored, and before that lock is released.
-    /// A caller samples this before taking [`Self::check`], so one that overlapped the
-    /// first probe shares it instead of starting a second.
-    initial_done: AtomicBool,
-}
-
-fn unfinished_check() -> Result<(), DiscoveryError> {
-    Err(DiscoveryError::from(Failure::new(
-        FailureKind::Launch,
-        "Version check did not finish.",
-    )))
+    /// Set only after a probe exits successfully. A failure, timeout, or cancellation is not
+    /// stored, so the next call probes again. Concurrent callers may each probe.
+    verified: AtomicBool,
 }
 
 type ProviderSlot = watch::Receiver<Option<Arc<Located>>>;
@@ -203,54 +196,28 @@ impl Discovery {
         }
     }
 
-    fn slots(&self, cancel: &CancellationToken, activity: Activity) -> Slots {
+    fn slots(&self, activity: Activity) -> Slots {
         let mut guard = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(slots) = &*guard {
             return slots.clone();
         }
-        let scan_cancel = cancel.child_token();
         let mut slots = BTreeMap::new();
         for provider in providers::ALL
             .iter()
             .filter(|provider| provider.name != self.client.name())
         {
             let (publish, done) = watch::channel(None);
-            let cancel = scan_cancel.clone();
             let activity = activity.clone();
             tokio::spawn(async move {
                 let executable = tokio::task::spawn_blocking(move || locate(provider))
                     .await
                     .expect("resolver finished");
-                // Publish the location while the check lock is held, so the tool list can
-                // return as soon as every CLI is found. Callers that need the version check
-                // block on the lock until the probe stores its result.
-                let located = Arc::new(Located {
+                // Publish the location and stop. The call that needs this provider probes it.
+                // Nothing unfinished is shared between callers.
+                let _ = publish.send(Some(Arc::new(Located {
                     executable,
-                    check: Mutex::new(unfinished_check()),
-                    initial_done: AtomicBool::new(false),
-                });
-                let mut check = located.check.lock().await;
-                let _ = publish.send(Some(Arc::clone(&located)));
-                if cancel.is_cancelled() {
-                    #[cfg(feature = "test-tools")]
-                    eprintln!("proxenos: discovery skipped version check after cancellation");
-                    *check = Err(DiscoveryError::from(Failure::new(
-                        FailureKind::Cancellation,
-                        "Version check was cancelled.",
-                    )));
-                    located.initial_done.store(true, Ordering::Release);
-                    drop(check);
-                    drop(activity);
-                    return;
-                }
-                *check = match &located.executable {
-                    Ok(exe) => probe(exe, &cancel, None, activity.clone())
-                        .await
-                        .map(|_| ()),
-                    Err(error) => Err(DiscoveryError::from(error.clone())),
-                };
-                located.initial_done.store(true, Ordering::Release);
-                drop(check);
+                    verified: AtomicBool::new(false),
+                })));
                 drop(activity);
             });
             slots.insert(provider.name, done);
@@ -264,10 +231,10 @@ impl Discovery {
         cancel: &CancellationToken,
         activity: Activity,
     ) -> Vec<&'static str> {
-        let slots = self.slots(cancel, activity);
+        let slots = self.slots(activity);
         let mut visible = Vec::new();
         for (name, slot) in slots {
-            let Ok((entry, _)) = await_slot(slot, cancel, None).await else {
+            let Ok(entry) = await_slot(slot, cancel, None).await else {
                 #[cfg(feature = "test-tools")]
                 eprintln!("proxenos: discovery list cancelled before locate finished");
                 return Vec::new();
@@ -287,41 +254,23 @@ impl Discovery {
         activity: Activity,
     ) -> Result<Executable, DiscoveryError> {
         // The registry has already matched this tool against the visible provider declarations.
-        let slot = self.slots(cancel, activity.clone())[name].clone();
-        let (entry, checked_before) = await_slot(slot, cancel, Some(deadline)).await?;
+        let slot = self.slots(activity.clone())[name].clone();
+        let entry = await_slot(slot, cancel, Some(deadline)).await?;
         let executable = entry
             .executable
             .as_ref()
-            .map_err(|error| DiscoveryError::from(error.clone()))?;
-        // Printed after the sample and before the lock, so a test can cancel the request
-        // that started the probe while this caller still overlaps it.
-        #[cfg(feature = "test-tools")]
-        if !checked_before && env::var_os("PROXENOS_TEST_DISCOVERY_CHECK_WAIT").is_some() {
-            eprintln!("proxenos: discovery caller waiting on the first version check");
+            .map_err(|error| DiscoveryError::from(error.clone()))?
+            .clone();
+        if entry.verified.load(Ordering::Acquire) {
+            return Ok(executable);
         }
-        let mut check = wait_for(entry.check.lock(), cancel, Some(deadline)).await?;
-        // `checked_before` means this provider's first check was already stored before the
-        // caller waited. A caller that overlaps that probe shares its result. A stored failure
-        // is checked again, as is a cancellation from the request that started the scan: an
-        // unrelated caller gets a fresh check under its own token.
-        if let Err(previous) = &*check
-            && (checked_before
-                || (previous.failure.kind == FailureKind::Cancellation && !cancel.is_cancelled()))
-        {
-            // Taken before `probe` starts its own limit, so a deadline strictly sooner than
-            // that limit belongs to this caller. Storing the resulting timeout would make a
-            // waiter that joined the same probe, and still has time, inherit this deadline.
-            let probe_cap = Instant::now() + PROBE_LIMIT;
-            match probe(executable, cancel, Some(deadline), activity).await {
-                Err(error)
-                    if deadline < probe_cap && error.failure.kind == FailureKind::Timeout =>
-                {
-                    return Err(error);
-                }
-                outcome => *check = outcome.map(|_| ()),
+        match probe(&executable, cancel, Some(deadline), activity).await {
+            Ok(_) => {
+                entry.verified.store(true, Ordering::Release);
+                Ok(executable)
             }
+            Err(error) => Err(error),
         }
-        check.clone().map(|()| executable.clone())
     }
 }
 
@@ -329,8 +278,8 @@ async fn await_slot(
     mut done: ProviderSlot,
     cancel: &CancellationToken,
     deadline: Option<Instant>,
-) -> Result<(Arc<Located>, bool), DiscoveryError> {
-    let entry = wait_for(
+) -> Result<Arc<Located>, DiscoveryError> {
+    wait_for(
         async {
             done.wait_for(Option::is_some)
                 .await
@@ -341,11 +290,7 @@ async fn await_slot(
         cancel,
         deadline,
     )
-    .await?;
-    // Sample before the caller locks `check`. The scanner stores this flag just before
-    // releasing that lock, so a caller still overlapping the first probe observes false.
-    let checked_before = entry.initial_done.load(Ordering::Acquire);
-    Ok((entry, checked_before))
+    .await
 }
 
 async fn wait_for<T>(
@@ -410,10 +355,14 @@ async fn probe(
             FailureKind::Timeout,
             "Version check exceeded its deadline. On macOS, first-run Gatekeeper (AppleSystemPolicy) evaluation can exceed this limit; the next call retries the check.",
         ))),
-        Ending::Cancelled => Err(DiscoveryError::from(Failure::new(
-            FailureKind::Cancellation,
-            "Version check was cancelled.",
-        ))),
+        Ending::Cancelled => {
+            #[cfg(feature = "test-tools")]
+            eprintln!("proxenos: discovery version check cancelled");
+            Err(DiscoveryError::from(Failure::new(
+                FailureKind::Cancellation,
+                "Version check was cancelled.",
+            )))
+        }
         Ending::Exited
             if outcome.code == Some(0) && outcome.stdout.total + outcome.stderr.total > 0 =>
         {

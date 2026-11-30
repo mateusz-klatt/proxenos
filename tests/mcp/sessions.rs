@@ -89,8 +89,8 @@ fn argument<'a>(record: &'a Value, flag: &str) -> Option<&'a str> {
 }
 
 fn wait_for_codex_output_removed(fleet: &Fleet, before_records: usize) {
-    // A background `--version` probe is also a codex invocation, and it can be recorded after
-    // the caller samples `before_records`. Only a turn carries `-o`.
+    // A `--version` probe is also a codex invocation, and it can be recorded after the caller
+    // samples `before_records`. Only a turn carries `-o`.
     let until = Instant::now() + crate::common::WAIT;
     let output_path = loop {
         if let Some(path) = fleet

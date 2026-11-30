@@ -1129,13 +1129,24 @@ mod unix_eperm_tests {
         } else {
             step["ready"] = json!(ready);
         }
-        fleet.script("agy", json!([step]));
+        // The one-shot injection is loaded by the next child spawn. Cache the version
+        // probe first, then arm the file, so the delegation is the spawn that loads it.
+        fleet.script(
+            "agy",
+            json!([crate::provider_support::turn("cached"), step]),
+        );
         let mut server = server_with_eperm_spec(&fleet, &spec);
+        let cached = call(
+            &mut server,
+            "antigravity",
+            json!({"prompt": "cache the probe"}),
+        );
+        assert_eq!(cached["observed"]["state"], "finished", "{cached}");
         std::fs::write(&spec, spec_text).unwrap();
         server.start_call(2, "antigravity", json!({"prompt": "persist-eperm"}));
         wait_until("stub did not start", || ready.exists());
         assert!(!lock_is_free(&leader_lock), "leader must hold its lock");
-        let log = log_for(&fleet, 1);
+        let log = log_for(&fleet, 2);
         assert!(log.exists(), "live call should own its log");
 
         let stopped = Instant::now();
@@ -1192,6 +1203,7 @@ mod unix_eperm_tests {
         fleet.script(
             "agy",
             json!([
+                crate::provider_support::turn("cached"),
                 {"ready": timeout_ready, "wait_for": marker},
                 {"ready": cancel_ready, "wait_for": marker}
             ]),
@@ -1203,6 +1215,14 @@ mod unix_eperm_tests {
         let mut server = common::Server::start_command(command);
         server.initialize("2025-11-25");
         server.request(1, "tools/list", json!({}));
+        // Cache the version probe before the one-shot injection exists. The next spawn
+        // after the file is written is the delegation, not a --version probe.
+        let cached = call(
+            &mut server,
+            "antigravity",
+            json!({"prompt": "cache the probe"}),
+        );
+        assert_eq!(cached["observed"]["state"], "finished", "{cached}");
 
         // Timeout: EPERM is injected without delivering SIGTERM; the stub stays blocked on
         // `marker` until signal() fails its immediate exited() check and writes `marker`, then
@@ -1214,7 +1234,7 @@ mod unix_eperm_tests {
             json!({"prompt": "timeout", "timeout_ms": 2_000}),
         );
         wait_until("timed stub did not start", || timeout_ready.exists());
-        let timeout_log = log_for(&fleet, 1);
+        let timeout_log = log_for(&fleet, 2);
         let timed: Value = serde_json::from_str(common::text(&server.response(2))).unwrap();
         assert_observed_failure(&timed, "timeout", "exceeded the call's deadline");
         assert_eq!(timed["observed"]["attempts"][0]["exit_code"], 0, "{timed}");
@@ -1226,7 +1246,7 @@ mod unix_eperm_tests {
         std::fs::write(&spec, "withhold:1").unwrap();
         server.start_call(3, "antigravity", json!({"prompt": "cancel"}));
         wait_until("cancelled stub did not start", || cancel_ready.exists());
-        let cancel_log = log_for(&fleet, 2);
+        let cancel_log = log_for(&fleet, 3);
         assert!(cancel_log.exists(), "live call should own its log");
         server.close_input();
         let cancelled: Value = serde_json::from_str(common::text(&server.response(3))).unwrap();
