@@ -786,11 +786,17 @@ async fn launch(
     let mut args = exe.prefix.clone();
     let command = (p.argv)(turn, &output);
     args.extend(command.args);
+    let mut env = env_set();
+    env.extend(
+        p.delegation_env
+            .iter()
+            .map(|&(name, value)| (OsString::from(name), OsString::from(value))),
+    );
     let launch = Launch {
         program: exe.program.clone(),
         args,
         cwd: Some(turn.settings.cwd.clone()),
-        env_set: env_set(),
+        env_set: env,
         env_remove: env_remove(),
         deadline,
         memory_limit_bytes: turn.memory_limit_bytes,

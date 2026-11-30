@@ -36,6 +36,8 @@ pub struct Provider {
     pub cli: &'static str,
     /// Pairs of environment roots and stable subdirectories, in fallback order.
     pub install_dirs: &'static [(&'static str, &'static str)],
+    /// Environment overrides for delegated turns.
+    pub delegation_env: &'static [(&'static str, &'static str)],
     pub efforts: &'static [&'static str],
     /// Settings accepted by each CLI entry point. A reply inherits only those it accepts.
     pub start_settings: &'static [&'static str],
@@ -71,6 +73,7 @@ macro_rules! full_access_print {
             install_dirs: $dirs,
             #[cfg(windows)]
             install_dirs: &[],
+            delegation_env: &[],
             efforts: $efforts,
             start_settings: $crate::providers::PRINT_SETTINGS,
             reply_settings: $crate::providers::PRINT_SETTINGS,

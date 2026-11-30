@@ -15,6 +15,7 @@ use crate::supervise::Finished;
 const INTERRUPTED_TURN_HISTORY: &str = "Grok keeps the interrupted turn in the session history.";
 
 pub(super) const SPEC: Provider = Provider {
+    delegation_env: &[("IRIS_GROK_NO_WAKE", "1")],
     empty_stdout_timeout_hint: Some(concat!(
         "Grok may be waiting on user MCP servers that are still starting. Check `grok mcp list`. ",
         "An operator can disable servers with `disabled_mcp_servers` in ~/.grok/config.toml.",
