@@ -1822,11 +1822,12 @@ jobs:
               throw "Authenticode verification failed for ${arch}: expected a valid, timestamped signature from the pinned certificate."
             }
             $verInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($file)
-            if ($verInfo.ProductName -cne 'Proxenos' -or
+            if ($verInfo.CompanyName -cne 'Mateusz Klatt' -or
+                $verInfo.ProductName -cne 'Proxenos' -or
                 $verInfo.OriginalFilename -cne 'proxenos.exe' -or
                 $verInfo.ProductVersion -cne $env:RELEASE_VERSION -or
                 $verInfo.FileVersion -cne $env:RELEASE_VERSION) {
-              throw "Unexpected PE version metadata for ${arch}: ProductName=$($verInfo.ProductName), OriginalFilename=$($verInfo.OriginalFilename), ProductVersion=$($verInfo.ProductVersion), FileVersion=$($verInfo.FileVersion)."
+              throw "Unexpected PE version metadata for ${arch}: CompanyName=$($verInfo.CompanyName), ProductName=$($verInfo.ProductName), OriginalFilename=$($verInfo.OriginalFilename), ProductVersion=$($verInfo.ProductVersion), FileVersion=$($verInfo.FileVersion)."
             }
             Assert-ProxenosIconGroup ([IO.File]::ReadAllBytes($file)) $proxenosIcoBytes $arch
             "${arch}: valid timestamped signature; signer $($signature.SignerCertificate.Thumbprint); timestamp signer $($signature.TimeStamperCertificate.Subject); ProductName=$($verInfo.ProductName) $($verInfo.ProductVersion); icon group matches assets/proxenos.ico" >> $env:GITHUB_STEP_SUMMARY

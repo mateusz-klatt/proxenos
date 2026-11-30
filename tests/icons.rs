@@ -276,6 +276,7 @@ mod windows_pe {
             "missing VS_FIXEDFILEINFO signature"
         );
         for expected in [
+            "Mateusz Klatt",
             "Proxenos",
             "proxenos.exe",
             env!("CARGO_PKG_VERSION"),

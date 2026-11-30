@@ -75,6 +75,7 @@ pub fn plan(inputs: &Inputs<'_>, svg: &[u8], ico: &[u8]) -> Result<Planned, Stri
         let info = VersionInfo {
             version: inputs.version,
             product_name: "Proxenos",
+            company_name: "Mateusz Klatt",
             file_description: inputs.description,
             internal_name: "proxenos",
             original_filename: "proxenos.exe",
@@ -248,6 +249,7 @@ mod tests {
             let info = VersionInfo {
                 version: "0.1.0",
                 product_name: "Proxenos",
+                company_name: "Mateusz Klatt",
                 file_description: description,
                 internal_name: "proxenos",
                 original_filename: "proxenos.exe",

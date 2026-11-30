@@ -91,6 +91,7 @@ pub struct IcoEntry<'a> {
 pub struct VersionInfo<'a> {
     pub version: &'a str,
     pub product_name: &'a str,
+    pub company_name: &'a str,
     pub file_description: &'a str,
     pub internal_name: &'a str,
     pub original_filename: &'a str,
@@ -291,6 +292,7 @@ pub fn build_version_info(info: &VersionInfo<'_>) -> Result<Vec<u8>, String> {
     }
 
     let strings = [
+        ("CompanyName", info.company_name),
         ("FileDescription", info.file_description),
         ("FileVersion", info.version),
         ("InternalName", info.internal_name),
@@ -812,6 +814,7 @@ mod tests {
         VersionInfo {
             version,
             product_name: "Proxenos",
+            company_name: "Mateusz Klatt",
             file_description: "MCP delegation between coding-agent CLIs",
             internal_name: "proxenos",
             original_filename: "proxenos.exe",
@@ -927,6 +930,9 @@ mod tests {
         let mut needle = Vec::new();
         push_utf16_nul(&mut needle, "proxenos.exe");
         assert!(release.windows(needle.len()).any(|w| w == needle));
+        let mut company = Vec::new();
+        write_version_string(&mut company, "CompanyName", "Mateusz Klatt").expect("company name");
+        assert!(release.windows(company.len()).any(|w| w == company));
         assert!(build_version_info(&sample_version_info("not-semver")).is_err());
     }
 
