@@ -486,7 +486,7 @@ error can establish an authentication failure when that field is absent, blank o
 and a line starts with the exact `agy` sign-in prompt above. When both the JSON error and the sign-in prompt are absent, Proxenos reads other failure kinds
 from standard error. It never classifies agent-authored `response` text, and every Antigravity
 record whose reported status is not `"SUCCESS"` (including `authentication`) or whose `response` is
-empty omits `reported.content` (matching the other five providers' handling of provider-reported
+empty omits `reported.content` (matching the other six providers' handling of provider-reported
 failures; an Antigravity `SUCCESS` record paired with an observed non-zero exit or timeout still
 retains `reported.content`). On a non-zero exit or incomplete turn, captured standard error
 is inspected before truncating up to 2 KiB into `reported.diagnostic` (omitted when the turn

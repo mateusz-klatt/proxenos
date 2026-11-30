@@ -14,6 +14,7 @@ pub(crate) const SPEC: Provider = Provider {
     install_dirs: &[("HOME", ".local/bin")],
     #[cfg(windows)]
     install_dirs: &[],
+    delegation_env: &[],
     efforts: &[],
     start_settings: &["model", "cwd", "access", "mode", "instructions"],
     reply_settings: &["cwd", "access", "mode", "instructions"],

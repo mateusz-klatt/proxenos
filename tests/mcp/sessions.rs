@@ -30,7 +30,7 @@ fn marker_positions(stderr: &str, marker: &str) -> Vec<usize> {
     stderr.match_indices(marker).map(|(idx, _)| idx).collect()
 }
 
-fn sessions_root(base: &Path) -> PathBuf {
+pub(super) fn sessions_root(base: &Path) -> PathBuf {
     #[cfg(all(unix, not(target_os = "macos")))]
     return base.join(".local/state/proxenos/sessions");
     #[cfg(target_os = "macos")]
@@ -39,7 +39,7 @@ fn sessions_root(base: &Path) -> PathBuf {
     return base.join("proxenos/sessions");
 }
 
-fn single_session_file(dir: &Path) -> PathBuf {
+pub(super) fn single_session_file(dir: &Path) -> PathBuf {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())

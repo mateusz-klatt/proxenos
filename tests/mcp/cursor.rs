@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use crate::provider_support::{
     AUTHENTICATION_FAILURE_MESSAGE, Fleet, assert_observed_failure, assert_reported_failure, call,
 };
+use crate::sessions::{sessions_root, single_session_file};
 
 const START: &str = include_str!("../fixtures/cursor/synthetic-start.stdout.json");
 const REPLY: &str = include_str!("../fixtures/cursor/synthetic-reply.stdout.json");
@@ -15,6 +16,8 @@ const LOCKED_KEYCHAIN_ERR: &str =
 const SESSION: &str = "00000000-0000-4000-8000-000000000001";
 const OTHER: &str = "00000000-0000-4000-8000-000000000002";
 const NATIVE_SESSION: &str = "2353f1b4-dfcc-4024-b4f4-c36176d459c6";
+const MISSING_START_MESSAGE: &str =
+    "Proxenos has no saved start for this thread. Cursor would silently start an empty session";
 
 macro_rules! native_file {
     ($($part:literal),+) => {
@@ -132,16 +135,76 @@ fn an_unremembered_cursor_session_is_refused_before_any_cli_invocation() {
         json!({"prompt":"check","thread_id":SESSION,"cwd":fleet.root,"access":"full","mode":"advisory"}),
     ] {
         let result = call(&mut server, "cursor-reply", args);
-        assert_observed_failure(
-            &result,
-            "invalid_request",
-            "Proxenos has no saved start for this thread. Cursor would silently start an empty session",
-        );
+        assert_observed_failure(&result, "invalid_request", MISSING_START_MESSAGE);
         assert!(result["reported"]["thread_id"].is_null());
         assert!(result["reported"]["content"].is_null());
     }
     assert!(fleet.records().is_empty(), "{:?}", fleet.records());
     fleet.assert_steps_remaining("cursor-agent", 1);
+}
+
+#[track_caller]
+fn assert_reply_refused_without_cli_invocations(fleet: &Fleet, args: Value, detail: &str) {
+    let before = fleet.records();
+    let mut server = fleet.server("codex");
+    let reply = call(&mut server, "cursor-reply", args);
+    assert_observed_failure(&reply, "invalid_request", detail);
+    assert!(server.finish().0.success());
+    assert_eq!(
+        fleet.records(),
+        before,
+        "refused reply invoked cursor-agent"
+    );
+}
+
+#[test]
+fn an_ambiguous_cursor_session_is_refused_before_any_cli_invocation() {
+    let fleet = Fleet::new(&["cursor-agent"]);
+    fleet.script("cursor-agent", json!([{"stdout":START},{"stdout":START}]));
+    let mut seed = fleet.server("codex");
+    for model in ["first-model", "second-model"] {
+        let start = call(&mut seed, "cursor", json!({"prompt":"seed","model":model}));
+        assert_eq!(start["observed"]["state"], "finished", "{start}");
+        assert!(
+            start["observed"]["session_save_failure"].is_null(),
+            "{start}"
+        );
+    }
+    assert!(seed.finish().0.success());
+
+    assert_reply_refused_without_cli_invocations(
+        &fleet,
+        json!({"prompt":"check","thread_id":SESSION}),
+        "Multiple starts reported this thread_id with conflicting settings.",
+    );
+}
+
+#[test]
+fn a_corrupt_cursor_session_is_refused_before_any_cli_invocation() {
+    let fleet = Fleet::new(&["cursor-agent"]);
+    fleet.script("cursor-agent", json!([{"stdout":START}]));
+    let mut seed = fleet.server("codex");
+    let start = call(&mut seed, "cursor", json!({"prompt":"seed"}));
+    assert_eq!(start["observed"]["state"], "finished", "{start}");
+    assert!(seed.finish().0.success());
+
+    let file = single_session_file(&sessions_root(&fleet.root).join("cursor"));
+    std::fs::write(file, "{not valid json").unwrap();
+    assert_reply_refused_without_cli_invocations(
+        &fleet,
+        json!({"prompt":"check","thread_id":SESSION}),
+        "Cannot use session settings file: invalid session file:",
+    );
+}
+
+#[test]
+fn an_unremembered_cursor_session_is_refused_before_background_handoff() {
+    let fleet = Fleet::new(&["cursor-agent"]);
+    assert_reply_refused_without_cli_invocations(
+        &fleet,
+        json!({"prompt":"check","thread_id":SESSION,"wait":false}),
+        MISSING_START_MESSAGE,
+    );
 }
 
 #[test]
