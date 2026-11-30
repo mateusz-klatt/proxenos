@@ -144,11 +144,13 @@ Working set also counts shared pages in every process. Private memory was 26.5â€
 measured server. One Proxenos process lists 13 tools: five providers (the calling client's own
 provider is omitted), plus `await`, `cancel` and `usage`, with six CLIs installed.
 
-`initialize` does not wait for discovery. The first `tools/list` does, as can the first tool
-call. Discovery searches `PATH` and then known install locations (D7) for each provider CLI
-other than the client's own, in parallel. It runs a time-limited `--version` probe for each
-CLI it resolves. An earlier measurement on 2026-11-25, with four tools, gave about 223 ms. See
-#57.
+`initialize` does not wait for discovery. On v0.1.0 the first `tools/list` did, and the first
+tool call can still wait for that provider's version check. Discovery searches `PATH` and then
+known install locations (D7) for each provider CLI other than the client's own, in parallel, and
+runs a time-limited `--version` probe for each CLI it resolves. An earlier measurement on
+2026-11-25, with four tools, gave about 223 ms. See #57. The v0.1.0 list waited for those probes
+even though a failed check stays listed (D1). The list now returns when locating finishes; the
+probes still start with it and no longer delay it.
 
 ### What these results do not measure
 

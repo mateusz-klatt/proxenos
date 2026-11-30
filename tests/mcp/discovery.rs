@@ -37,6 +37,18 @@ fn version(fleet: &Fleet, cli: &str, step: Value) {
     fs::write(fleet.root.join(format!("{cli}.version")), step.to_string()).unwrap();
 }
 
+fn wait_for_records(fleet: &Fleet, n: usize) {
+    let until = Instant::now() + WAIT;
+    while fleet.records().len() < n {
+        assert!(
+            Instant::now() < until,
+            "expected at least {n} invocation records, saw {}",
+            fleet.records().len()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn first_list_freezes_discovery_and_omits_both_tools_of_the_client() {
     let fleet = Fleet::new(&["codex", "agy"]);
@@ -49,6 +61,8 @@ fn first_list_freezes_discovery_and_omits_both_tools_of_the_client() {
         assert_eq!(fleet.records().len(), probes, "handshake started discovery");
         let names = listed(&mut server);
         assert_eq!(names, [visible.to_owned(), format!("{visible}-reply")]);
+        // The list returns before the version probe is recorded. The probe still runs once.
+        wait_for_records(&fleet, probes + 1);
         assert_eq!(listed(&mut server), names);
         assert_eq!(fleet.records().len(), probes + 1);
         let record = &fleet.records()[probes];
@@ -81,14 +95,37 @@ fn absent_at_discovery_stays_absent_after_install_until_the_server_restarts() {
 #[test]
 fn failed_version_check_stays_listed_and_recovers_on_call() {
     let fleet = Fleet::new(&["agy"]);
+    let ready = fleet.root.join("fail.ready");
+    let release = fleet.root.join("fail.release");
     version(
         &fleet,
         "agy",
-        json!({"stderr":"stub initialization failed","code":17}),
+        json!({
+            "ready": ready,
+            "wait_for": release,
+            "stderr": "stub initialization failed",
+            "code": 17
+        }),
     );
     let mut server = fleet.server("claude");
     assert_eq!(listed(&mut server), ["antigravity", "antigravity-reply"]);
-    let failed = call(&mut server, "antigravity", json!({"prompt":"first"}));
+    let until = Instant::now() + WAIT;
+    while !ready.exists() {
+        assert!(Instant::now() < until, "version probe did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !release.exists(),
+        "the tool list waited for the version probe"
+    );
+    server.start_call(4, "antigravity", json!({"prompt": "first"}));
+    assert_eq!(
+        fleet.records().len(),
+        1,
+        "a call that overlaps the first probe must share it"
+    );
+    fs::write(&release, []).unwrap();
+    let failed: Value = serde_json::from_str(text(&server.response(4))).unwrap();
     assert_observed_failure(&failed, "launch", "exit code 17");
     let message = failed["observed"]["failure"]["message"].as_str().unwrap();
     assert!(
@@ -99,7 +136,11 @@ fn failed_version_check_stays_listed_and_recovers_on_call() {
         failed["reported"]["diagnostic"], "stub initialization failed",
         "{failed}"
     );
-    assert_eq!(fleet.records().len(), 2, "list and call each probed once");
+    assert_eq!(
+        fleet.records().len(),
+        1,
+        "the shared failure was not probed twice"
+    );
 
     version(
         &fleet,
@@ -117,6 +158,11 @@ fn failed_version_check_stays_listed_and_recovers_on_call() {
         failed["reported"]["diagnostic"], "version unavailable",
         "{failed}"
     );
+    assert_eq!(
+        fleet.records().len(),
+        2,
+        "a later call rechecks a stored failure"
+    );
     fs::remove_file(fleet.root.join("agy.version")).unwrap();
     fleet.script("agy", json!([turn("answer")]));
     let success = call(&mut server, "antigravity", json!({"prompt":"after repair"}));
@@ -125,8 +171,8 @@ fn failed_version_check_stays_listed_and_recovers_on_call() {
     fleet.assert_steps_remaining("agy", 0);
     assert_eq!(
         fleet.records().len(),
-        5,
-        "three failures, one working probe, one turn"
+        4,
+        "two failed probes, one working probe, one turn"
     );
 }
 
@@ -146,45 +192,174 @@ fn version_probe_timeout_reaches_the_call_as_a_typed_failure() {
 }
 
 #[test]
-fn cancelling_a_list_stops_parallel_probes_but_the_waiting_call_rechecks() {
+fn tool_list_returns_while_version_probes_are_still_running() {
     let fleet = Fleet::new(&["codex", "agy"]);
     for cli in ["codex", "agy"] {
-        version(&fleet, cli, json!({"sleep_ms":60000}));
+        version(&fleet, cli, json!({"sleep_ms": 60_000, "stdout": "9.9.9"}));
     }
     let mut server = fleet.server("claude");
-    server.send(&json!({"jsonrpc":"2.0","id":22,"method":"tools/list","params":{}}));
-    let until = Instant::now() + WAIT;
-    while fs::read(fleet.root.join("invocations"))
-        .unwrap_or_default()
-        .iter()
-        .filter(|b| **b == b'\n')
-        .count()
-        != 2
-    {
-        assert!(Instant::now() < until, "both probes should be running");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    server.start_call(
-        24,
-        "antigravity",
-        json!({"prompt":"waiting on the same probes"}),
+    let started = Instant::now();
+    let names = listed(&mut server);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "tools/list waited for the version probes: {elapsed:?}"
     );
-    assert_eq!(text(&server.call(25, "test_echo", json!({}))), "{}");
+    assert_eq!(
+        names,
+        [
+            "codex".to_owned(),
+            "codex-reply".to_owned(),
+            "antigravity".to_owned(),
+            "antigravity-reply".to_owned()
+        ]
+    );
+    wait_for_records(&fleet, 2);
+    let again = Instant::now();
+    assert_eq!(listed(&mut server), names);
+    assert!(
+        again.elapsed() < Duration::from_secs(2),
+        "a second tools/list waited for probes: {:?}",
+        again.elapsed()
+    );
+    let quiet = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < quiet {
+        assert_eq!(
+            fleet.records().len(),
+            2,
+            "the second list started another version probe: {:?}",
+            fleet.records()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Closing the client cancels the probes through server shutdown. They must not run
+    // out the 60 s sleep or the 10 s probe deadline.
+    server.close_input();
+    let (status, exit_elapsed) = server.wait_for_exit(Duration::from_secs(8));
+    assert!(status.success(), "shutdown status: {status}");
+    assert!(
+        exit_elapsed < Duration::from_secs(5),
+        "shutdown waited for the version probes: {exit_elapsed:?}"
+    );
+}
+
+#[test]
+fn cancelling_a_list_during_locate_does_not_start_version_probes() {
+    let fleet = Fleet::new(&["agy"]);
+    let ready = fleet.root.join("probe.ready");
+    let release = fleet.root.join("probe.release");
+    version(
+        &fleet,
+        "agy",
+        json!({"ready": &ready, "wait_for": &release, "stdout": "1.2.3"}),
+    );
+    fleet.script("agy", json!([turn("after the cancelled scan")]));
+    let gate_path = fleet.root.join("locate.lock");
+    fs::File::create(&gate_path).unwrap();
+    let mut command = fleet.command("claude");
+    command.env("PROXENOS_TEST_DISCOVERY_LOCATE_LOCK", &gate_path);
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    let gate = fs::File::open(&gate_path).unwrap();
+    gate.lock().unwrap();
+    server.send(&json!({"jsonrpc":"2.0","id":22,"method":"tools/list","params":{}}));
+    server.wait_for_stderr("discovery locate waiting on test gate");
+    // The list owns the scan. A call that starts while locate is still blocked must be
+    // able to time out before any CLI is published.
+    server.start_call(
+        30,
+        "antigravity",
+        json!({"prompt": "during locate", "timeout_ms": 400}),
+    );
+    let early: Value = serde_json::from_str(text(&server.response(30))).unwrap();
+    assert_observed_failure(&early, "timeout", "Version check exceeded its deadline");
+    assert!(
+        !ready.exists(),
+        "a call that timed out during locate started a version probe"
+    );
     server.send(
         &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":22}}),
     );
-    // The independent call's own version check times out. On Unix both the cancelled
-    // group and this timed-out group receive D6's three-second grace period.
-    let reply = server
-        .next_frame(Instant::now() + Duration::from_secs(30))
-        .unwrap();
-    assert_eq!(reply["id"], 24);
-    let answer: Value = serde_json::from_str(text(&reply)).unwrap();
-    assert_observed_failure(&answer, "timeout", "Version check exceeded its deadline");
-    assert_eq!(listed(&mut server).len(), 4);
-    let records = fleet.records();
-    assert_eq!(records.len(), 3);
-    assert_eq!(records.last().unwrap()["cli"], "agy");
+    server.wait_for_stderr("discovery list cancelled before locate finished");
+    gate.unlock().unwrap();
+    server.wait_for_stderr_count("discovery skipped version check after cancellation", 5);
+    assert!(
+        !ready.exists(),
+        "the cancelled list started a version probe"
+    );
+    assert_eq!(listed(&mut server), ["antigravity", "antigravity-reply"]);
+    assert!(fleet.records().is_empty(), "listing a found CLI probed it");
+    server.start_call(8, "antigravity", json!({"prompt": "run after cancel"}));
+    let until = Instant::now() + WAIT;
+    while !ready.exists() {
+        assert!(Instant::now() < until, "the call did not re-probe");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(&release, []).unwrap();
+    let answer: Value = serde_json::from_str(text(&server.response(8))).unwrap();
+    assert_eq!(answer["observed"]["state"], "finished", "{answer}");
+    assert_eq!(answer["reported"]["content"], "after the cancelled scan");
+    let version_probes = fleet
+        .records()
+        .into_iter()
+        .filter(|record| record["args"] == json!(["--version"]))
+        .count();
+    assert_eq!(
+        version_probes, 1,
+        "the call did not reuse a cancelled probe"
+    );
+    fleet.assert_steps_remaining("agy", 0);
+}
+
+#[test]
+fn a_call_waiting_on_a_cancelled_probe_checks_again() {
+    let fleet = Fleet::new(&["agy"]);
+    let ready = fleet.root.join("probe.ready");
+    let release = fleet.root.join("probe.release");
+    version(
+        &fleet,
+        "agy",
+        json!({"ready": &ready, "wait_for": &release, "stdout": "1.2.3"}),
+    );
+    fleet.script("agy", json!([turn("after the cancelled probe")]));
+    let mut command = fleet.command("claude");
+    command.env("PROXENOS_TEST_DISCOVERY_CHECK_WAIT", "1");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    server.start_call(4, "antigravity", json!({"prompt": "starter"}));
+    let until = Instant::now() + WAIT;
+    while !ready.exists() {
+        assert!(Instant::now() < until, "the starter probe did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server.start_call(5, "antigravity", json!({"prompt": "overlap"}));
+    server.wait_for_stderr("discovery caller waiting on the first version check");
+    server.send(
+        &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}}),
+    );
+    // The overlapping call sampled the check before it was stored, so it must not keep
+    // the cancellation that belonged to the request which started the scan.
+    wait_for_records(&fleet, 2);
+    fs::write(&release, []).unwrap();
+    let answer: Value = serde_json::from_str(text(&server.response(5))).unwrap();
+    assert_eq!(answer["observed"]["state"], "finished", "{answer}");
+    assert_eq!(answer["reported"]["content"], "after the cancelled probe");
+    let version_probes = fleet
+        .records()
+        .into_iter()
+        .filter(|record| record["args"] == json!(["--version"]))
+        .count();
+    assert_eq!(
+        version_probes, 2,
+        "the waiting call reused the cancelled probe"
+    );
+    fleet.assert_steps_remaining("agy", 0);
+    server.close_input();
+    let rest = server.frames_until_end();
+    assert!(
+        rest.iter().all(|frame| frame["id"] != 4),
+        "the cancelled starter was answered: {rest:?}"
+    );
 }
 
 #[test]
@@ -223,7 +398,7 @@ fn an_unlaunchable_first_path_match_wins_over_a_working_fallback() {
     fs::remove_file(broken).unwrap();
     let mut fresh = fleet.server("claude");
     assert_eq!(listed(&mut fresh), ["antigravity", "antigravity-reply"]);
-    assert_eq!(fleet.records().len(), 1);
+    wait_for_records(&fleet, 1);
 }
 
 #[test]
@@ -246,6 +421,7 @@ fn empty_and_relative_path_entries_are_skipped() {
     let mut server = Server::start_command(command);
     server.initialize("2025-11-25");
     assert_eq!(listed(&mut server), ["antigravity", "antigravity-reply"]);
+    wait_for_records(&fleet, 1);
     let records = fleet.records();
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!(records[0]["cli"], "agy");
@@ -272,6 +448,20 @@ fn discovery_waits_are_bounded_by_each_callers_deadline_and_cancellation() {
         assert!(Instant::now() < until, "initial scan probe did not start");
         std::thread::sleep(Duration::from_millis(10));
     }
+    // The list is answered from the location alone, while the probe is still held.
+    let list = server.response(1);
+    let tools: Vec<_> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .filter(|name| !name.starts_with("test_") && !matches!(*name, "await" | "cancel" | "usage"))
+        .collect();
+    assert_eq!(tools, ["antigravity", "antigravity-reply"]);
+    assert!(
+        !release1.exists(),
+        "tools/list waited for the version probe"
+    );
     let started = Instant::now();
     let timed = call(
         &mut server,
@@ -284,27 +474,46 @@ fn discovery_waits_are_bounded_by_each_callers_deadline_and_cancellation() {
         "caller waited on the shared scan past its deadline: {:?}",
         started.elapsed()
     );
+    assert_eq!(
+        fleet.records().len(),
+        1,
+        "the timed call started its own probe"
+    );
     server.start_call(2, "antigravity", json!({"prompt": "cancel waiter"}));
     server.send(
         &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}),
     );
     assert_eq!(text(&server.call(3, "test_echo", json!({}))), "{}");
     fs::write(&release1, []).unwrap();
-    let list = server.response(1);
-    let tools: Vec<_> = list["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap())
-        .filter(|name| !name.starts_with("test_") && !matches!(*name, "await" | "cancel" | "usage"))
-        .collect();
-    assert_eq!(tools, ["antigravity", "antigravity-reply"]);
 
     // Part B: callers waiting on entry.check.lock() while another call re-probes.
+    // The first failure is held until a call has shared it, so the stored result is
+    // visible before the version script is replaced.
     let fleet2 = Fleet::new(&["agy"]);
-    version(&fleet2, "agy", json!({"code": 1, "stderr": "broken"}));
+    let fail_ready = fleet2.root.join("fail.ready");
+    let fail_release = fleet2.root.join("fail.release");
+    version(
+        &fleet2,
+        "agy",
+        json!({
+            "code": 1,
+            "stderr": "broken",
+            "ready": fail_ready,
+            "wait_for": fail_release
+        }),
+    );
     let mut server2 = fleet2.server("claude");
     assert_eq!(listed(&mut server2), ["antigravity", "antigravity-reply"]);
+    let until = Instant::now() + WAIT;
+    while !fail_ready.exists() {
+        assert!(Instant::now() < until, "failing probe did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    server2.start_call(9, "antigravity", json!({"prompt": "share the failure"}));
+    fs::write(&fail_release, []).unwrap();
+    let shared: Value = serde_json::from_str(text(&server2.response(9))).unwrap();
+    assert_observed_failure(&shared, "launch", "exit code 1");
+    assert_eq!(fleet2.records().len(), 1, "the overlapping call re-probed");
     let ready2 = fleet2.root.join("reprobe.ready");
     let release2 = fleet2.root.join("reprobe.release");
     version(
@@ -490,6 +699,7 @@ mod windows {
         let mut server = Server::start_command(command);
         server.initialize("2025-11-25");
         assert_eq!(listed(&mut server), ["codex", "codex-reply"]);
+        super::wait_for_records(&fleet, 1);
         assert_eq!(fleet.records()[0]["cli"], "runner");
     }
 
@@ -593,6 +803,7 @@ mod windows {
             assert_eq!(listed(&mut server), ["codex", "codex-reply"]);
             if let Some(expected) = choice {
                 probes += 1;
+                super::wait_for_records(&fleet, probes);
                 let records = fleet.records();
                 assert_eq!(records.len(), probes);
                 assert_eq!(
@@ -639,6 +850,7 @@ mod windows {
         let mut server = Server::start_command(command);
         server.initialize("2025-11-25");
         assert_eq!(listed(&mut server), ["antigravity", "antigravity-reply"]);
+        super::wait_for_records(&fleet, 1);
         let record = &fleet.records()[0];
         assert_eq!(record["cli"], "powershell");
         assert_eq!(
@@ -695,6 +907,7 @@ mod windows {
         let mut server = Server::start_command(command);
         server.initialize("2025-11-25");
         assert_eq!(listed(&mut server), ["codex", "codex-reply"]);
+        super::wait_for_records(&fleet, 1);
         let record = &fleet.records()[0];
         assert_eq!(record["cli"], "node");
         assert_eq!(record["args"], json!([script, "--version"]));

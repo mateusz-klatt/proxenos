@@ -46,13 +46,19 @@ yet, and `catalog` (D8, D13) is not yet implemented.
 - The server leaves out the client's own provider, so no client delegates to itself.
 - It lists a provider only when that provider's CLI is found. A CLI that is found but fails its
   version check stays listed, and a call to it answers with the reason.
-- Finding and checking the CLIs never delays the MCP handshake. It runs in parallel, once, when a
-  tool list or a call first needs it, and each check has its own time limit. A CLI that failed its
-  check is checked again when it is called. Otherwise what was found holds until the server
-  restarts.
+- Finding and checking the CLIs never delays the MCP handshake. Both start in parallel, once,
+  when a tool list or a call first needs discovery, and each check has its own time limit. The
+  tool list waits only until each CLI has been found or ruled out. It does not wait for version
+  checks: a CLI that is found is listed while its check is still running, and a failed check
+  stays listed. A call waits for that provider's check. A check that failed, or that was
+  cancelled because the request which started it was cancelled, is run again on the next call.
+  Otherwise what was found holds until the server restarts.
 - "Not found", "found but its check failed" and "found behind a launcher Proxenos cannot follow"
   are three different answers. Calling an installed CLI missing sends its user looking in the
   wrong place.
+
+What this cannot do: the list can name a CLI whose version check has not finished, so a following
+call can still wait for that check or learn that it failed.
 
 Why: one registration for each client instead of seven or eight, and nothing to repair when a CLI
 is installed or removed. A crash now takes every provider's tools with it for that session, which

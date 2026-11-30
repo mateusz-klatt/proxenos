@@ -6,6 +6,7 @@ use std::env;
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Component, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -107,6 +108,15 @@ fn search_path() -> Vec<PathBuf> {
 }
 
 fn locate(provider: &Provider) -> Result<Executable, Failure> {
+    // A test holds this lock so it can cancel a tool list while locating is still blocked.
+    // The lock is taken only long enough to wait; the search itself runs after it is released.
+    #[cfg(feature = "test-tools")]
+    if let Some(gate) = env::var_os("PROXENOS_TEST_DISCOVERY_LOCATE_LOCK") {
+        let file = std::fs::File::open(gate).expect("discovery locate gate exists");
+        eprintln!("proxenos: discovery locate waiting on test gate");
+        file.lock_shared()
+            .expect("discovery locate gate can be locked");
+    }
     locate_cli(provider.cli, provider.install_dirs)
 }
 
@@ -160,6 +170,17 @@ pub async fn locate_for_usage(
 struct Located {
     executable: Result<Executable, Failure>,
     check: Mutex<Result<(), DiscoveryError>>,
+    /// Set after the first check result is stored, and before that lock is released.
+    /// A caller samples this before taking [`Self::check`], so one that overlapped the
+    /// first probe shares it instead of starting a second.
+    initial_done: AtomicBool,
+}
+
+fn unfinished_check() -> Result<(), DiscoveryError> {
+    Err(DiscoveryError::from(Failure::new(
+        FailureKind::Launch,
+        "Version check did not finish.",
+    )))
 }
 
 type ProviderSlot = watch::Receiver<Option<Arc<Located>>>;
@@ -196,16 +217,36 @@ impl Discovery {
                 let executable = tokio::task::spawn_blocking(move || locate(provider))
                     .await
                     .expect("resolver finished");
-                let check = match &executable {
+                // Publish the location while the check lock is held, so the tool list can
+                // return as soon as every CLI is found. Callers that need the version check
+                // block on the lock until the probe stores its result.
+                let located = Arc::new(Located {
+                    executable,
+                    check: Mutex::new(unfinished_check()),
+                    initial_done: AtomicBool::new(false),
+                });
+                let mut check = located.check.lock().await;
+                let _ = publish.send(Some(Arc::clone(&located)));
+                if cancel.is_cancelled() {
+                    #[cfg(feature = "test-tools")]
+                    eprintln!("proxenos: discovery skipped version check after cancellation");
+                    *check = Err(DiscoveryError::from(Failure::new(
+                        FailureKind::Cancellation,
+                        "Version check was cancelled.",
+                    )));
+                    located.initial_done.store(true, Ordering::Release);
+                    drop(check);
+                    drop(activity);
+                    return;
+                }
+                *check = match &located.executable {
                     Ok(exe) => probe(exe, &cancel, None, activity.clone())
                         .await
                         .map(|_| ()),
                     Err(error) => Err(DiscoveryError::from(error.clone())),
                 };
-                let _ = publish.send(Some(Arc::new(Located {
-                    executable,
-                    check: Mutex::new(check),
-                })));
+                located.initial_done.store(true, Ordering::Release);
+                drop(check);
                 drop(activity);
             });
             slots.insert(provider.name, done);
@@ -223,6 +264,8 @@ impl Discovery {
         let mut visible = Vec::new();
         for (name, slot) in slots {
             let Ok((entry, _)) = await_slot(slot, cancel, None).await else {
+                #[cfg(feature = "test-tools")]
+                eprintln!("proxenos: discovery list cancelled before locate finished");
                 return Vec::new();
             };
             if !matches!(&entry.executable, Err(error) if error.kind == FailureKind::NotFound) {
@@ -246,9 +289,17 @@ impl Discovery {
             .executable
             .as_ref()
             .map_err(|error| DiscoveryError::from(error.clone()))?;
+        // Printed after the sample and before the lock, so a test can cancel the request
+        // that started the probe while this caller still overlaps it.
+        #[cfg(feature = "test-tools")]
+        if !checked_before && env::var_os("PROXENOS_TEST_DISCOVERY_CHECK_WAIT").is_some() {
+            eprintln!("proxenos: discovery caller waiting on the first version check");
+        }
         let mut check = wait_for(entry.check.lock(), cancel, Some(deadline)).await?;
-        // Only an explicit cancellation of the request that started the shared scan cancels its
-        // probes. An unrelated caller waiting on that scan gets a fresh check under its own token.
+        // `checked_before` means this provider's first check was already stored before the
+        // caller waited. A caller that overlaps that probe shares its result. A stored failure
+        // is checked again, as is a cancellation from the request that started the scan: an
+        // unrelated caller gets a fresh check under its own token.
         if let Err(previous) = &*check
             && (checked_before
                 || (previous.failure.kind == FailureKind::Cancellation && !cancel.is_cancelled()))
@@ -266,7 +317,6 @@ async fn await_slot(
     cancel: &CancellationToken,
     deadline: Option<Instant>,
 ) -> Result<(Arc<Located>, bool), DiscoveryError> {
-    let checked_before = done.borrow().is_some();
     let entry = wait_for(
         async {
             done.wait_for(Option::is_some)
@@ -279,6 +329,9 @@ async fn await_slot(
         deadline,
     )
     .await?;
+    // Sample before the caller locks `check`. The scanner stores this flag just before
+    // releasing that lock, so a caller still overlapping the first probe observes false.
+    let checked_before = entry.initial_done.load(Ordering::Acquire);
     Ok((entry, checked_before))
 }
 
