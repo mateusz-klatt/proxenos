@@ -245,6 +245,18 @@ mod windows_pe {
             let offset = u32_le(REPO_ICO, ico_entry + 12) as usize;
             assert_eq!(group[grp_entry], REPO_ICO[ico_entry]);
             assert_eq!(group[grp_entry + 1], REPO_ICO[ico_entry + 1]);
+            assert_eq!(group[grp_entry + 2], REPO_ICO[ico_entry + 2], "bColorCount");
+            assert_eq!(group[grp_entry + 3], 0, "bReserved");
+            assert_eq!(
+                u16_le(group, grp_entry + 4),
+                u16_le(REPO_ICO, ico_entry + 4),
+                "wPlanes"
+            );
+            assert_eq!(
+                u16_le(group, grp_entry + 6),
+                u16_le(REPO_ICO, ico_entry + 6),
+                "wBitCount"
+            );
             assert_eq!(u32_le(group, grp_entry + 8) as usize, size);
             let icon_id = u32::from(u16_le(group, grp_entry + 12));
             assert_eq!(icon_id, (i + 1) as u32);

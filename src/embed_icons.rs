@@ -103,7 +103,6 @@ pub fn apply(planned: &Planned, stdout: &mut dyn Write) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Write};
     use std::path::PathBuf;
 
     use super::*;
@@ -111,18 +110,6 @@ mod tests {
 
     const SVG: &[u8] = include_bytes!("../assets/proxenos.svg");
     const ICO: &[u8] = include_bytes!("../assets/proxenos.ico");
-
-    struct Closed;
-
-    impl Write for Closed {
-        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
 
     fn inputs<'a>(out_dir: &'a Path, windows: bool, arch: &'a str) -> Inputs<'a> {
         Inputs {
@@ -291,14 +278,14 @@ mod tests {
         assert!(err.contains("mcp_icons.rs"), "{err}");
 
         let writable = plan(&inputs(&out_dir, false, "x86_64"), SVG, ICO).expect("plan");
-        let mut closed = Closed;
+        let (reader, mut writer) = std::io::pipe().expect("directive pipe");
+        drop(reader);
+        let err = apply(&writable, &mut writer).expect_err("closed directive stream");
+        assert!(err.starts_with("write cargo directive:"), "{err}");
         assert!(
-            closed.flush().is_ok(),
-            "the stub rejects the directive write and leaves flush successful"
+            err.contains("os error"),
+            "a closed directive stream reports the operating-system write error: {err}"
         );
-        let err = apply(&writable, &mut closed).expect_err("directives");
-        assert!(err.contains("write cargo directive"), "{err}");
-        assert!(err.contains("closed"), "{err}");
         let _ = std::fs::remove_dir_all(&out_dir);
     }
 }

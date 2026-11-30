@@ -579,6 +579,22 @@ fn layout_rsrc_section(groups: &[ResourceGroup<'_>]) -> Result<RsrcLayout, Strin
     })
 }
 
+// Bytes reserved for `.rsrc` by each test thread, recorded before `Vec::with_capacity`.
+// A rejected plan must leave its own thread unchanged. Process VmSize cannot say that:
+// other tests allocate on other threads at the same time.
+#[cfg(test)]
+static RSRC_BY_THREAD: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::thread::ThreadId, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+fn note_rsrc_reservation(bytes: usize) {
+    let mut reserved = RSRC_BY_THREAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *reserved.entry(std::thread::current().id()).or_insert(0) += bytes;
+}
+
 fn fill_rsrc_section(
     groups: &[ResourceGroup<'_>],
     layout: &RsrcLayout,
@@ -590,6 +606,8 @@ fn fill_rsrc_section(
     let lang_dir_len = DIR_HEADER_LEN + DIR_ENTRY_LEN;
     let total_items = payload_offsets.len();
 
+    #[cfg(test)]
+    note_rsrc_reservation(layout.rsrc_len);
     let mut rsrc = Vec::with_capacity(layout.rsrc_len);
     // Level 1 (Type) directory
     push_dir_header(&mut rsrc, fits_u16(groups.len(), "resource type count")?);
@@ -876,9 +894,11 @@ mod tests {
     fn build_rsrc_coff_is_deterministic_and_emits_valid_coff_layout() {
         let info = sample_version_info("0.1.0");
         for arch in [CoffArch::X86, CoffArch::X86_64, CoffArch::Aarch64] {
+            let reserved_before = rsrc_section_bytes();
             let obj1 = build_rsrc_coff(arch, REPO_ICO, &info).expect("coff builds");
             let obj2 = build_rsrc_coff(arch, REPO_ICO, &info).expect("coff builds");
             assert_eq!(obj1, obj2, "COFF output must be deterministic");
+            let reserved = rsrc_section_bytes() - reserved_before;
 
             // COFF header
             assert_eq!(read_u16(&obj1, 0), arch.machine());
@@ -891,6 +911,11 @@ mod tests {
             // Section header
             assert_eq!(&obj1[20..28], b".rsrc\0\0\0");
             let raw_size = read_u32(&obj1, 36) as usize;
+            assert_eq!(
+                reserved,
+                raw_size * 2,
+                "each object reserves the .rsrc section once"
+            );
             let raw_ptr = read_u32(&obj1, 40) as usize;
             let reloc_ptr = read_u32(&obj1, 44) as usize;
             let reloc_count = read_u16(&obj1, 52) as usize;
@@ -972,10 +997,24 @@ mod tests {
                     entry.data
                 );
             }
-            assert_eq!(
-                found[&(u32::from(RT_GROUP_ICON), 1, u32::from(LANG_EN_US))],
-                build_group_icon(&entries).expect("group icon")
-            );
+            let group = &found[&(u32::from(RT_GROUP_ICON), 1, u32::from(LANG_EN_US))];
+            assert_eq!(group, &build_group_icon(&entries).expect("group icon"));
+            for i in 0..entries.len() {
+                let grp_entry = 6 + i * 14;
+                let ico_entry = 6 + i * 16;
+                assert_eq!(group[grp_entry + 2], REPO_ICO[ico_entry + 2], "bColorCount");
+                assert_eq!(group[grp_entry + 3], 0, "bReserved");
+                assert_eq!(
+                    read_u16(group, grp_entry + 4),
+                    read_u16(REPO_ICO, ico_entry + 4),
+                    "wPlanes"
+                );
+                assert_eq!(
+                    read_u16(group, grp_entry + 6),
+                    read_u16(REPO_ICO, ico_entry + 6),
+                    "wBitCount"
+                );
+            }
             assert_eq!(
                 found[&(u32::from(RT_VERSION), 1, u32::from(LANG_EN_US))],
                 build_version_info(&info).expect("version")
@@ -1090,8 +1129,7 @@ mod tests {
         let proportional = image.len() * count;
         assert!(proportional > 256 * 1024 * 1024);
         let info = sample_version_info("0.1.0");
-        #[cfg(target_os = "linux")]
-        let before = process_virtual_bytes();
+        let reserved_before = rsrc_section_bytes();
         let err = plan_icon_coff(&entries, &info).expect_err("65537 relocations");
         let built = build_rsrc_coff(CoffArch::X86_64, &ico, &info).expect_err("writer agrees");
         assert_eq!(built, err);
@@ -1105,14 +1143,11 @@ mod tests {
             err.len() < image.len(),
             "the error embedded the reused image"
         );
-        #[cfg(target_os = "linux")]
-        {
-            let grew = process_virtual_bytes().saturating_sub(before);
-            assert!(
-                grew < 32 * 1024 * 1024,
-                "planner reserved {grew} bytes; a section of the reused image would be {proportional}"
-            );
-        }
+        assert_eq!(
+            rsrc_section_bytes(),
+            reserved_before,
+            "fill_rsrc_section reserved .rsrc; the reused image would be {proportional} bytes"
+        );
     }
 
     #[cfg(target_pointer_width = "64")]
@@ -1132,37 +1167,54 @@ mod tests {
         let proportional = image.len() * count;
         assert!(proportional > u32::MAX as usize);
         let info = sample_version_info("0.1.0");
-        #[cfg(target_os = "linux")]
-        let before = process_virtual_bytes();
+        let reserved_before = rsrc_section_bytes();
         let err = plan_icon_coff(&entries, &info).expect_err("section does not fit");
+        let built = build_rsrc_coff(CoffArch::X86_64, &ico, &info).expect_err("writer agrees");
+        assert_eq!(built, err);
         assert!(err.contains("resource payload offset"), "{err}");
         assert!(err.contains("does not fit in a u32"), "{err}");
         assert!(
             err.len() < image.len(),
             "the error embedded the reused image"
         );
-        #[cfg(target_os = "linux")]
-        {
-            let grew = process_virtual_bytes().saturating_sub(before);
-            assert!(
-                grew < 32 * 1024 * 1024,
-                "planner reserved {grew} bytes; copying the reused image would reserve {proportional}"
-            );
-        }
+        assert_eq!(
+            rsrc_section_bytes(),
+            reserved_before,
+            "fill_rsrc_section reserved .rsrc; copying the reused image would reserve {proportional} bytes"
+        );
     }
 
-    #[cfg(target_os = "linux")]
-    fn process_virtual_bytes() -> usize {
-        let status = std::fs::read_to_string("/proc/self/status").expect("process status");
-        let kilobytes = status
-            .lines()
-            .find_map(|line| {
-                let rest = line.strip_prefix("VmSize:")?;
-                let digits = rest.split_whitespace().next()?;
-                digits.parse::<usize>().ok()
-            })
-            .expect("VmSize");
-        kilobytes.saturating_mul(1024)
+    fn rsrc_section_bytes() -> usize {
+        super::RSRC_BY_THREAD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&std::thread::current().id())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn coff_locations_rejects_pointers_and_sizes_the_header_cannot_store() {
+        let reloc =
+            coff_locations(u32::MAX as usize - 10, 8).expect_err("PointerToRelocations overflows");
+        assert_eq!(
+            reloc,
+            "COFF PointerToRelocations (60 + 4294967285) does not fit in a u32"
+        );
+
+        let symbol = coff_locations(u32::MAX as usize - 100, 65535)
+            .expect_err("PointerToSymbolTable overflows");
+        assert_eq!(
+            symbol,
+            "COFF PointerToSymbolTable (4294967255 + 655350) does not fit in a u32"
+        );
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let raw =
+                coff_locations(u32::MAX as usize + 1, 8).expect_err("SizeOfRawData overflows");
+            assert_eq!(raw, "COFF SizeOfRawData (4294967296) does not fit in a u32");
+        }
     }
 
     #[test]
