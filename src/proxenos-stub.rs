@@ -264,7 +264,16 @@ fn replay(root: &Path) -> Result<ExitCode, Box<dyn Error>> {
             .ok_or("missing output flag")?;
         platform::replace_with_fifo(Path::new(&args[pos + 1]))?;
     }
-    io::stdout().write_all(step["stdout"].as_str().unwrap_or("").as_bytes())?;
+    let stdout = step["stdout"].as_str().unwrap_or("");
+    if let Some(flag) = step["stdout_arg"].as_str() {
+        let pair = args
+            .windows(2)
+            .find(|pair| pair[0] == flag)
+            .ok_or("missing flag and value for stdout_arg")?;
+        io::stdout().write_all(stdout.replace("{{arg}}", &pair[1]).as_bytes())?;
+    } else {
+        io::stdout().write_all(stdout.as_bytes())?;
+    }
     io::stdout().flush()?;
     io::stderr().write_all(step["stderr"].as_str().unwrap_or("").as_bytes())?;
     io::stderr().flush()?;

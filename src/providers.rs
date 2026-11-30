@@ -45,9 +45,17 @@ pub struct Provider {
     pub reply_model: bool,
     pub not_claimed: &'static [&'static str],
     pub read_only_not_claimed: &'static [&'static str],
+    pub empty_stdout_timeout_hint: Option<&'static str>,
+    pub interrupted_start_notes: Option<&'static InterruptedSessionNotes>,
+    pub interrupted_reply_notes: Option<&'static InterruptedSessionNotes>,
     pub prepare: fn(&mut Turn) -> Result<(), String>,
     pub argv: fn(&Turn, &Path) -> CommandLine,
     pub parse: fn(&Finished, &str, Option<&str>) -> Report,
+}
+
+pub struct InterruptedSessionNotes {
+    pub message: &'static str,
+    pub not_claimed: &'static str,
 }
 
 // A static provider declaration. The callbacks contain all executable behaviour.
@@ -71,6 +79,9 @@ macro_rules! full_access_print {
             reply_model: false,
             not_claimed: &[],
             read_only_not_claimed: &[],
+            empty_stdout_timeout_hint: None,
+            interrupted_start_notes: None,
+            interrupted_reply_notes: None,
             prepare: $prepare,
             argv: $argv,
             parse: $parse,
@@ -87,15 +98,15 @@ pub struct CommandLine {
 }
 
 impl CommandLine {
-    /// Build a JSON print invocation around the CLI's own access and resume switches.
+    /// Build a JSON print invocation around the CLI's own access and session switches.
     fn for_print_turn(
         turn: &Turn,
         flags: &[&str],
-        resume: impl IntoIterator<Item = OsString>,
+        session: impl IntoIterator<Item = OsString>,
     ) -> Self {
         let mut args = vec![OsString::from("--output-format"), "json".into()];
         args.extend(flags.iter().copied().map(OsString::from));
-        args.extend(resume);
+        args.extend(session);
         if let Some(model) = &turn.settings.model {
             args.extend(["--model".into(), model.into()]);
         }
@@ -159,6 +170,8 @@ fn serialize_cwd<S: serde::Serializer>(path: &Path, serializer: S) -> Result<S::
 #[derive(Clone)]
 pub struct Turn {
     pub thread_id: Option<String>,
+    /// The session ID supplied to a start, when the provider accepts a caller-chosen ID.
+    pub starting_session_id: Option<String>,
     pub settings: Settings,
     pub timeout_ms: u64,
     pub prompt: String,
@@ -426,6 +439,7 @@ impl Provider {
         }
         Ok(Turn {
             thread_id: text("thread_id").map(str::to_owned),
+            starting_session_id: None,
             settings,
             timeout_ms,
             prompt,

@@ -305,6 +305,22 @@ impl Registry {
             };
             result.observe(&attempt, p, &turn);
             let finished = &attempt.finished;
+            // A missing-answer retry can set turn.thread_id during an original start.
+            let recovery = if reply {
+                turn.thread_id.as_ref().zip(p.interrupted_reply_notes)
+            } else {
+                turn.starting_session_id
+                    .as_ref()
+                    .zip(p.interrupted_start_notes)
+            };
+            if let Some((id, notes)) = recovery
+                && finished.spawned
+                && (matches!(finished.ending, Ending::TimedOut | Ending::Cancelled)
+                    || finished.signal.is_some()
+                    || is_memory_limit(finished))
+            {
+                result.unconfirmed_session = Some((id.clone(), notes));
+            }
             if let Some(error) = attempt.error {
                 result.report = Report {
                     thread_id: result.report.thread_id.take(),
@@ -313,9 +329,15 @@ impl Registry {
                 break Err(error);
             }
             let prior_thread = retry.then(|| result.report.thread_id.take()).flatten();
-            result.report = (p.parse)(finished, &attempt.output, turn.thread_id.as_deref());
+            let expected = turn
+                .thread_id
+                .as_deref()
+                .or(turn.starting_session_id.as_deref());
+            result.report = (p.parse)(finished, &attempt.output, expected);
             if result.report.thread_id.is_none() {
                 result.report.thread_id = prior_thread;
+            } else if reply {
+                result.unconfirmed_session = None;
             }
             let turn_failed = finished.code != Some(0)
                 || !result.report.completed
@@ -343,10 +365,18 @@ impl Registry {
                     ));
                 }
                 Ending::TimedOut => {
-                    break Err(Failure::new(
+                    let mut failure = Failure::new(
                         FailureKind::Timeout,
-                        "The provider exceeded the call's deadline.",
-                    ));
+                        "The provider exceeded the call's deadline. Edits on disk are not rolled back.",
+                    );
+                    if let Some(hint) = p.empty_stdout_timeout_hint
+                        && finished.spawned
+                        && finished.stdout.total == 0
+                    {
+                        failure.message.push(' ');
+                        failure.message.push_str(hint);
+                    }
+                    break Err(failure);
                 }
                 Ending::Cancelled => {
                     break Err(Failure::new(

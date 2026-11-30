@@ -1,10 +1,12 @@
 # Grok Build headless output
 
-These files preserve complete streams from Grok Build 1.0.92 (b06756fd6256)
-on Linux x86_64, 2026-11-26. Tests replay them through the compiled Proxenos
-stub. Other JSON assembled in the tests is synthetic.
+These files preserve streams from Grok Build 1.0.92 (b06756fd6256).
+Behavioural tests use the compiled Proxenos stub to replay captured streams and synthetic output.
 
 ## Local model start and resume
+
+The Linux x86_64 capture from 2026-11-26 used Grok's own UUID. The test that confirms a
+Proxenos-chosen UUID uses synthetic replay where the stub echoes the `--session-id` it received.
 
 A fresh profile selected a custom model named `proxenos-local` through
 `[models].default`. Its `[model.proxenos-local]` entry used the
@@ -46,7 +48,22 @@ came from a separate empty profile with all network connections blocked.
 The command was `grok --output-format json --no-memory --no-subagents
 -p "Reply with OK."`. It exited 1 with 220 bytes on stdout and 195 on stderr.
 
-All six files were compared to the original streams and inspected for
-credentials, account identifiers, sign-in links and private instructions.
-The captures exercise a genuine Grok CLI and a local fixture; they do not
-measure hosted account quotas, pricing or a paid Grok model.
+The six streams in the local model and signed-out sections were compared to the originals and
+inspected for credentials, account identifiers, sign-in links and private instructions. Those
+captures do not measure hosted account quotas or pricing.
+
+## Chosen session ID with a hosted model
+
+On 2026-11-30 on WSL x86_64, both invocations used `--output-format json --always-approve
+--model grok-4.7-build-fast --session-id <uuid> -p "Reply with the single word OK."` with stdin
+closed. The first start returned `OK` and echoed the passed UUID. The second reused that UUID
+and reported that it was already in use.
+
+| Files | Invocation | Exit | stdout / stderr bytes |
+| --- | --- | ---: | --- |
+| `captured-session-id-start.stdout.json` | First start | 0 | 793 / no stderr file supplied |
+| `captured-session-id-in-use.stdout.json`, `captured-session-id-in-use.stderr.txt` | Second start with the same UUID | 1 | 96 / 74 |
+
+The hosted-model streams were imported from the [WSL capture commit](https://github.com/mateusz-klatt/proxenos/commit/6973c47c8c02bb566110d3bccf86767ab4d1739d).
+The stub replays both duplicate-ID streams byte for byte. The separate early-kill resume
+measurement is recorded in the [WSL run report](https://github.com/mateusz-klatt/proxenos/pull/67#issuecomment-7280446555).

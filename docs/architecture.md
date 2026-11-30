@@ -92,7 +92,10 @@ three kinds of statement apart:
   where it could look, the commit before and after and the changed and untracked paths it saw,
   also after a timeout.
 - **What the provider reported**: the `thread_id`, the content, and where it says so the model it
-  ran and the tokens it used.
+  ran and the tokens it used. An interrupted Grok attempt can also return the UUID Proxenos chose
+  for a start or the caller supplied for a reply as `reported.thread_id`. The failure message
+  identifies its source and `not_claimed` records that Proxenos makes no claim that the interrupted
+  turn is in the session history (D5).
 - **What is not claimed**: that `advisory` was obeyed, which instruction files the CLI loaded, or
   what a review concluded. Snapshots of git cannot establish who changed a path, and do not show
   every edit made during the run.
@@ -530,15 +533,63 @@ The capture method and its limits are recorded with the
 [Copilot fixtures](../tests/fixtures/copilot/README.md).
 
 Grok Build 1.0.92 completed a Linux headless start and an explicit UUID resume using its
-documented custom-model configuration and an isolated local endpoint. Its single JSON result
-must report `stopReason: "end_turn"`, a positive turn count, a canonical session ID, nonblank
-answer text and a successful process exit. The ID on reply must match the requested ID.
-Grok also accepts titles on resume; the return check happens after the CLI runs.
+documented custom-model configuration and an isolated local endpoint. On start, Proxenos chooses
+a random UUID and passes it as `--session-id <uuid>`. A reply uses `--resume <uuid>` and requires
+a canonical UUID because Grok also accepts titles. A successful turn requires a successful process
+exit and a single JSON result with `stopReason: "end_turn"`, a positive turn count, nonblank answer
+text and the exact UUID passed on start or reply. The return check happens after the CLI runs.
 Proxenos exposes per-invocation token counters whenever the result carries them, and a model
 only when exactly one model-usage entry reports a positive call count. With several models,
 `reported.usage` can be set while `reported.model` is `null`. The adapter passes full access through `--always-approve`;
 enforcement of read-only access across Grok tools is unverified. The
 [Grok fixtures](../tests/fixtures/grok/README.md) record the local measurement and its limits.
+
+On 2026-11-30, a headless Grok Build 1.0.92 start on WSL with `grok-4.7-build-fast` and
+`--session-id` exited 0 and echoed the chosen UUID. Starting again with that UUID exited 1 and
+reported that it was already in use in both JSON and stderr. The
+[WSL captures](../tests/fixtures/grok/README.md#chosen-session-id-with-a-hosted-model) preserve both
+results.
+
+Grok's `--output-format json` writes its result at the end of the turn. On 2026-11-30 a production
+run on macOS reached its one-hour deadline with zero stdout bytes and left an uncommitted merge
+in the worktree. Proxenos had no session ID to return. The cause of that timeout is unknown.
+On a start that ran and was interrupted, Proxenos can include its chosen UUID for a
+`grok-reply` attempt even without a JSON result. D19 saves settings only from confirmed successful
+starts, so a reply after an interrupted start needs explicit `cwd`, `access` and `mode`, plus the
+applicable model, effort and instructions. A timeout does not roll back edits on disk.
+See [issue #62](https://github.com/mateusz-klatt/proxenos/issues/62).
+
+A separate WSL start killed with SIGKILL after three seconds produced zero stdout bytes and left
+a session directory. `--resume` exited 0 with the same UUID. It returned `NONE` when asked for a
+codeword from the interrupted prompt. Treat any saved history as completed turns only and send the
+task again with `grok-reply`. Session persistence after a later interruption is unmeasured.
+Proxenos cannot verify that an individual interrupted session can be reopened. A turn that never
+built its request may have no session to resume.
+See the [WSL run report](https://github.com/mateusz-klatt/proxenos/pull/67#issuecomment-7280446555).
+
+If a dispatched Grok reply is interrupted by a deadline, cancellation, a reported process signal
+or a memory limit before Grok confirms the UUID, Proxenos returns the UUID from the reply request.
+It gives the caller the ID to try with `grok-reply`, together with the same caveat about interrupted
+history. The request alone cannot verify that Grok reopened the session. Errors before dispatch
+follow the regular preflight and discovery rules. Other providers continue to report IDs according
+to their own CLI output and continuity rules, such as streamed resume hints or conversation store
+checks. See the [interrupted reply report](https://github.com/mateusz-klatt/proxenos/pull/67#issuecomment-7280893254).
+
+On 2026-11-30, direct Grok Build 1.0.92 runs on Windows 11 build 26300 asked
+`grok-4.7-build-fast` to reply `OK`, with a 120 s deadline. With 0, 5 or 6 user MCP servers enabled,
+Grok replied in 5.2, 6.9 and 6.8 s respectively. With 8, 9 or 11 servers starting concurrently,
+the startup wait in `~/.grok/logs/unified.jsonl` (`mcp_wait_ms`) reached about 2 s. Grok never
+logged `shell.turn.build_request_done` and stdout stayed empty through the deadline. A plain
+direct launch and the claude-delegator bridge also hung on that host. The runs reproduced a
+Grok MCP startup race outside Proxenos. The server counts describe the measured configuration.
+See [issue #45](https://github.com/mateusz-klatt/proxenos/issues/45#issuecomment-7279835076).
+
+When a launched Grok process reaches its deadline with zero stdout bytes, Proxenos mentions
+still-starting MCP servers as one possible cause. Empty stdout cannot establish the cause or
+show whether Grok did work. `grok mcp list` and `grok inspect` show which servers Grok loads,
+including servers from `~/.claude.json` and Claude Code plugins. An operator can use
+`disabled_mcp_servers` in `~/.grok/config.toml` to reduce the servers Grok starts. Proxenos
+leaves the user's MCP configuration in place and cannot repair the startup race.
 
 Across the seven providers, `reported.model`, `reported.usage`, and `reported.session_cost_usd`
 (omitted on every provider except Claude when present) are populated as follows:
@@ -1468,7 +1519,8 @@ scope of Iris claims.
   can name an MCP tool. `not_claimed` carries this caveat in every result. `observed.access_mechanism` describes the CLI's own permission flags only. On
   2026-11-27, Grok launched by Proxenos on Windows started every server from the user's Claude Code
   configuration, including one that drives a signed-in browser and one that can start further
-  agents. Which configuration each of the six CLIs loads has not been measured yet (issue #46).
+  agents. D5 records the 2026-11-30 Grok startup measurements. The configuration sources of the
+  other CLIs remain to be measured (issue #46).
 - If the user's MCP configuration includes Proxenos or another delegator, a delegated agent can
   delegate further. The depth guard (D5, D13) refuses a nested Proxenos call only when
   one of its eight markers (`PROXENOS_DEPTH` or a `CLAUDE_DELEGATOR_*_DEPTH` variable, set to any
