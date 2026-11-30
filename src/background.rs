@@ -298,6 +298,11 @@ impl Background {
 
     fn issued_sequence(&self, handle: &str, last_issued: u32) -> Option<u32> {
         let id = Uuid::try_parse(handle).ok()?;
+        let mut buffer = Uuid::encode_buffer();
+        let canonical: &str = id.hyphenated().encode_lower(&mut buffer);
+        if handle != canonical {
+            return None;
+        }
         let (prefix, sequence) = id.as_bytes().split_at(HANDLE_PREFIX_LEN);
         if prefix != self.handle_prefix.as_slice() {
             return None;

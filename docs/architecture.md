@@ -1361,13 +1361,13 @@ still returns `expired` with `tombstone: null`. A caller can use an available `t
 the provider's reply tool or look for the result in the provider's session store. Recovery depends
 on what that provider saved.
 
-Background handles are opaque UUIDv8 values issued by one server process. A random process prefix
-and a nonzero issuance sequence let the server recognize its handles after eviction. This check is
-for recognition only. The client can construct other handles for the same process, and handles
-provide no authentication or access control. `unknown` means the current process never issued the
-supplied ID. After a server restart, old handles return `unknown`, and any bodies and tombstones the
-previous process held are gone. A process that uses all of its sequence numbers returns `busy` on
-new background handoffs.
+Background handles are opaque UUIDv8 strings issued by one server process. Use the lowercase
+hyphenated spelling returned by the server. A random process prefix and a nonzero issuance
+sequence let the server recognize its handles after eviction. This check is for recognition only.
+The client can construct other handles for the same process, and handles provide no authentication
+or access control. `unknown` means the current process never issued the supplied ID. After a server
+restart, old handles return `unknown`, and any bodies and tombstones the previous process held are
+gone. A process that uses all of its sequence numbers returns `busy` on new background handoffs.
 
 On server shutdown (end of stdin or transport failure), running background delegations receive the
 server's shutdown token and drain inside D4's ten-second shutdown limit. Nothing reliably wakes a

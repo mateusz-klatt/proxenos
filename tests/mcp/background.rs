@@ -853,10 +853,12 @@ fn tombstone_count_and_thread_id_bytes_are_bounded_independently() {
 #[test]
 fn handles_recognize_only_issued_sequences_with_this_process_prefix() {
     let fleet = Fleet::new(&["agy"]);
-    fleet.script("agy", json!([turn("original"), turn("after restart")]));
+    let release = fleet.root.join("release-original");
+    let mut original = turn("original");
+    original["wait_for"] = json!(release);
+    fleet.script("agy", json!([original, turn("after restart")]));
     let mut server = retention_server(&fleet, false);
     let first = start_background(&mut server, 1);
-    await_background(&mut server, 2, &[&first]);
     let uuid = Uuid::try_parse(&first).unwrap();
     assert_eq!(uuid.get_version_num(), 8);
     assert_eq!(uuid.get_variant(), Variant::RFC4122);
@@ -869,17 +871,62 @@ fn handles_recognize_only_issued_sequences_with_this_process_prefix() {
     bytes[15] = 1;
     bytes[0] ^= 1;
     let other_prefix = Uuid::from_bytes(bytes).to_string();
-    let unknown = [
+    let alternate_spellings = [
+        first.to_ascii_uppercase(),
+        uuid.simple().to_string(),
+        uuid.braced().to_string(),
+        uuid.urn().to_string(),
+    ];
+    // Uppercasing a UUID with no hex letters produces the original spelling.
+    let aliases: Vec<&str> = alternate_spellings
+        .iter()
+        .map(String::as_str)
+        .filter(|&handle| handle != first.as_str())
+        .collect();
+    let mut unknown = vec![
         "not-a-uuid",
         zero.as_str(),
         future.as_str(),
         other_prefix.as_str(),
     ];
-    let result = await_background(&mut server, 3, &unknown);
-    assert_eq!(
-        result["results"],
-        json!(unknown.map(|handle| json!({"handle": handle, "state": "unknown"})))
+    unknown.extend(aliases.iter().copied());
+    let mut handles = vec![first.as_str(), first.as_str()];
+    handles.extend(unknown.iter().copied());
+    let (result, is_error) = raw_call(
+        &mut server,
+        2,
+        "await",
+        json!({"handles": handles, "condition": "any"}),
     );
+    assert!(!is_error, "{result}");
+    assert_eq!(result["satisfied"], true, "{result}");
+    assert_eq!(result["timed_out"], false, "{result}");
+    let entries = result["results"].as_array().unwrap();
+    assert_eq!(entries.len(), unknown.len() + 1, "{result}");
+    assert_eq!(
+        entries[0],
+        json!({"handle": first, "state": "running", "provider": "antigravity", "cancel_requested": false})
+    );
+    for (entry, handle) in entries[1..].iter().zip(unknown) {
+        assert_eq!(*entry, json!({"handle": handle, "state": "unknown"}));
+    }
+    for (index, handle) in aliases.into_iter().enumerate() {
+        assert_eq!(Uuid::try_parse(handle).unwrap(), uuid);
+        let (cancelled, is_error) = raw_call(
+            &mut server,
+            3 + index as i64,
+            "cancel",
+            json!({"handle": handle}),
+        );
+        assert!(!is_error, "{cancelled}");
+        assert_eq!(
+            cancelled,
+            json!({"schema_version": 1, "handle": handle, "state": "unknown", "cancel_requested": false})
+        );
+    }
+    fs::write(release, []).unwrap();
+    let completed = await_background(&mut server, 7, &[&first]);
+    assert_eq!(completed["results"][0]["state"], "finished", "{completed}");
     assert!(server.finish().0.success());
 
     let mut restarted = fleet.server("claude");
