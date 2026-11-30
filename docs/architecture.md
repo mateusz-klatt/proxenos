@@ -52,6 +52,8 @@ yet, and `catalog` (D8, D13) is not yet implemented.
   checks: a CLI that is found is listed while its check is still running, and a failed check
   stays listed. A call waits for that provider's check. A check that failed, or that was
   cancelled because the request which started it was cancelled, is run again on the next call.
+  A timeout caused only by the caller's own deadline is that caller's answer and does not
+  replace the shared check, so another caller that still has time runs the check again.
   Otherwise what was found holds until the server restarts.
 - "Not found", "found but its check failed" and "found behind a launcher Proxenos cannot follow"
   are three different answers. Calling an installed CLI missing sends its user looking in the

@@ -19,6 +19,10 @@ use crate::mcp::Activity;
 use crate::providers::{self, Provider};
 use crate::supervise::{self, Ending, Launch};
 
+/// Own limit of a version probe. A caller's deadline may be sooner; that timeout is the
+/// caller's answer and must not replace the shared check.
+const PROBE_LIMIT: Duration = Duration::from_secs(10);
+
 #[cfg(windows)]
 mod windows;
 
@@ -304,9 +308,18 @@ impl Discovery {
             && (checked_before
                 || (previous.failure.kind == FailureKind::Cancellation && !cancel.is_cancelled()))
         {
-            *check = probe(executable, cancel, Some(deadline), activity)
-                .await
-                .map(|_| ());
+            // Taken before `probe` starts its own limit, so a deadline strictly sooner than
+            // that limit belongs to this caller. Storing the resulting timeout would make a
+            // waiter that joined the same probe, and still has time, inherit this deadline.
+            let probe_cap = Instant::now() + PROBE_LIMIT;
+            match probe(executable, cancel, Some(deadline), activity).await {
+                Err(error)
+                    if deadline < probe_cap && error.failure.kind == FailureKind::Timeout =>
+                {
+                    return Err(error);
+                }
+                outcome => *check = outcome.map(|_| ()),
+            }
         }
         check.clone().map(|()| executable.clone())
     }
@@ -368,7 +381,7 @@ async fn probe(
 ) -> Result<String, DiscoveryError> {
     let mut args = exe.prefix.clone();
     args.push("--version".into());
-    let limit = Instant::now() + Duration::from_secs(10);
+    let limit = Instant::now() + PROBE_LIMIT;
     let launch = Launch {
         program: exe.program.clone(),
         args,

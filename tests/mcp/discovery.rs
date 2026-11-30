@@ -1,6 +1,6 @@
 //! Discovery observes PATH at first use and runs probes under D6 (D1, D7).
 
-use std::fs;
+use std::fs::{self, File};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,52 @@ fn wait_for_records(fleet: &Fleet, n: usize) {
             Instant::now() < until,
             "expected at least {n} invocation records, saw {}",
             fleet.records().len()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn version_probes(fleet: &Fleet) -> usize {
+    fleet
+        .records()
+        .iter()
+        .filter(|record| record["args"] == json!(["--version"]))
+        .count()
+}
+
+/// The stub writes `{path}.ready` only after it holds `path`. `WouldBlock` means that process
+/// is still alive.
+fn held_probe(path: &Path) -> File {
+    let ready = format!("{}.ready", path.display());
+    let until = Instant::now() + WAIT;
+    while !Path::new(&ready).is_file() {
+        assert!(
+            Instant::now() < until,
+            "version probe did not hold {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    File::options().write(true).open(path).unwrap()
+}
+
+fn probe_is_alive(file: &File) -> bool {
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(error) => panic!("version probe lock check failed: {error}"),
+    }
+}
+
+fn wait_until_probe_exits(file: &File, cli: &str) {
+    let until = Instant::now() + WAIT;
+    while probe_is_alive(file) {
+        assert!(
+            Instant::now() < until,
+            "{cli} version probe was still alive after shutdown"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -107,7 +153,10 @@ fn failed_version_check_stays_listed_and_recovers_on_call() {
             "code": 17
         }),
     );
-    let mut server = fleet.server("claude");
+    let mut command = fleet.command("claude");
+    command.env("PROXENOS_TEST_DISCOVERY_CHECK_WAIT", "1");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
     assert_eq!(listed(&mut server), ["antigravity", "antigravity-reply"]);
     let until = Instant::now() + WAIT;
     while !ready.exists() {
@@ -124,6 +173,7 @@ fn failed_version_check_stays_listed_and_recovers_on_call() {
         1,
         "a call that overlaps the first probe must share it"
     );
+    server.wait_for_stderr("discovery caller waiting on the first version check");
     fs::write(&release, []).unwrap();
     let failed: Value = serde_json::from_str(text(&server.response(4))).unwrap();
     assert_observed_failure(&failed, "launch", "exit code 17");
@@ -194,17 +244,20 @@ fn version_probe_timeout_reaches_the_call_as_a_typed_failure() {
 #[test]
 fn tool_list_returns_while_version_probes_are_still_running() {
     let fleet = Fleet::new(&["codex", "agy"]);
-    for cli in ["codex", "agy"] {
-        version(&fleet, cli, json!({"sleep_ms": 60_000, "stdout": "9.9.9"}));
-    }
-    let mut server = fleet.server("claude");
-    let started = Instant::now();
-    let names = listed(&mut server);
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "tools/list waited for the version probes: {elapsed:?}"
+    let codex_lock_path = fleet.root.join("codex-version.lock");
+    let agy_lock_path = fleet.root.join("agy-version.lock");
+    version(
+        &fleet,
+        "codex",
+        json!({"hold_file": &codex_lock_path, "stdout": "9.9.9", "sleep_ms": 60_000}),
     );
+    version(
+        &fleet,
+        "agy",
+        json!({"hold_file": &agy_lock_path, "stdout": "9.9.9", "sleep_ms": 60_000}),
+    );
+    let mut server = fleet.server("claude");
+    let names = listed(&mut server);
     assert_eq!(
         names,
         [
@@ -214,33 +267,40 @@ fn tool_list_returns_while_version_probes_are_still_running() {
             "antigravity-reply".to_owned()
         ]
     );
-    wait_for_records(&fleet, 2);
-    let again = Instant::now();
+    // The list has already returned. A held lock means that probe process is still alive.
+    let codex_lock = held_probe(&codex_lock_path);
+    let agy_lock = held_probe(&agy_lock_path);
+    assert!(
+        probe_is_alive(&codex_lock),
+        "codex version probe finished before tools/list returned"
+    );
+    assert!(
+        probe_is_alive(&agy_lock),
+        "antigravity version probe finished before tools/list returned"
+    );
+    assert_eq!(fleet.records().len(), 2, "{:?}", fleet.records());
     assert_eq!(listed(&mut server), names);
     assert!(
-        again.elapsed() < Duration::from_secs(2),
-        "a second tools/list waited for probes: {:?}",
-        again.elapsed()
+        probe_is_alive(&codex_lock),
+        "the second tools/list ended the codex probe"
     );
-    let quiet = Instant::now() + Duration::from_millis(400);
-    while Instant::now() < quiet {
-        assert_eq!(
-            fleet.records().len(),
-            2,
-            "the second list started another version probe: {:?}",
-            fleet.records()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // Closing the client cancels the probes through server shutdown. They must not run
-    // out the 60 s sleep or the 10 s probe deadline.
-    server.close_input();
-    let (status, exit_elapsed) = server.wait_for_exit(Duration::from_secs(8));
-    assert!(status.success(), "shutdown status: {status}");
     assert!(
-        exit_elapsed < Duration::from_secs(5),
-        "shutdown waited for the version probes: {exit_elapsed:?}"
+        probe_is_alive(&agy_lock),
+        "the second tools/list ended the antigravity probe"
     );
+    assert_eq!(
+        fleet.records().len(),
+        2,
+        "the second list started another version probe: {:?}",
+        fleet.records()
+    );
+    // EOF cancels the probes. The stub releases each lock only when that process ends.
+    server.close_input();
+    wait_until_probe_exits(&codex_lock, "codex");
+    wait_until_probe_exits(&agy_lock, "antigravity");
+    assert_eq!(fleet.records().len(), 2, "{:?}", fleet.records());
+    let (status, _) = server.wait_for_exit(crate::common::EXIT_WAIT);
+    assert!(status.success(), "shutdown status: {status}");
 }
 
 #[test]
@@ -352,6 +412,115 @@ fn a_call_waiting_on_a_cancelled_probe_checks_again() {
     assert_eq!(
         version_probes, 2,
         "the waiting call reused the cancelled probe"
+    );
+    fleet.assert_steps_remaining("agy", 0);
+    server.close_input();
+    let rest = server.frames_until_end();
+    assert!(
+        rest.iter().all(|frame| frame["id"] != 4),
+        "the cancelled starter was answered: {rest:?}"
+    );
+}
+
+#[test]
+fn a_short_callers_timeout_does_not_fail_a_longer_waiter() {
+    let fleet = Fleet::new(&["agy"]);
+    let ready = fleet.root.join("probe.ready");
+    let release = fleet.root.join("probe.release");
+    version(
+        &fleet,
+        "agy",
+        json!({"ready": &ready, "wait_for": &release, "stdout": "1.2.3"}),
+    );
+    fleet.script("agy", json!([turn("after the short timeout")]));
+    let mut command = fleet.command("claude");
+    command.env("PROXENOS_TEST_DISCOVERY_CHECK_WAIT", "1");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    server.start_call(4, "antigravity", json!({"prompt": "starter"}));
+    let until = Instant::now() + WAIT;
+    while !ready.exists() {
+        assert!(Instant::now() < until, "the starter probe did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Queue the 1.5s caller, and only then the 12s caller. The marker is printed before
+    // the check lock, so the short caller is already waiting on that lock when the longer
+    // one starts. Both have sampled the unfinished first check. After it is cancelled the
+    // short caller retries first and times out; that timeout must not become the shared result.
+    server.wait_for_stderr_count("discovery caller waiting on the first version check", 1);
+    server.start_call(
+        5,
+        "antigravity",
+        json!({"prompt": "short", "timeout_ms": 1_500}),
+    );
+    server.wait_for_stderr_count("discovery caller waiting on the first version check", 2);
+    server.start_call(
+        6,
+        "antigravity",
+        json!({"prompt": "long", "timeout_ms": 12_000}),
+    );
+    server.wait_for_stderr_count("discovery caller waiting on the first version check", 3);
+    server.send(
+        &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4}}),
+    );
+    let until = Instant::now() + WAIT;
+    while version_probes(&fleet) < 2 {
+        assert!(
+            Instant::now() < until,
+            "the short waiter did not start its retry; saw {} version probes",
+            version_probes(&fleet)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let deadline = Instant::now() + WAIT;
+    let mut short = None;
+    let mut long = None;
+    let mut starter_answered = false;
+    while short.is_none() {
+        let frame = server
+            .next_frame(deadline)
+            .expect("the short waiter answers");
+        match frame["id"].as_i64() {
+            Some(4) => starter_answered = true,
+            Some(5) => short = Some(frame),
+            Some(6) => long = Some(frame),
+            _ => {}
+        }
+    }
+    assert!(!starter_answered, "the cancelled starter was answered");
+    assert!(
+        long.is_none(),
+        "the longer waiter returned the short waiter's timeout: {long:?}"
+    );
+    let short_body: Value = serde_json::from_str(text(short.as_ref().unwrap())).unwrap();
+    assert_observed_failure(
+        &short_body,
+        "timeout",
+        "Version check exceeded its deadline",
+    );
+    let probes_when_short_returned = version_probes(&fleet);
+    let until = Instant::now() + WAIT;
+    while version_probes(&fleet) < 3 {
+        assert!(
+            Instant::now() < until,
+            "the longer waiter did not start its own probe; probes when the short waiter returned: {probes_when_short_returned}, now {}: {:?}",
+            version_probes(&fleet),
+            fleet.records()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !release.exists(),
+        "the stub was released before the short waiter timed out"
+    );
+    fs::write(&release, []).unwrap();
+    let answer: Value = serde_json::from_str(text(&server.response(6))).unwrap();
+    assert_eq!(answer["observed"]["state"], "finished", "{answer}");
+    assert_eq!(answer["reported"]["content"], "after the short timeout");
+    assert_eq!(
+        version_probes(&fleet),
+        3,
+        "the longer waiter probed more than once"
     );
     fleet.assert_steps_remaining("agy", 0);
     server.close_input();
@@ -502,7 +671,10 @@ fn discovery_waits_are_bounded_by_each_callers_deadline_and_cancellation() {
             "wait_for": fail_release
         }),
     );
-    let mut server2 = fleet2.server("claude");
+    let mut command2 = fleet2.command("claude");
+    command2.env("PROXENOS_TEST_DISCOVERY_CHECK_WAIT", "1");
+    let mut server2 = Server::start_command(command2);
+    server2.initialize("2025-11-25");
     assert_eq!(listed(&mut server2), ["antigravity", "antigravity-reply"]);
     let until = Instant::now() + WAIT;
     while !fail_ready.exists() {
@@ -510,6 +682,7 @@ fn discovery_waits_are_bounded_by_each_callers_deadline_and_cancellation() {
         std::thread::sleep(Duration::from_millis(10));
     }
     server2.start_call(9, "antigravity", json!({"prompt": "share the failure"}));
+    server2.wait_for_stderr("discovery caller waiting on the first version check");
     fs::write(&fail_release, []).unwrap();
     let shared: Value = serde_json::from_str(text(&server2.response(9))).unwrap();
     assert_observed_failure(&shared, "launch", "exit code 1");
