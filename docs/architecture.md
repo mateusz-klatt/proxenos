@@ -97,13 +97,16 @@ three kinds of statement apart:
   what a review concluded. Snapshots of git cannot establish who changed a path, and do not show
   every edit made during the run.
 
-A failure has a kind: `not_found`, `unsupported_launcher` (on Windows), `launch`, `busy`,
+A delegation failure has a kind: `not_found`, `unsupported_launcher` (on Windows), `launch`, `busy`,
 `timeout`, `cancellation`, `memory_limit`, `abnormal_exit`, `invalid_request`, `depth_limit`,
 `capture`, `authentication`, `refusal`, `quota`, or `unknown`. Busy is Proxenos's own answer to
 a delegation above its limit (D17); a refusal is the provider's. Authentication, refusal and quota
 are read from what the provider printed, so they are a classification and not an observation.
 Quota carries the reset time when the provider gives one. A CLI that exits with success without
 having run a turn is a failure.
+
+After a successful delegation, `observed.session_save_failure` can report an issue saving the
+session settings (D19). This field also allows `durability_unconfirmed` on Unix.
 
 A client should read the top-level `failure` to determine whether and why a delegation failed;
 `observed` and `reported` are for diagnosis. The same rule applies to results delivered by `await`
@@ -189,10 +192,10 @@ zero-exit version-probe output are decided as single fields):
     because they matched a sign-in or secret pattern; check the configuration and environment
     directly."` (affecting both `observed.failure.message` and top-level `failure.message` when
     `source` is `"observed"`) and `observed.redacted` becomes `true`;
-  - if `observed.session_save_failure.message` matches, the whole field (both in the envelope and in
-    Proxenos's stderr line `could not save session settings: ...`) becomes `"Session-save failure
-    details were withheld because they may contain sign-in or secret material; inspect the state
-    directory directly."` and `observed.redacted` becomes `true`;
+  - if `observed.session_save_failure.message` matches, both the envelope message and the message
+    in the stderr diagnostic become `"Session-save failure details were withheld because they may
+    contain sign-in or secret material; inspect the state directory directly."` and
+    `observed.redacted` becomes `true`;
   - if a `doctor` zero-exit version-probe stream was truncated at the capture limit or matches the
     detector anywhere in the stream, the version output becomes `"Provider version output was
     withheld because it may contain sign-in material; run the CLI directly to see it."`.
@@ -1336,10 +1339,10 @@ accepts it. Codex and Claude keep the start's developer instructions, including 
 session. Proxenos refuses a change before dispatch.
 
 In milestone 1 step 4, the server pairs its bounded in-memory `StartStore` cache (at most 1024
-entries, evicting the oldest entry first) with durable session files on disk. Both record only
+entries, evicting the oldest entry first) with session files on disk. Both record only
 confirmed, successful starts; failed or unconfirmed starts are ignored. `timeout_ms` is initialized
 per request on the turn and is never stored or inherited by a reply. A reply looks up `(provider,
-thread_id)` in `StartStore` first and falls back to the durable session file on a cache miss (such
+thread_id)` in `StartStore` first and falls back to the session file on a cache miss (such
 as after a server restart or cache eviction), populating the cache on a hit. If two confirmed starts
 report the same `thread_id` with conflicting settings—either in the same server process or across a
 restart—Proxenos marks that ID ambiguous in both `StartStore` and the session file and refuses
@@ -1369,17 +1372,38 @@ this costs a disk read and can refuse replies until the save lands or the server
 waits (bounded by its call deadline and cancellation) while a save for the same ID is in flight.
 The blocking save worker takes ownership of the per-`(provider, thread_id)` lock guard and a
 shutdown `Activity` handle, keeping both until disk persistence and cache promotion complete even
-if the waiting caller times out or is cancelled. If a confirmed-start save fails, times out, or is
-cancelled after the provider finished, Proxenos still returns the finished provider answer
-(`observed.state == "finished"`), records the save failure in `observed.session_save_failure`
-(using existing `FailureKind::Timeout`, `Cancellation`, or `Unknown`) and on standard error, leaves
-the entry `Unverified` (or `Ambiguous`) rather than `Known`, and never downgrades `Ambiguous`. An
-ambiguity tombstone (`ambiguous: true`) is sticky and is never downgraded to `false`.
+if the waiting caller times out or is cancelled. A save issue after the provider finishes preserves
+the finished provider answer (`observed.state == "finished"` and top-level `failure` is `null`).
+Proxenos reports the issue in `observed.session_save_failure` and on standard error, with kind
+`unknown` for an error before installation completes and `timeout` or `cancellation` for an
+interrupted wait. An ambiguity tombstone (`ambiguous: true`) is sticky and is never downgraded to
+`false`.
 
-Files are written atomically with mode `0600` in `0700` directories on Unix, after checking that
-each component under the state base (`proxenos`, `sessions`, `<provider>`) is a real directory
-rather than a symlink (and on Unix owned by the current effective UID with mode `0700`; on Windows
-not a reparse point). Reads open with `O_NONBLOCK | O_NOFOLLOW` on Unix and
+Before writing, Proxenos checks that each component under the state base (`proxenos`, `sessions`,
+`<provider>`) is a real directory. On Unix, those directories must have mode `0700` and be owned
+by the current effective UID. On Windows, the check also rejects reparse points. Proxenos creates
+a staged file in the provider directory, flushes it with `File::sync_all()`, and atomically renames
+it into place. The staged file uses mode `0600` on Unix. On Windows it inherits any inheritable
+entries from the directory's ACL, including permissive entries. Windows saves skip directory
+sync, leaving crash durability of the directory entry unconfirmed.
+
+On Unix, after rename, Proxenos attempts to sync each directory from `<provider>` up through the
+state base (the parent of `<state_dir>`). This covers the new file entry and every private
+directory entry, including those created by another process. If any components of the state base
+were missing at the check before creation, Proxenos extends the sync through their nearest
+existing ancestor, even if another process creates those components first. Proxenos assumes that
+external ancestors already visible at that check have durable entries, including any that a
+concurrent process created before the check.
+
+Any error opening or syncing those directories leaves the file installed with its crash
+durability unconfirmed. Proxenos attempts the remaining syncs and reports
+`observed.session_save_failure.kind` as `durability_unconfirmed`. An `EINVAL`, `ENOTSUP`,
+`EOPNOTSUPP`, or `ENOSYS` from opening or syncing a directory is reported as unsupported directory
+sync. The report includes the operating-system diagnostic for each error, subject to D2 redaction.
+A fresh server can load the installed session. The save leaves matching settings `Unverified`
+in the cache and marks any installed ambiguity tombstone `Ambiguous`.
+
+Reads open with `O_NONBLOCK | O_NOFOLLOW` on Unix and
 `FILE_FLAG_OPEN_REPARSE_POINT` on Windows, re-check the open descriptor's type, enforce the 64 KiB
 size cap, and run under the call deadline and cancellation. An expired file is treated as missing
 on load and is never deleted during load. A corrupt, oversized, non-regular, or unreadable session

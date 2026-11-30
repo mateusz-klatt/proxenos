@@ -66,6 +66,11 @@ pub enum SaveOutcome {
     Saved,
     Ambiguous,
     Unconfigured,
+    #[cfg(unix)]
+    DurabilityUnconfirmed {
+        ambiguous: bool,
+        message: String,
+    },
 }
 
 fn provider_dir_chain(state_dir: &Path, provider: &str) -> [PathBuf; 3] {
@@ -149,9 +154,8 @@ pub fn matches_persisted(disk: &RememberedStart, expected: &RememberedStart) -> 
 }
 
 /// Persists a confirmed start or an ambiguity tombstone (`entry == None`).
-/// Returns `SaveOutcome::Unconfigured` when no durable state directory is configured,
-/// `SaveOutcome::Ambiguous` when the durable record is ambiguous (including on a cross-restart
-/// conflict), or `SaveOutcome::Saved` when persisted cleanly.
+/// An I/O error means the replacement was not installed. On Unix a directory sync failure
+/// after replacement instead returns `SaveOutcome::DurabilityUnconfirmed`.
 pub fn save(
     provider: &Provider,
     thread_id: &str,
@@ -161,6 +165,10 @@ pub fn save(
         return Ok(SaveOutcome::Unconfigured);
     };
     let desired = entry.as_ref().map(stored_from).transpose()?;
+    let base = state_dir.parent().expect("state directory has a parent");
+    #[cfg(unix)]
+    let sync_through = session_sync_boundary(base)?;
+    fs::create_dir_all(base)?;
     let provider_dir = ensure_provider_dir(&state_dir, provider.name)?;
     let key = encode_thread_id(thread_id);
     let _lock = open_lock_file(&provider_dir.join(format!("{key}.lock")))?;
@@ -206,12 +214,73 @@ pub fn save(
             "session payload exceeds size limit",
         ));
     }
-    state::write_atomic(&target, &encoded, None)?;
+    state::install_atomic(&target, &encoded, None)?;
+    #[cfg(unix)]
+    if let Some(message) = session_durability_warning(&provider_dir, sync_through) {
+        return Ok(SaveOutcome::DurabilityUnconfirmed { ambiguous, message });
+    }
     Ok(if ambiguous {
         SaveOutcome::Ambiguous
     } else {
         SaveOutcome::Saved
     })
+}
+
+/// Include the parent of each missing base ancestor before any mkdir can make it visible.
+#[cfg(unix)]
+fn session_sync_boundary(mut directory: &Path) -> io::Result<&Path> {
+    while !directory.try_exists()? {
+        directory = directory.parent().expect("state base is an absolute path");
+    }
+    Ok(directory)
+}
+
+#[cfg(unix)]
+fn session_durability_warning(provider_dir: &Path, sync_through: &Path) -> Option<String> {
+    // Always include the parents of private directories. A competing writer or an earlier
+    // failed save may have made them visible without flushing their entries.
+    let failures: Vec<_> = provider_dir
+        .ancestors()
+        .take_while(|dir| dir.starts_with(sync_through))
+        .filter_map(|dir| {
+            let error = sync_session_directory(dir).err()?;
+            let unsupported = [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS];
+            let description = if error
+                .raw_os_error()
+                .is_some_and(|code| unsupported.contains(&code))
+            {
+                "Directory sync is unsupported for"
+            } else {
+                "Could not sync directory"
+            };
+            Some(format!("{description} {} ({error}).", dir.display()))
+        })
+        .collect();
+    (!failures.is_empty()).then(|| {
+        format!(
+            "The session file was installed. Crash durability is unconfirmed. {}",
+            failures.join(" ")
+        )
+    })
+}
+
+#[cfg(unix)]
+fn sync_session_directory(dir: &Path) -> io::Result<()> {
+    let file = fs::File::open(dir)?;
+    #[cfg(feature = "test-tools")]
+    {
+        if std::env::var_os("PROXENOS_TEST_DIR_SYNC_TRACE").is_some() {
+            eprintln!("proxenos test directory sync: {}", dir.display());
+        }
+        if std::env::var_os("PROXENOS_TEST_DIR_SYNC_PATH").as_deref() == Some(dir.as_os_str()) {
+            let errno = std::env::var("PROXENOS_TEST_DIR_SYNC_ERRNO")
+                .expect("test directory sync errno is configured")
+                .parse()
+                .expect("test directory sync errno is an integer");
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+    }
+    file.sync_all()
 }
 
 fn verify_existing_dir(path: &Path) -> io::Result<()> {
@@ -229,22 +298,19 @@ fn verify_existing_dir(path: &Path) -> io::Result<()> {
 }
 
 fn ensure_provider_dir(state_dir: &Path, provider: &str) -> io::Result<PathBuf> {
-    let parent = state_dir.parent().expect("state directory has a parent");
-    fs::create_dir_all(parent)?;
     let chain = provider_dir_chain(state_dir, provider);
     for dir in &chain {
-        ensure_private_dir(dir)?;
+        #[cfg(all(unix, feature = "test-tools"))]
+        if std::env::var_os("PROXENOS_TEST_SESSION_RACE_DIR").as_deref() == Some(dir.as_os_str()) {
+            state::create_private_dir(dir)?;
+            eprintln!("proxenos test competing session mkdir: {}", dir.display());
+        }
+        // A concurrently created directory is usable only after the same privacy checks.
+        let _ = state::create_private_dir(dir);
+        verify_existing_dir(dir)?;
     }
     let [_, _, provider_dir] = chain;
     Ok(provider_dir)
-}
-
-fn ensure_private_dir(path: &Path) -> io::Result<()> {
-    let builder = &mut fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-    let _ = builder.create(path);
-    verify_existing_dir(path)
 }
 
 fn is_regular_file(meta: &fs::Metadata) -> bool {

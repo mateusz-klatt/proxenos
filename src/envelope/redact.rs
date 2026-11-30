@@ -88,18 +88,30 @@ pub(super) fn redact_report(report: &mut Report) -> bool {
 }
 
 pub(super) fn redact_observed_failure(failure: &mut Failure) -> bool {
-    redact_single_failure(failure, WITHHELD_OBSERVED_FAILURE_MESSAGE)
+    redact_failure_message(&mut failure.message, WITHHELD_OBSERVED_FAILURE_MESSAGE)
 }
 
 pub(super) fn redact_session_save_failure(failure: &mut Failure) -> bool {
-    redact_single_failure(failure, WITHHELD_SESSION_SAVE_MESSAGE)
+    redact_failure_message(&mut failure.message, WITHHELD_SESSION_SAVE_MESSAGE)
 }
 
-fn redact_single_failure(failure: &mut Failure, replacement: &str) -> bool {
-    if !matches_detector(&failure.message, true) {
+#[cfg(unix)]
+impl super::Envelope {
+    pub(crate) fn session_durability_warning(&mut self, mut message: String) -> String {
+        self.redacted |= redact_failure_message(&mut message, WITHHELD_SESSION_SAVE_MESSAGE);
+        self.observed["session_save_failure"] = serde_json::json!({
+            "kind": "durability_unconfirmed",
+            "message": message,
+        });
+        message
+    }
+}
+
+fn redact_failure_message(message: &mut String, replacement: &str) -> bool {
+    if !matches_detector(message, true) {
         return false;
     }
-    failure.message = replacement.to_owned();
+    *message = replacement.to_owned();
     true
 }
 

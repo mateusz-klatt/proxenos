@@ -442,14 +442,25 @@ impl Registry {
                                         saved_id,
                                         StartEntry::Ambiguous,
                                     );
-                                    Ok(())
+                                    Ok(None::<String>)
                                 }
                                 Ok(SaveOutcome::Saved | SaveOutcome::Unconfigured) => {
                                     starts
                                         .lock()
                                         .unwrap()
                                         .promote(p.name, &saved_id, &remembered);
-                                    Ok(())
+                                    Ok(None)
+                                }
+                                #[cfg(unix)]
+                                Ok(SaveOutcome::DurabilityUnconfirmed { ambiguous, message }) => {
+                                    if ambiguous {
+                                        starts.lock().unwrap().set(
+                                            p.name,
+                                            saved_id,
+                                            StartEntry::Ambiguous,
+                                        );
+                                    }
+                                    Ok(Some(message))
                                 }
                                 Err(error) => {
                                     Err(Failure::new(FailureKind::Unknown, error.to_string()))
@@ -469,9 +480,21 @@ impl Registry {
                     "Saving session settings",
                 )
                 .await;
-                if let Err(failure) = saved {
-                    let message = result.session_save_failure(failure);
-                    write_diagnostic(format!("could not save session settings: {message}")).await;
+                match saved {
+                    Err(failure) => {
+                        let message = result.session_save_failure(failure);
+                        write_diagnostic(format!("could not save session settings: {message}"))
+                            .await;
+                    }
+                    #[cfg(unix)]
+                    Ok(Some(message)) => {
+                        let message = result.session_durability_warning(message);
+                        write_diagnostic(format!(
+                            "could not confirm session settings durability: {message}"
+                        ))
+                        .await;
+                    }
+                    Ok(_) => (),
                 }
             }
             break Ok(());
