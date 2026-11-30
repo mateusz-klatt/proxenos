@@ -92,9 +92,10 @@ three kinds of statement apart:
   where it could look, the commit before and after and the changed and untracked paths it saw,
   also after a timeout.
 - **What the provider reported**: the `thread_id`, the content, and where it says so the model it
-  ran and the tokens it used. An interrupted Grok start can also return the UUID Proxenos supplied
-  as `reported.thread_id`. The failure message identifies its source and `not_claimed` records that
-  Proxenos makes no claim that the interrupted turn is in the session history (D5).
+  ran and the tokens it used. An interrupted Grok attempt can also return the UUID Proxenos chose
+  for a start or the caller supplied for a reply as `reported.thread_id`. The failure message
+  identifies its source and `not_claimed` records that Proxenos makes no claim that the interrupted
+  turn is in the session history (D5).
 - **What is not claimed**: that `advisory` was obeyed, which instruction files the CLI loaded, or
   what a review concluded. Snapshots of git cannot establish who changed a path, and do not show
   every edit made during the run.
@@ -565,6 +566,14 @@ task again with `grok-reply`. Session persistence after a later interruption is 
 Proxenos cannot verify that an individual interrupted session can be reopened. A turn that never
 built its request may have no session to resume.
 See the [WSL run report](https://github.com/mateusz-klatt/proxenos/pull/67#issuecomment-7280446555).
+
+If a dispatched Grok reply is interrupted by a deadline, cancellation, a reported process signal
+or a memory limit before Grok confirms the UUID, Proxenos returns the UUID from the reply request.
+It gives the caller the ID to try with `grok-reply`, together with the same caveat about interrupted
+history. The request alone cannot verify that Grok reopened the session. Errors before dispatch
+follow the regular preflight and discovery rules. Other providers continue to report IDs according
+to their own CLI output and continuity rules, such as streamed resume hints or conversation store
+checks. See the [interrupted reply report](https://github.com/mateusz-klatt/proxenos/pull/67#issuecomment-7280893254).
 
 On 2026-11-30, direct Grok Build 1.0.92 runs on Windows 11 build 26300 asked
 `grok-4.7-build-fast` to reply `OK`, with a 120 s deadline. With 0, 5 or 6 user MCP servers enabled,

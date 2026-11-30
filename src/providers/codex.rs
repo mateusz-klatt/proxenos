@@ -39,6 +39,7 @@ pub(crate) const SPEC: Provider = Provider {
     read_only_not_claimed: &[],
     empty_stdout_timeout_hint: None,
     interrupted_start_notes: None,
+    interrupted_reply_notes: None,
     prepare,
     argv,
     parse,

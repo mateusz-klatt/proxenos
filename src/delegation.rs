@@ -305,14 +305,21 @@ impl Registry {
             };
             result.observe(&attempt, p, &turn);
             let finished = &attempt.finished;
-            if let Some(notes) = p.interrupted_start_notes
-                && let Some(id) = &turn.starting_session_id
+            // A missing-answer retry can set turn.thread_id during an original start.
+            let recovery = if reply {
+                turn.thread_id.as_ref().zip(p.interrupted_reply_notes)
+            } else {
+                turn.starting_session_id
+                    .as_ref()
+                    .zip(p.interrupted_start_notes)
+            };
+            if let Some((id, notes)) = recovery
                 && finished.spawned
                 && (matches!(finished.ending, Ending::TimedOut | Ending::Cancelled)
                     || finished.signal.is_some()
                     || is_memory_limit(finished))
             {
-                result.unconfirmed_start = Some((id.clone(), notes));
+                result.unconfirmed_session = Some((id.clone(), notes));
             }
             if let Some(error) = attempt.error {
                 result.report = Report {
@@ -329,6 +336,8 @@ impl Registry {
             result.report = (p.parse)(finished, &attempt.output, expected);
             if result.report.thread_id.is_none() {
                 result.report.thread_id = prior_thread;
+            } else if reply {
+                result.unconfirmed_session = None;
             }
             let turn_failed = finished.code != Some(0)
                 || !result.report.completed

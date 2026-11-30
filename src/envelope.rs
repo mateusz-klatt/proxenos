@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::delegation::Attempt;
 use crate::mcp::ToolOutcome;
-use crate::providers::{InterruptedStartNotes, Provider, Report, Turn};
+use crate::providers::{InterruptedSessionNotes, Provider, Report, Turn};
 use crate::supervise::Accounting;
 
 const AUTHENTICATION_FAILURE_MESSAGE: &str = "The provider reported that it is not signed in.";
@@ -132,7 +132,7 @@ pub struct Envelope {
     observed_failure: Option<Failure>,
     observed: Value,
     pub report: Report,
-    pub unconfirmed_start: Option<(String, &'static InterruptedStartNotes)>,
+    pub unconfirmed_session: Option<(String, &'static InterruptedSessionNotes)>,
     report_redacted: bool,
     redacted: bool,
     attempts: Vec<Value>,
@@ -153,7 +153,7 @@ impl Envelope {
             state: "finished",
             observed_failure: None,
             report: Report::default(),
-            unconfirmed_start: None,
+            unconfirmed_session: None,
             report_redacted: false,
             redacted: false,
             attempts: Vec::new(),
@@ -240,7 +240,7 @@ impl Envelope {
     }
 
     pub fn fail(&mut self, mut failure: Failure) {
-        if let Some((id, notes)) = self.unconfirmed_start.take() {
+        if let Some((id, notes)) = self.unconfirmed_session.take() {
             self.report.thread_id = Some(id);
             self.not_claimed.push(notes.not_claimed);
             failure.message.push(' ');

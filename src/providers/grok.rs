@@ -6,18 +6,20 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    CommandLine, Failure, InterruptedStartNotes, Provider, Report, Turn, is_valid_model,
+    CommandLine, Failure, InterruptedSessionNotes, Provider, Report, Turn, is_valid_model,
     token_usage,
 };
 use crate::envelope::FailureKind;
 use crate::supervise::Finished;
+
+const INTERRUPTED_TURN_HISTORY: &str = "Grok keeps the interrupted turn in the session history.";
 
 pub(super) const SPEC: Provider = Provider {
     empty_stdout_timeout_hint: Some(concat!(
         "Grok may be waiting on user MCP servers that are still starting. Check `grok mcp list`. ",
         "An operator can disable servers with `disabled_mcp_servers` in ~/.grok/config.toml.",
     )),
-    interrupted_start_notes: Some(&InterruptedStartNotes {
+    interrupted_start_notes: Some(&InterruptedSessionNotes {
         message: concat!(
             "Proxenos chose the session UUID. ",
             "In a WSL run killed after three seconds, Grok reopened the session without the interrupted turn in its history. ",
@@ -26,7 +28,16 @@ pub(super) const SPEC: Provider = Provider {
             "Send the task again with grok-reply using the original settings. ",
             "Session persistence after a later interruption is unmeasured.",
         ),
-        not_claimed: "Grok keeps the interrupted turn in the session history.",
+        not_claimed: INTERRUPTED_TURN_HISTORY,
+    }),
+    interrupted_reply_notes: Some(&InterruptedSessionNotes {
+        message: concat!(
+            "The session UUID came from the reply request. ",
+            "Proxenos cannot verify that the session can be reopened. ",
+            "The interrupted turn may be missing from its history. ",
+            "Send the task again with grok-reply using the original settings.",
+        ),
+        not_claimed: INTERRUPTED_TURN_HISTORY,
     }),
     ..super::full_access_print! {
         name: "grok",

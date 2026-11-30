@@ -46,13 +46,14 @@ pub struct Provider {
     pub not_claimed: &'static [&'static str],
     pub read_only_not_claimed: &'static [&'static str],
     pub empty_stdout_timeout_hint: Option<&'static str>,
-    pub interrupted_start_notes: Option<&'static InterruptedStartNotes>,
+    pub interrupted_start_notes: Option<&'static InterruptedSessionNotes>,
+    pub interrupted_reply_notes: Option<&'static InterruptedSessionNotes>,
     pub prepare: fn(&mut Turn) -> Result<(), String>,
     pub argv: fn(&Turn, &Path) -> CommandLine,
     pub parse: fn(&Finished, &str, Option<&str>) -> Report,
 }
 
-pub struct InterruptedStartNotes {
+pub struct InterruptedSessionNotes {
     pub message: &'static str,
     pub not_claimed: &'static str,
 }
@@ -80,6 +81,7 @@ macro_rules! full_access_print {
             read_only_not_claimed: &[],
             empty_stdout_timeout_hint: None,
             interrupted_start_notes: None,
+            interrupted_reply_notes: None,
             prepare: $prepare,
             argv: $argv,
             parse: $parse,

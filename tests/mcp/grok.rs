@@ -144,15 +144,7 @@ fn silent_timeout_suggests_mcp_startup_and_returns_the_id_for_a_reply_attempt() 
     );
     assert_observed_failure(&timed, "timeout", TIMEOUT_MESSAGE);
     assert_interrupted_start(&fleet, &timed, 0);
-    let message = timed["failure"]["message"].as_str().unwrap();
-    for detail in [
-        "Grok may be waiting on user MCP servers that are still starting.",
-        "grok mcp list",
-        "disabled_mcp_servers",
-        "~/.grok/config.toml",
-    ] {
-        assert!(message.contains(detail), "missing {detail:?}: {timed}");
-    }
+    assert_mcp_startup_hint(&timed, true);
 
     let id = &timed["reported"]["thread_id"];
     let reply = call(
@@ -179,18 +171,46 @@ fn timeout_with_one_stdout_byte_omits_the_mcp_startup_hint() {
     );
     assert_observed_failure(&timed, "timeout", TIMEOUT_MESSAGE);
     assert_interrupted_start(&fleet, &timed, 1);
-    let message = timed["failure"]["message"].as_str().unwrap();
-    assert!(
-        !message.contains("may be waiting on user MCP servers"),
-        "{timed}"
+    assert_mcp_startup_hint(&timed, false);
+}
+
+#[test]
+fn silent_reply_timeout_returns_the_requested_id_and_the_mcp_startup_hint() {
+    let fleet = Fleet::new(&["grok"]);
+    fleet.script("grok", json!([{"sleep_ms": 60_000}]));
+    let mut server = fleet.server("codex");
+    server.request(1, "tools/list", json!({}));
+    let timed = call(
+        &mut server,
+        "grok-reply",
+        json!({"prompt": "check", "thread_id": SESSION, "cwd": fleet.root, "mode": "advisory", "access": "full", "timeout_ms": 4_000}),
     );
-    assert!(!message.contains("grok mcp list"), "{timed}");
-    assert!(!message.contains("disabled_mcp_servers"), "{timed}");
+    assert_observed_failure(&timed, "timeout", TIMEOUT_MESSAGE);
+    assert_interrupted_reply(&fleet, &timed);
+    assert_mcp_startup_hint(&timed, true);
 }
 
 #[test]
 fn cancelled_background_start_returns_its_chosen_id_without_a_timeout_hint() {
     let fleet = Fleet::new(&["grok"]);
+    let result = cancel_background_grok(&fleet, "grok", json!({"prompt": "check"}));
+    assert_interrupted_start(&fleet, &result, 0);
+    assert_mcp_startup_hint(&result, false);
+}
+
+#[test]
+fn cancelled_background_reply_returns_the_requested_id_without_a_timeout_hint() {
+    let fleet = Fleet::new(&["grok"]);
+    let result = cancel_background_grok(
+        &fleet,
+        "grok-reply",
+        json!({"prompt": "check", "thread_id": SESSION, "cwd": fleet.root, "mode": "advisory", "access": "full"}),
+    );
+    assert_interrupted_reply(&fleet, &result);
+    assert_mcp_startup_hint(&result, false);
+}
+
+fn cancel_background_grok(fleet: &Fleet, tool: &str, mut args: Value) -> Value {
     let ready = fleet.root.join("grok.ready");
     fleet.script(
         "grok",
@@ -202,7 +222,8 @@ fn cancelled_background_start_returns_its_chosen_id_without_a_timeout_hint() {
         assert_ne!(response["result"]["isError"], true, "{response}");
         serde_json::from_str::<Value>(text(&response)).unwrap()
     };
-    let started = control(1, "grok", json!({"prompt": "check", "wait": false}));
+    args["wait"] = json!(false);
+    let started = control(1, tool, args);
     let handle = started["handle"].as_str().unwrap();
     let until = Instant::now() + WAIT;
     while !ready.exists() {
@@ -211,54 +232,74 @@ fn cancelled_background_start_returns_its_chosen_id_without_a_timeout_hint() {
     }
     let cancelled = control(2, "cancel", json!({"handle": handle}));
     assert_eq!(cancelled["cancel_requested"], true, "{cancelled}");
-    let done = control(3, "await", json!({"handles": [handle]}));
-    let result = &done["results"][0]["result"];
-    assert_observed_failure(result, "cancellation", "was cancelled");
-    assert_interrupted_start(&fleet, result, 0);
+    let mut done = control(3, "await", json!({"handles": [handle]}));
+    let result = done["results"][0]["result"].take();
+    assert_observed_failure(&result, "cancellation", "was cancelled");
+    result
+}
+
+fn assert_mcp_startup_hint(result: &Value, present: bool) {
     let message = result["failure"]["message"].as_str().unwrap();
-    assert!(
-        !message.contains("may be waiting on user MCP servers"),
-        "{result}"
-    );
-    assert!(!message.contains("grok mcp list"), "{result}");
-    assert!(!message.contains("disabled_mcp_servers"), "{result}");
+    for detail in [
+        "Grok may be waiting on user MCP servers that are still starting.",
+        "grok mcp list",
+        "disabled_mcp_servers",
+        "~/.grok/config.toml",
+    ] {
+        assert_eq!(message.contains(detail), present, "{detail:?}: {result}");
+    }
 }
 
 fn assert_interrupted_start(fleet: &Fleet, result: &Value, stdout_bytes: u64) {
+    assert_interrupted_turn(result, "start", stdout_bytes);
+    let message = result["failure"]["message"].as_str().unwrap();
+    for detail in [
+        "Proxenos chose the session UUID.",
+        "In a WSL run killed after three seconds, Grok reopened the session without the interrupted turn in its history.",
+        "Treat any saved history as completed turns only.",
+        "Proxenos cannot verify that this session can be reopened.",
+        "Session persistence after a later interruption is unmeasured.",
+    ] {
+        assert!(message.contains(detail), "missing {detail:?}: {result}");
+    }
+    let id = recorded_session_arg(fleet, "--session-id");
+    let parsed = Uuid::parse_str(&id).unwrap();
+    assert_eq!(parsed.get_version_num(), 4);
+    assert_eq!(result["reported"]["thread_id"], id, "{result}");
+}
+
+fn assert_interrupted_reply(fleet: &Fleet, result: &Value) {
+    assert_interrupted_turn(result, "reply", 0);
+    let message = result["failure"]["message"].as_str().unwrap();
+    for detail in [
+        "The session UUID came from the reply request.",
+        "Proxenos cannot verify that the session can be reopened.",
+        "The interrupted turn may be missing from its history.",
+    ] {
+        assert!(message.contains(detail), "missing {detail:?}: {result}");
+    }
+    assert!(
+        !message.contains("Proxenos chose the session UUID."),
+        "{result}"
+    );
+    assert_eq!(recorded_session_arg(fleet, "--resume"), SESSION);
+    assert_eq!(result["reported"]["thread_id"], SESSION, "{result}");
+}
+
+fn assert_interrupted_turn(result: &Value, operation: &str, stdout_bytes: u64) {
     let attempt = &result["observed"]["attempts"][0];
-    assert_eq!(attempt["operation"], "start", "{result}");
+    assert_eq!(attempt["operation"], operation, "{result}");
     assert_eq!(attempt["stdout_bytes"], stdout_bytes, "{result}");
     let message = result["failure"]["message"].as_str().unwrap();
     assert_eq!(
         result["observed"]["failure"]["message"], message,
         "{result}"
     );
-    for detail in [
-        "Proxenos chose the session UUID.",
-        "In a WSL run killed after three seconds, Grok reopened the session without the interrupted turn in its history.",
-        "Treat any saved history as completed turns only.",
-        "Proxenos cannot verify that this session can be reopened.",
-        "Send the task again with grok-reply using the original settings.",
-        "Session persistence after a later interruption is unmeasured.",
-    ] {
-        assert!(message.contains(detail), "missing {detail:?}: {result}");
-    }
+    assert!(
+        message.contains("Send the task again with grok-reply using the original settings."),
+        "{result}"
+    );
     assert!(result["reported"]["content"].is_null(), "{result}");
-    let records = fleet.records();
-    let start = records
-        .iter()
-        .find(|record| record["args"][0] == "--output-format")
-        .expect("Grok stub was not invoked for the start");
-    let id = start["args"]
-        .as_array()
-        .unwrap()
-        .windows(2)
-        .find(|pair| pair[0] == "--session-id")
-        .map(|pair| &pair[1])
-        .expect("Grok stub received no session ID");
-    let parsed = Uuid::parse_str(id.as_str().unwrap()).unwrap();
-    assert_eq!(parsed.get_version_num(), 4);
-    assert_eq!(result["reported"]["thread_id"], *id, "{result}");
     assert!(
         result["not_claimed"]
             .as_array()
@@ -266,6 +307,22 @@ fn assert_interrupted_start(fleet: &Fleet, result: &Value, stdout_bytes: u64) {
             .contains(&json!(INTERRUPTED_TURN_HISTORY)),
         "{result}"
     );
+}
+
+fn recorded_session_arg(fleet: &Fleet, flag: &str) -> String {
+    let records = fleet.records();
+    let turn = records
+        .iter()
+        .find(|record| record["args"][0] == "--output-format")
+        .expect("Grok stub was not invoked for the turn");
+    turn["args"]
+        .as_array()
+        .unwrap()
+        .windows(2)
+        .find(|pair| pair[0] == flag)
+        .and_then(|pair| pair[1].as_str())
+        .unwrap_or_else(|| panic!("Grok stub received no session ID for {flag}: {turn}"))
+        .to_owned()
 }
 
 #[test]
@@ -435,6 +492,13 @@ fn incomplete_foreign_and_nonzero_results_never_return_candidate_answer_bytes() 
     assert_reported_failure(&foreign, None, "unknown", "confirm the session");
     assert!(foreign["reported"]["thread_id"].is_null());
     assert!(foreign["reported"]["content"].is_null());
+    assert!(
+        !foreign["not_claimed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(INTERRUPTED_TURN_HISTORY)),
+        "{foreign}"
+    );
     for expected in ["completed turn", "completed turn", "without an answer"] {
         let result = call(&mut server, "grok", json!({"prompt":"check"}));
         assert_reported_failure(&result, None, "unknown", expected);
