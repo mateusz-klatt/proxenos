@@ -304,6 +304,16 @@ mod test_tools {
                     "additionalProperties": false
                 }),
             ),
+            spec(
+                "test_background_advance_time",
+                "Advances the virtual background retention clock by `ms` milliseconds.",
+                json!({
+                    "type": "object",
+                    "properties": { "ms": { "type": "integer", "minimum": 0 } },
+                    "required": ["ms"],
+                    "additionalProperties": false
+                }),
+            ),
         ]
     }
 
@@ -459,6 +469,7 @@ mod test_tools {
             }
             "test_panic" => panic!("test_panic was called"),
             "test_run" => run_outcome(run(arguments, cancel, activity).await),
+            "test_background_advance_time" => background.call_test_advance_clock(arguments),
             "test_wait" => {
                 let ms = arguments.get("ms").and_then(Value::as_u64).unwrap_or(0);
                 // The tests read these lines to know the call is running, and how it ended.

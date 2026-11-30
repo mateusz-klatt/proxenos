@@ -132,6 +132,10 @@ boundary, a panicked foreground delegation returns JSON-RPC `-32603` with the
 `{"schema_version": 1, "failure": {"kind": "unknown", "message", "source": "observed"}}` summary
 in `error.data`, while other protocol-level errors carry no D2 summary.
 
+When `await` reports `expired`, the `result` field is absent. If the tombstone is still retained,
+`tombstone.failure_kind` is the kind from the original top-level `failure`, or `null` if the
+delegation succeeded. `tombstone.thread_id` is copied from the original `reported.thread_id`.
+
 | Priority | Condition | Top-level `failure` | `source` |
 |---|---|---|---|
 | 1 | `observed.failure` prevents or interrupts the turn (`not_found`, `unsupported_launcher` on Windows, `launch`, `busy`, `invalid_request`, `depth_limit`, `timeout`, `cancellation`, `memory_limit`, or `capture`) | `observed.failure` | `"observed"` |
@@ -1321,15 +1325,16 @@ opaque, that puts the whole answer into the context, and that dies with the sess
   so one consultation can still be one call.
 - `await` takes handles and a condition, any or all, and waits up to a limit set by the server:
   20 seconds. A client may give up sooner. When a wait runs out, no unfinished delegation is
-  cancelled, and waiting longer is another call. It returns the state of every handle: running,
-  finished, failed, cancelled, or unknown. Reading a result does not consume it.
-- `cancel` asks for one delegation to be stopped. Cancelling an `await` only stops the waiting.
-- A handle is not a `thread_id`. It belongs to one server process and means nothing to another.
+  cancelled, and waiting longer is another call. `await` reports one state per handle: `running`,
+  `finished`, `failed`, `cancelled`, `expired`, or `unknown`. A handle in any state other than
+  `running` counts towards `any` and `all`. Reading an answer leaves it available for later calls
+  within the retention limits.
+- `cancel` requests a stop only for a running delegation. For an expired handle it returns
+  `state: "expired"` and `cancel_requested: false`. Cancelling an `await` only stops the waiting.
 - On a delegation's deadline, on `cancel`, or when the client closes the connection, the
   supervisor starts the stop that D6 describes, within D6's limits. On Linux and macOS a sampled
   crossing of a memory limit starts it too. On Windows the system refuses an allocation above the
   job's limit instead, and the CLI may carry on (D18).
-- Finished results are kept in memory, bounded in number, size and time.
 - A server has three delegation slots. Each admitted start or reply occupies a slot from the
   start of preflight, including any wait to load saved session settings for a reply. Three replies
   blocked in preflight can fill all three slots with zero provider children running. A fourth
@@ -1342,16 +1347,33 @@ Earlier, vote 6 had four positions for 20 seconds alongside longer proposals fro
 starting at the low end because a longer wait can run past the limit that a client is configured
 with for one call (the shortest default that a client's documentation gives is 60 seconds).
 
-In milestone 1 step 4, finished background results are retained in process memory up to 16 results,
-1 MiB of serialized result JSON (keeping at least the newest terminal result), and 30 minutes.
-Opaque handles are UUIDs valid only in the creating server process. On server shutdown (end of
-stdin or transport failure), running background delegations receive the server's shutdown token and
-drain inside D4's ten-second shutdown limit.
+Full background results are kept in process memory for up to 30 minutes from completion, up to 16
+results and 1 MiB of serialized result JSON. The newest result can exceed the byte limit on its
+own. On completion and on lookup, the server evicts the oldest eligible results first. When a
+result is evicted, `await` reports `expired` with a tombstone containing `provider`,
+`terminal_state`, `failure_kind`, `finished_at_ms`, `thread_id`, and `reason`. `finished_at_ms` is
+the completion time in milliseconds since the Unix epoch. `reason` is `age` if the result had
+reached 30 minutes when evicted, and `capacity` otherwise.
 
-What this cannot do: when the server exits, its handles and the results it held are gone. Nothing
-reliably wakes a client that does not call `await`: an Iris message that a provider has finished
-(D16) is voluntary. A request cancellation observed after the handoff can leave the background
-task running even if the caller misses the handle response.
+Tombstones are kept for up to 24 hours from completion, with a limit of 4,096 tombstones and
+256 KiB of combined UTF-8 thread ID bytes. After the tombstone is evicted, the issuing process
+still returns `expired` with `tombstone: null`. A caller can use an available `thread_id` to try
+the provider's reply tool or look for the result in the provider's session store. Recovery depends
+on what that provider saved.
+
+Background handles are opaque UUIDv8 strings issued by one server process. Use the lowercase
+hyphenated spelling returned by the server. A random process prefix and a nonzero issuance
+sequence let the server recognize its handles after eviction. This check is for recognition only.
+The client can construct other handles for the same process, and handles provide no authentication
+or access control. `unknown` means the current process never issued the supplied ID. After a server
+restart, old handles return `unknown`, and any bodies and tombstones the previous process held are
+gone. A process that uses all of its sequence numbers returns `busy` on new background handoffs.
+
+On server shutdown (end of stdin or transport failure), running background delegations receive the
+server's shutdown token and drain inside D4's ten-second shutdown limit. Nothing reliably wakes a
+client that does not call `await`: an Iris message that a provider has finished (D16) is voluntary.
+A request cancellation observed after the handoff can leave the background task running even if
+the caller misses the handle response.
 
 If a client times out a `wait: true` start or reply, the caller has no handle for that
 delegation. A caller whose `await` times out keeps its handles. Kimi Code documents a

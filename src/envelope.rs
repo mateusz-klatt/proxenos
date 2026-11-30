@@ -126,9 +126,32 @@ impl Failure {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TerminalState {
+    Finished,
+    Failed,
+    Cancelled,
+}
+
+impl TerminalState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Finished => "finished",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+pub(crate) struct FinalizedEnvelope {
+    pub(crate) state: TerminalState,
+    pub(crate) failure_kind: Option<FailureKind>,
+    pub(crate) value: Value,
+}
+
 pub struct Envelope {
     started: Instant,
-    state: &'static str,
+    state: TerminalState,
     observed_failure: Option<Failure>,
     observed: Value,
     pub report: Report,
@@ -150,7 +173,7 @@ impl Envelope {
             .collect();
         Self {
             started: Instant::now(),
-            state: "finished",
+            state: TerminalState::Finished,
             observed_failure: None,
             report: Report::default(),
             unconfirmed_session: None,
@@ -163,7 +186,7 @@ impl Envelope {
             observed: json!({
                 "provider": provider.name,
                 "requested": requested,
-                "state": "finished",
+                "state": TerminalState::Finished.as_str(),
                 "failure": null,
                 "passed": null,
                 "access_mechanism": null,
@@ -247,11 +270,11 @@ impl Envelope {
             failure.message.push_str(notes.message);
         }
         self.state = if failure.kind == FailureKind::Cancellation {
-            "cancelled"
+            TerminalState::Cancelled
         } else {
-            "failed"
+            TerminalState::Failed
         };
-        self.observed["state"] = json!(self.state);
+        self.observed["state"] = json!(self.state.as_str());
         self.observed["failure"] = json!(&failure);
         self.observed_failure = Some(failure);
     }
@@ -288,7 +311,7 @@ impl Envelope {
         }
     }
 
-    pub fn finalize(mut self) -> (&'static str, Value) {
+    pub(crate) fn finalize(mut self) -> FinalizedEnvelope {
         self.redact_report();
         if let Some(failure) = &mut self.observed_failure
             && redact::redact_observed_failure(failure)
@@ -296,9 +319,9 @@ impl Envelope {
             self.redacted = true;
             self.observed["failure"] = json!(&*failure);
         }
-        if self.report.failure.is_some() && self.state == "finished" {
-            self.state = "failed";
-            self.observed["state"] = json!(self.state);
+        if self.report.failure.is_some() && self.state == TerminalState::Finished {
+            self.state = TerminalState::Failed;
+            self.observed["state"] = json!(self.state.as_str());
         }
         self.observed["duration_ms"] = json!(self.elapsed().as_millis());
         self.observed["attempts"] = json!(self.attempts);
@@ -306,6 +329,7 @@ impl Envelope {
         self.observed["redacted"] = json!(self.redacted);
         self.not_claimed.extend_from_slice(self.access_not_claimed);
         let failure = self.top_level_failure();
+        let failure_kind = failure.as_ref().map(|failure| failure.kind);
         let value = json!({
             "schema_version": 1,
             "failure": failure,
@@ -313,14 +337,18 @@ impl Envelope {
             "reported": self.report,
             "not_claimed": self.not_claimed
         });
-        (self.state, value)
+        FinalizedEnvelope {
+            state: self.state,
+            failure_kind,
+            value,
+        }
     }
 
     pub fn outcome(self) -> ToolOutcome {
-        let (state, value) = self.finalize();
+        let result = self.finalize();
         ToolOutcome {
-            is_error: state != "finished",
-            text: value.to_string(),
+            is_error: result.state != TerminalState::Finished,
+            text: result.value.to_string(),
         }
     }
 }
@@ -348,16 +376,18 @@ fn panic_text(message: String) -> String {
 }
 
 /// Builds a D2 failure envelope when a background delegation task unwinds on panic.
-pub fn panic_envelope(provider: &str, message: String) -> Value {
+pub(crate) fn panic_envelope(provider: &str, message: String) -> FinalizedEnvelope {
     let mut failure = Failure::new(FailureKind::Unknown, panic_text(message));
     let redacted = redact::redact_observed_failure(&mut failure);
     let top_failure = TopLevelFailure::new(&failure, FailureSource::Observed);
-    json!({
+    let failure_kind = Some(top_failure.kind);
+    let state = TerminalState::Failed;
+    let value = json!({
         "schema_version": 1,
         "failure": top_failure,
         "observed": {
             "provider": provider,
-            "state": "failed",
+            "state": state.as_str(),
             "failure": failure,
             "passed": null,
             "access_mechanism": null,
@@ -367,7 +397,12 @@ pub fn panic_envelope(provider: &str, message: String) -> Value {
         },
         "reported": Report::default(),
         "not_claimed": BASE_NOT_CLAIMED,
-    })
+    });
+    FinalizedEnvelope {
+        state,
+        failure_kind,
+        value,
+    }
 }
 
 fn combine_opt(left: Option<u64>, right: Option<u64>, join: fn(u64, u64) -> u64) -> Option<u64> {

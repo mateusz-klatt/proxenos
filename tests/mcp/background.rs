@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use uuid::{Uuid, Variant};
 
 use crate::common::{Server, WAIT, text};
 use crate::provider_support::{
@@ -42,6 +43,52 @@ fn raw_call(server: &mut Server, id: i64, name: &str, args: Value) -> (Value, bo
     (body, is_error)
 }
 
+const BODY_TTL_MS: u64 = 30 * 60 * 1000;
+const TOMBSTONE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+const TEST_EPOCH_MS: u64 = 1_800_000_000_000;
+
+fn retention_server(fleet: &Fleet, small_limits: bool) -> Server {
+    let mut command = fleet.command("claude");
+    command.env("PROXENOS_TEST_BACKGROUND_CLOCK", "1");
+    if small_limits {
+        command.env("PROXENOS_TEST_BACKGROUND_SMALL_LIMITS", "1");
+    }
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    server
+}
+
+fn advance_retention(server: &mut Server, id: i64, delta: u64, elapsed: u64) {
+    let (body, is_error) = raw_call(
+        server,
+        id,
+        "test_background_advance_time",
+        json!({"ms": delta}),
+    );
+    assert!(!is_error, "{body}");
+    assert_eq!(body, json!({"elapsed_ms": elapsed}));
+}
+
+fn start_background(server: &mut Server, id: i64) -> String {
+    let (body, is_error) = raw_call(
+        server,
+        id,
+        "antigravity",
+        json!({"prompt": "background work", "wait": false}),
+    );
+    assert!(!is_error, "{body}");
+    assert_eq!(body["state"], "running", "{body}");
+    body["handle"].as_str().unwrap().to_owned()
+}
+
+fn await_background(server: &mut Server, id: i64, handles: &[&str]) -> Value {
+    let (body, is_error) = raw_call(server, id, "await", json!({"handles": handles}));
+    assert!(!is_error, "{body}");
+    assert_eq!(body["satisfied"], true, "{body}");
+    assert_eq!(body["timed_out"], false, "{body}");
+    body
+}
+
 #[test]
 fn wait_false_await_before_and_after_completion_and_cancel() {
     let fleet = Fleet::new(&["agy"]);
@@ -61,7 +108,7 @@ fn wait_false_await_before_and_after_completion_and_cancel() {
     step_c["stderr"] = json!("boom");
     fleet.script("agy", json!([step_a, step_b, step_c]));
 
-    let mut server = fleet.server("claude");
+    let mut server = retention_server(&fleet, false);
 
     // Validation errors on await and cancel, including the 16-handle cap (P2 #7).
     let too_many_handles: Vec<String> = (0..17).map(|i| format!("h-{i}")).collect();
@@ -253,6 +300,22 @@ fn wait_false_await_before_and_after_completion_and_cancel() {
     assert_eq!(
         awaited_c["results"][0]["result"]["failure"]["source"],
         "observed"
+    );
+
+    advance_retention(&mut server, 23, BODY_TTL_MS, BODY_TTL_MS);
+    let expired = await_background(&mut server, 24, &[&handle_b, &handle_c]);
+    assert_eq!(expired["results"][0]["state"], "expired", "{expired}");
+    let cancelled = &expired["results"][0]["tombstone"];
+    assert_eq!(cancelled["terminal_state"], "cancelled", "{expired}");
+    assert_eq!(cancelled["failure_kind"], "cancellation", "{expired}");
+    assert_eq!(expired["results"][1]["state"], "expired", "{expired}");
+    assert_eq!(
+        expired["results"][1]["tombstone"]["terminal_state"],
+        "failed"
+    );
+    assert_eq!(
+        expired["results"][1]["tombstone"]["failure_kind"],
+        "abnormal_exit"
     );
 
     // A handle belongs only to its creating server process.
@@ -473,10 +536,19 @@ fn shutdown_stops_running_background_delegations_within_the_ten_second_limit() {
 #[test]
 fn retained_background_results_are_bounded_and_evict_the_oldest() {
     let fleet = Fleet::new(&["agy"]);
-    let steps: Vec<Value> = (0..17).map(|i| turn(&format!("answer-{i}"))).collect();
+    let release = fleet.root.join("release-at-age-boundary");
+    let mut steps: Vec<Value> = (0..17).map(|i| turn(&format!("answer-{i}"))).collect();
+    let mut last = turn("answer-at-age-boundary");
+    last["wait_for"] = json!(release);
+    steps.push(last);
     fleet.script("agy", Value::Array(steps));
 
-    let mut server = fleet.server("claude");
+    let mut command = fleet.command("claude");
+    command
+        .env("PROXENOS_TEST_BACKGROUND_CLOCK", "1")
+        .env("PROXENOS_TEST_AWAIT_WAITING", "1");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
     let mut handles = Vec::new();
     for i in 0..17 {
         let (started, is_error) = raw_call(
@@ -498,9 +570,27 @@ fn retained_background_results_are_bounded_and_evict_the_oldest() {
         "await",
         json!({"handles": [&handles[0], &handles[1], &handles[16]], "condition": "all"}),
     );
-    assert_eq!(checked["results"][0]["state"], "unknown");
+    assert_eq!(checked["results"][0]["state"], "expired", "{checked}");
+    assert_eq!(checked["results"][0]["tombstone"]["reason"], "capacity");
+    assert!(checked["results"][0].get("result").is_none());
     assert_eq!(checked["results"][1]["state"], "finished");
     assert_eq!(checked["results"][2]["state"], "finished");
+
+    // Let the next completion exceed the count cap just as the older results reach their TTL.
+    let handle = start_background(&mut server, 301);
+    let handles_at_boundary = [&handle, &handles[1]];
+    server.start_call(302, "await", json!({"handles": handles_at_boundary}));
+    server.wait_for_stderr(&format!(
+        "proxenos test await: waiting for update {handles_at_boundary:?}"
+    ));
+    advance_retention(&mut server, 303, BODY_TTL_MS, BODY_TTL_MS);
+    fs::write(release, []).unwrap();
+    let result: Value = serde_json::from_str(text(&server.response(302))).unwrap();
+    assert_eq!(result["results"][0]["state"], "finished", "{result}");
+    assert_eq!(result["results"][1]["state"], "expired", "{result}");
+    assert_eq!(result["results"][1]["tombstone"]["reason"], "age");
+    let original = await_background(&mut server, 304, &[&handles[0]]);
+    assert_eq!(original["results"][0]["tombstone"]["reason"], "capacity");
 }
 
 #[test]
@@ -555,7 +645,8 @@ fn retained_background_results_evict_the_oldest_when_they_exceed_the_byte_limit(
     let results = checked["results"].as_array().unwrap();
     assert_eq!(results.len(), 3);
     assert_eq!(results[0]["handle"], handles[0]);
-    assert_eq!(results[0]["state"], "unknown");
+    assert_eq!(results[0]["state"], "expired", "{checked}");
+    assert_eq!(results[0]["tombstone"]["reason"], "capacity");
     assert!(results[0].get("result").is_none());
     for index in 1..3 {
         let item = &results[index];
@@ -566,12 +657,342 @@ fn retained_background_results_evict_the_oldest_when_they_exceed_the_byte_limit(
 }
 
 #[test]
+fn expired_result_keeps_its_thread_id_and_counts_as_done() {
+    let fleet = Fleet::new(&["agy"]);
+    let release = fleet.root.join("release");
+    let mut held = turn("second answer");
+    held["wait_for"] = json!(release);
+    fleet.script(
+        "agy",
+        json!([turn("original answer"), held, turn("reply answer")]),
+    );
+    fs::write(fleet.root.join("session.db"), []).unwrap();
+    let mut command = fleet.command("claude");
+    command
+        .env("PROXENOS_AGY_CONVERSATIONS_DIR", &fleet.root)
+        .env("PROXENOS_TEST_BACKGROUND_CLOCK", "1")
+        .env("PROXENOS_TEST_AWAIT_WAITING", "1");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+
+    advance_retention(&mut server, 1, 123, 123);
+    let first = start_background(&mut server, 2);
+    await_background(&mut server, 3, &[&first]);
+    advance_retention(&mut server, 4, BODY_TTL_MS - 1, 123 + BODY_TTL_MS - 1);
+    let retained = await_background(&mut server, 5, &[&first]);
+    assert_eq!(
+        retained["results"][0]["result"]["reported"]["content"],
+        "original answer"
+    );
+    advance_retention(&mut server, 6, 1, 123 + BODY_TTL_MS);
+
+    let (cancelled, is_error) = raw_call(&mut server, 7, "cancel", json!({"handle": first}));
+    assert!(!is_error, "{cancelled}");
+    assert_eq!(
+        cancelled,
+        json!({
+            "schema_version": 1, "handle": first, "state": "expired", "cancel_requested": false
+        })
+    );
+    let expired = await_background(&mut server, 8, &[&first]);
+    assert_eq!(
+        expired,
+        json!({
+            "schema_version": 1,
+            "condition": "all",
+            "satisfied": true,
+            "timed_out": false,
+            "wait_limit_ms": 20_000,
+            "results": [{
+                "handle": first,
+                "state": "expired",
+                "tombstone": {
+                    "provider": "antigravity",
+                    "terminal_state": "finished",
+                    "failure_kind": null,
+                    "finished_at_ms": TEST_EPOCH_MS + 123,
+                    "thread_id": "session",
+                    "reason": "age"
+                }
+            }]
+        })
+    );
+
+    let second = start_background(&mut server, 9);
+    let handles = [&first, &second];
+    let (any, is_error) = raw_call(
+        &mut server,
+        10,
+        "await",
+        json!({"handles": handles, "condition": "any"}),
+    );
+    assert!(!is_error, "{any}");
+    assert_eq!(any["satisfied"], true, "{any}");
+    assert_eq!(any["timed_out"], false, "{any}");
+    assert_eq!(any["results"][0], expired["results"][0]);
+    assert_eq!(any["results"][1]["state"], "running", "{any}");
+
+    server.start_call(11, "await", json!({"handles": handles, "condition": "all"}));
+    server.wait_for_stderr(&format!(
+        "proxenos test await: waiting for update {handles:?}"
+    ));
+    fs::write(release, []).unwrap();
+    let all: Value = serde_json::from_str(text(&server.response(11))).unwrap();
+    assert_eq!(all["satisfied"], true, "{all}");
+    assert_eq!(all["timed_out"], false, "{all}");
+    assert_eq!(all["results"][0], expired["results"][0]);
+    assert_eq!(all["results"][1]["state"], "finished", "{all}");
+
+    let reply = call(
+        &mut server,
+        "antigravity-reply",
+        json!({
+            "thread_id": expired["results"][0]["tombstone"]["thread_id"],
+            "model": "fixture-model",
+            "prompt": "continue"
+        }),
+    );
+    assert_eq!(reply["reported"]["content"], "reply answer", "{reply}");
+    let records = fleet.records();
+    let args = records.last().unwrap()["args"].as_array().unwrap();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair[0] == "--conversation" && pair[1] == "session")
+    );
+}
+
+#[test]
+fn expired_failure_keeps_the_primary_kind_until_the_tombstone_ages_out() {
+    let fleet = Fleet::new(&["agy"]);
+    let quota = json!({"status": "ERROR", "error": "Quota exhausted"});
+    fleet.script("agy", json!([{"stdout": quota.to_string(), "code": 1}]));
+    let mut server = retention_server(&fleet, false);
+
+    let handle = start_background(&mut server, 1);
+    let failed = await_background(&mut server, 2, &[&handle]);
+    let result = &failed["results"][0]["result"];
+    assert_eq!(
+        result["observed"]["failure"]["kind"], "abnormal_exit",
+        "{failed}"
+    );
+    assert_eq!(result["failure"]["kind"], "quota", "{failed}");
+
+    advance_retention(&mut server, 3, TOMBSTONE_TTL_MS - 1, TOMBSTONE_TTL_MS - 1);
+    let expired = await_background(&mut server, 4, &[&handle]);
+    assert_eq!(
+        expired["results"][0],
+        json!({
+            "handle": handle, "state": "expired", "tombstone": {
+                "provider": "antigravity", "terminal_state": "failed", "failure_kind": "quota",
+                "finished_at_ms": TEST_EPOCH_MS, "thread_id": null, "reason": "age"
+            }
+        })
+    );
+    advance_retention(&mut server, 5, 1, TOMBSTONE_TTL_MS);
+    let expired = await_background(&mut server, 6, &[&handle]);
+    assert_eq!(
+        expired["results"][0],
+        json!({"handle": handle, "state": "expired", "tombstone": null})
+    );
+    let (cancelled, is_error) = raw_call(&mut server, 7, "cancel", json!({"handle": handle}));
+    assert!(!is_error, "{cancelled}");
+    assert_eq!(
+        cancelled,
+        json!({
+            "schema_version": 1, "handle": handle, "state": "expired", "cancel_requested": false
+        })
+    );
+}
+
+#[test]
+fn tombstone_count_and_thread_id_bytes_are_bounded_independently() {
+    for (count, id_bytes) in [(3, 5), (2, 20)] {
+        let fleet = Fleet::new(&["agy"]);
+        let steps: Vec<Value> = (0..count)
+            .map(|index| {
+                let id = index.to_string().repeat(id_bytes);
+                let stdout =
+                    json!({"status": "SUCCESS", "response": "answer", "conversation_id": id});
+                json!({"stdout": stdout.to_string()})
+            })
+            .collect();
+        fleet.script("agy", json!(steps));
+        let mut server = retention_server(&fleet, true);
+        let mut handles = Vec::new();
+        for index in 0..count {
+            let handle = start_background(&mut server, 2 * index + 1);
+            await_background(&mut server, 2 * index + 2, &[&handle]);
+            handles.push(handle);
+        }
+        advance_retention(&mut server, 10, BODY_TTL_MS, BODY_TTL_MS);
+        let requested: Vec<&str> = handles.iter().map(String::as_str).collect();
+        let expired = await_background(&mut server, 11, &requested);
+        assert_eq!(
+            expired["results"][0],
+            json!({
+                "handle": handles[0], "state": "expired", "tombstone": null
+            })
+        );
+        for (index, item) in expired["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .skip(1)
+        {
+            assert_eq!(item["state"], "expired", "{expired}");
+            assert_eq!(
+                item["tombstone"]["thread_id"],
+                index.to_string().repeat(id_bytes),
+                "{expired}"
+            );
+        }
+    }
+}
+
+#[test]
+fn handles_recognize_only_issued_sequences_with_this_process_prefix() {
+    let fleet = Fleet::new(&["agy"]);
+    let release = fleet.root.join("release-original");
+    let mut original = turn("original");
+    original["wait_for"] = json!(release);
+    fleet.script("agy", json!([original, turn("after restart")]));
+    let mut server = retention_server(&fleet, false);
+    let first = start_background(&mut server, 1);
+    let uuid = Uuid::try_parse(&first).unwrap();
+    assert_eq!(uuid.get_version_num(), 8);
+    assert_eq!(uuid.get_variant(), Variant::RFC4122);
+    let mut bytes = *uuid.as_bytes();
+    assert_eq!(bytes[12..], 1_u32.to_be_bytes());
+    bytes[15] = 0;
+    let zero = Uuid::from_bytes(bytes).to_string();
+    bytes[15] = 2;
+    let future = Uuid::from_bytes(bytes).to_string();
+    bytes[15] = 1;
+    bytes[0] ^= 1;
+    let other_prefix = Uuid::from_bytes(bytes).to_string();
+    let alternate_spellings = [
+        first.to_ascii_uppercase(),
+        uuid.simple().to_string(),
+        uuid.braced().to_string(),
+        uuid.urn().to_string(),
+    ];
+    // Uppercasing a UUID with no hex letters produces the original spelling.
+    let aliases: Vec<&str> = alternate_spellings
+        .iter()
+        .map(String::as_str)
+        .filter(|&handle| handle != first.as_str())
+        .collect();
+    let mut unknown = vec![
+        "not-a-uuid",
+        zero.as_str(),
+        future.as_str(),
+        other_prefix.as_str(),
+    ];
+    unknown.extend(aliases.iter().copied());
+    let mut handles = vec![first.as_str(), first.as_str()];
+    handles.extend(unknown.iter().copied());
+    let (result, is_error) = raw_call(
+        &mut server,
+        2,
+        "await",
+        json!({"handles": handles, "condition": "any"}),
+    );
+    assert!(!is_error, "{result}");
+    assert_eq!(result["satisfied"], true, "{result}");
+    assert_eq!(result["timed_out"], false, "{result}");
+    let entries = result["results"].as_array().unwrap();
+    assert_eq!(entries.len(), unknown.len() + 1, "{result}");
+    assert_eq!(
+        entries[0],
+        json!({"handle": first, "state": "running", "provider": "antigravity", "cancel_requested": false})
+    );
+    for (entry, handle) in entries[1..].iter().zip(unknown) {
+        assert_eq!(*entry, json!({"handle": handle, "state": "unknown"}));
+    }
+    for (index, handle) in aliases.into_iter().enumerate() {
+        assert_eq!(Uuid::try_parse(handle).unwrap(), uuid);
+        let (cancelled, is_error) = raw_call(
+            &mut server,
+            3 + index as i64,
+            "cancel",
+            json!({"handle": handle}),
+        );
+        assert!(!is_error, "{cancelled}");
+        assert_eq!(
+            cancelled,
+            json!({"schema_version": 1, "handle": handle, "state": "unknown", "cancel_requested": false})
+        );
+    }
+    fs::write(release, []).unwrap();
+    let completed = await_background(&mut server, 7, &[&first]);
+    assert_eq!(completed["results"][0]["state"], "finished", "{completed}");
+    assert!(server.finish().0.success());
+
+    let mut restarted = fleet.server("claude");
+    let next = start_background(&mut restarted, 1);
+    let lookup = await_background(&mut restarted, 2, &[&first, &next]);
+    assert_eq!(
+        lookup["results"][0],
+        json!({"handle": first, "state": "unknown"})
+    );
+    assert_eq!(
+        lookup["results"][1]["result"]["reported"]["content"],
+        "after restart"
+    );
+}
+
+#[test]
+fn exhausting_background_handle_sequences_releases_the_admission_slot() {
+    let fleet = Fleet::new(&["agy"]);
+    fleet.script("agy", json!(vec![turn("answer"); 5]));
+    let mut server = retention_server(&fleet, true);
+    for index in 0..4 {
+        let handle = start_background(&mut server, 2 * index + 1);
+        await_background(&mut server, 2 * index + 2, &[&handle]);
+    }
+    for id in 9..13 {
+        let (busy, is_error) = raw_call(
+            &mut server,
+            id,
+            "antigravity",
+            json!({"prompt": "exhausted", "wait": false}),
+        );
+        assert!(is_error, "{busy}");
+        assert_observed_failure(&busy, "busy", "has issued all of its background handles");
+    }
+    let foreground = call(&mut server, "antigravity", json!({"prompt": "foreground"}));
+    assert_eq!(foreground["reported"]["content"], "answer", "{foreground}");
+}
+
+#[test]
+fn virtual_retention_clock_requires_opt_in_and_a_nonnegative_delta() {
+    let fleet = Fleet::new(&[]);
+    let mut server = fleet.server("claude");
+    for (args, message) in [
+        (
+            json!({"ms": 1}),
+            "The virtual background clock is disabled.",
+        ),
+        (
+            json!({"ms": -1}),
+            "Expected only a nonnegative millisecond delta in ms.",
+        ),
+    ] {
+        let (error, is_error) = raw_call(&mut server, 1, "test_background_advance_time", args);
+        assert!(is_error, "{error}");
+        assert_eq!(error["failure"]["kind"], "invalid_request", "{error}");
+        assert_eq!(error["failure"]["message"], message, "{error}");
+    }
+}
+
+#[test]
 fn a_background_panic_carrying_sign_in_material_is_withheld() {
     // Synthetic panic text, substituted through the test-tools hook because every real panic
     // message is a fixed Proxenos sentence.
     let fleet = Fleet::new(&["agy"]);
     let mut command = fleet.command("claude");
-    command.env(
+    command.env("PROXENOS_TEST_BACKGROUND_CLOCK", "1").env(
         "PROXENOS_TEST_PANIC_MESSAGE",
         "Sign in at https://login.example.invalid/device?code=ABCD-1234 to continue.",
     );
@@ -601,6 +1022,17 @@ fn a_background_panic_carrying_sign_in_material_is_withheld() {
     assert!(
         !awaited.to_string().contains("login.example.invalid"),
         "{awaited}"
+    );
+    advance_retention(&mut server, 3, BODY_TTL_MS, BODY_TTL_MS);
+    let expired = await_background(&mut server, 4, &[&handle]);
+    assert_eq!(
+        expired["results"][0],
+        json!({
+            "handle": handle, "state": "expired", "tombstone": {
+                "provider": "test", "terminal_state": "failed", "failure_kind": "unknown",
+                "finished_at_ms": TEST_EPOCH_MS, "thread_id": null, "reason": "age"
+            }
+        })
     );
 }
 

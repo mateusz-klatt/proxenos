@@ -97,8 +97,7 @@ impl Registry {
                 if let Err(error) = outcome {
                     result.fail(error);
                 }
-                let (state, value) = result.finalize();
-                task.finish(state, value);
+                task.finish(result.finalize());
             });
             return ToolOutcome {
                 is_error: false,
