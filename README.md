@@ -28,6 +28,88 @@ looks after other agents.
 
 Read section 4 of the [architecture](docs/architecture.md) before relying on any guarantee. It lists what Proxenos cannot enforce. One example: a delegated CLI keeps the user's MCP servers, and no access mode limits their tools ([#46](https://github.com/mateusz-klatt/proxenos/issues/46)).
 
+## Why Proxenos
+
+The timing and memory figures compare Proxenos v0.1.0 with the claude-delegator 3.5.1 Codex
+bridge on one Windows 11 x86-64 host. The cleanup scenarios exercised Proxenos on the same host.
+
+- One Proxenos server per client exposes tools for every provider CLI it finds, except the
+  client's own. The claude-delegator design uses one Node process per provider.
+  [Process counts](docs/comparison.md#footprint)
+- Across 100 fresh starts per server, the MCP `initialize` response took 11.1 ms at p50
+  versus 101.2 ms for the Codex bridge, about one ninth of the time.
+  [Initialization results](docs/comparison.md#initialize)
+- In the footprint runs (21 sessions per target, real `PATH`, six provider CLIs installed),
+  Proxenos's first `tools/list` was slower than the Codex bridge's. It took 721 ms versus
+  163 ms at p50 and 758 ms versus 224 ms at p95. The list waits for CLI discovery, and a fix
+  is in progress. [Footprint results](docs/comparison.md#footprint),
+  [tracking issue #57](https://github.com/mateusz-klatt/proxenos/issues/57),
+  [fix PR #61](https://github.com/mateusz-klatt/proxenos/pull/61)
+- At p50 the Codex bridge had about 7× the working set (59.4 MiB versus 8.7 MiB) and 4.5× the
+  private memory (26.5 MiB versus 5.9 MiB) of Proxenos. [Memory measurements](docs/comparison.md#footprint)
+- Background cancellation, closure of standard input, and forced server termination each left
+  zero surviving descendants at 2 s and 10 s. A process can survive if the server dies before
+  assigning it to the Windows job. [Cleanup results](docs/comparison.md#process-cleanup-proxenos-only)
+
+## Install a release
+
+Download the archive for your system and [checksums.txt][checksums] into the same directory.
+[Proxenos v0.1.0 release](https://github.com/mateusz-klatt/proxenos/releases/tag/v0.1.0)
+
+| System | x86-64 (amd64) | ARM64 |
+| --- | --- | --- |
+| Linux | [proxenos_0.1.0_linux_amd64.tar.gz][linux-amd64] | [proxenos_0.1.0_linux_arm64.tar.gz][linux-arm64] |
+| macOS | [proxenos_0.1.0_darwin_amd64.tar.gz][macos-amd64] (Intel) | [proxenos_0.1.0_darwin_arm64.tar.gz][macos-arm64] (Apple silicon) |
+| Windows | [proxenos_0.1.0_windows_amd64.zip][windows-amd64] | [proxenos_0.1.0_windows_arm64.zip][windows-arm64] |
+
+From the download directory, check the archive with GNU `sha256sum` (`gsha256sum` with
+Homebrew Coreutils on macOS, or `sha256sum` in Git Bash on Windows). Confirm that your archive
+is listed as `OK`. [Homebrew Coreutils](https://formulae.brew.sh/formula/coreutils)
+
+```sh
+sha256sum -c --ignore-missing checksums.txt
+```
+
+Verify the archive's GitHub build provenance with an authenticated GitHub CLI that supports
+attestations. Substitute the name of the archive you downloaded.
+[GitHub CLI verification](https://cli.github.com/manual/gh_attestation_verify)
+
+```sh
+gh attestation verify proxenos_0.1.0_linux_amd64.tar.gz --repo mateusz-klatt/proxenos
+```
+
+To also verify the signature on `checksums.txt`, download [checksums.txt.sigstore.json][bundle]
+into the same directory and run the following with Cosign.
+[Cosign verification](https://docs.sigstore.dev/cosign/verifying/verify/)
+
+```sh
+cosign verify-blob --bundle checksums.txt.sigstore.json \
+  --certificate-identity https://github.com/mateusz-klatt/proxenos/.github/workflows/release.yml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  checksums.txt
+```
+
+Both macOS binaries are Developer ID-signed and notarized. Both Windows binaries are
+Authenticode-signed with a Certum certificate. [Release workflow](.github/workflows/release.yml)
+
+Extract the archive and move `proxenos` on Linux or macOS, or `proxenos.exe` on Windows, to a
+directory on your `PATH`. If you change `PATH`, open a new terminal before checking the version.
+
+```sh
+proxenos --version
+```
+
+It should print `proxenos 0.1.0`. Then [connect a client](#connect-a-client).
+
+[checksums]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/checksums.txt
+[bundle]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/checksums.txt.sigstore.json
+[linux-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/proxenos_0.1.0_linux_amd64.tar.gz
+[linux-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/proxenos_0.1.0_linux_arm64.tar.gz
+[macos-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/proxenos_0.1.0_darwin_amd64.tar.gz
+[macos-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/proxenos_0.1.0_darwin_arm64.tar.gz
+[windows-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/proxenos_0.1.0_windows_amd64.zip
+[windows-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.0/proxenos_0.1.0_windows_arm64.zip
+
 ## Install from source
 
 From the repository root, build and install Proxenos with Cargo. With rustup, Cargo uses
