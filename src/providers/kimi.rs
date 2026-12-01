@@ -2,7 +2,6 @@
 
 use std::path::Path;
 
-
 use super::{
     CommandLine, CompletionEvidence, Failure, Provider, Report, Stdout, Turn, jsonl_events,
 };
