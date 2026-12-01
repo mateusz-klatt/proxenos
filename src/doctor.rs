@@ -747,32 +747,39 @@ pub fn run(json_output: bool) -> (bool, String) {
     let mut checks = Vec::new();
     let mut registrations = Vec::new();
     let (state_check, safe_state_dir) = check_state_dir();
-    match safe_state_dir
+    let installed = match safe_state_dir
         .as_deref()
         .map(integrate::read_installed_clients)
     {
-        Some(Ok(installed)) => {
-            for client in registration_clients(&installed) {
-                let (check, registration) = check_registration(client);
-                checks.push(check);
-                if matches!(client, IntegrationClient::Antigravity(_)) {
-                    checks.push(check_antigravity_permissions());
-                }
-                registrations.push((client, registration));
-            }
+        Some(Ok(installed)) => Some(installed),
+        Some(Err(error)) => {
+            checks.push(Check::new(
+                "integration.manifest",
+                Status::Fail,
+                error.to_string(),
+                None,
+            ));
+            None
         }
-        Some(Err(error)) => checks.push(Check::new(
-            "integration.manifest",
-            Status::Fail,
-            error.to_string(),
-            None,
-        )),
-        None => checks.push(Check::new(
-            "integration.manifest",
-            Status::Fail,
-            "Skipped reading integration manifest because the state directory failed safety checks.",
-            None,
-        )),
+        None => {
+            checks.push(Check::new(
+                "integration.manifest",
+                Status::Fail,
+                "Skipped reading integration manifest because the state directory failed safety checks.",
+                None,
+            ));
+            None
+        }
+    };
+    if let Some(installed) = &installed {
+        for client in registration_clients(installed) {
+            let (check, registration) = check_registration(client);
+            checks.push(check);
+            if matches!(client, IntegrationClient::Antigravity(_)) {
+                checks.push(check_antigravity_permissions());
+            }
+            registrations.push((client, registration));
+        }
     }
     let catalogue_check = check_catalog_overlay();
 
