@@ -1,12 +1,10 @@
 {
   "schema_version": 1,
-  "generated_at_epoch_s": 1796082887,
+  "generated_at_epoch_s": 1796115714,
   "providers": [
     {"id": "antigravity", "models": [
       {"id": "claude-opus-5-5-high"},
       {"id": "claude-sonnet-5-5-high"},
-      {"id": "gemini-3.8-flash-medium"},
-      {"id": "gemini-4-argon-high"},
       {"id": "gemini-4-carbon-high"},
       {"id": "gemini-4-hydrogen-high"},
       {"id": "gemini-4-hydrogen-xhigh"},
