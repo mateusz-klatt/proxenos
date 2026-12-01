@@ -253,6 +253,7 @@ fn git_omits_unexpected_core_ignore_case_output_without_affecting_the_call() {
 }
 
 const GATE_WAIT: &str = "git lookup waiting on test gate";
+const VIEW_GATE_WAIT: &str = "git view setup waiting on test gate";
 
 struct GateLock(Option<fs::File>);
 
@@ -282,12 +283,23 @@ struct GatedServer {
 
 impl GatedServer {
     fn new(clis: &[&str]) -> Self {
+        Self::with_gate(clis, "PROXENOS_TEST_GIT_LOOKUP_LOCK", None)
+    }
+
+    fn with_gate(clis: &[&str], env_var: &str, temp_dir: Option<&str>) -> Self {
         let fleet = Fleet::new(clis);
-        let gate_path = fleet.root.join("git-lookup.lock");
+        let gate_path = fleet.root.join("git-test.lock");
         let gate_file = fs::File::create(&gate_path).unwrap();
         gate_file.lock().unwrap();
         let mut cmd = fleet.command("codex");
-        cmd.env("PROXENOS_TEST_GIT_LOOKUP_LOCK", &gate_path);
+        cmd.env(env_var, &gate_path);
+        if let Some(name) = temp_dir {
+            let dir = fleet.root.join(name);
+            fs::create_dir(&dir).unwrap();
+            for key in ["TMPDIR", "TMP", "TEMP"] {
+                cmd.env(key, &dir);
+            }
+        }
         let server = Server::start_command(cmd);
         let mut gated = Self {
             gate: GateLock(Some(gate_file)),
@@ -765,6 +777,308 @@ fn git_preserves_trailing_carriage_return_in_worktree_path() {
             result["observed"]["git"][when],
             json!({
                 "commit": oid.trim(),
+                "changed": [],
+                "untracked": ["visible.txt"],
+            }),
+            "{result}"
+        );
+    }
+    repo.fleet.assert_steps_remaining("agy", 0);
+    assert!(server.finish().0.success());
+}
+
+#[test]
+fn stalled_git_view_setup_can_be_cancelled_or_timed_out_and_cleans_up_after_release() {
+    let mut gated = GatedServer::with_gate(
+        &["git", "agy"],
+        "PROXENOS_TEST_GIT_VIEW_SETUP_LOCK",
+        Some("scratch"),
+    );
+    let scratch = gated.fleet.root.join("scratch");
+    let root = gated.fleet.root.display();
+    let missing_exclude = gated.fleet.root.join("missing-exclude");
+    let metadata =
+        json!({"stdout": format!("{root}\nobjects\nindex\n{}\nsha1\n", missing_exclude.display())});
+    let ignore_case = json!({"stdout": "false\n"});
+    let status = json!({"stdout": "?? recovered.txt\u{0}"});
+    let git_steps = json!([
+        // 1. Cancel during before-snapshot view setup (no git status).
+        metadata,
+        ignore_case,
+        // 2. Short call deadline during before-snapshot view setup (no git status).
+        metadata,
+        ignore_case,
+        // 3. Ordinary call hitting the 2 s cap on both before and after snapshots.
+        metadata,
+        ignore_case,
+        metadata,
+        ignore_case,
+        // 4. Recovery after gate release (full before + after snapshots).
+        metadata,
+        ignore_case,
+        status,
+        metadata,
+        ignore_case,
+        status,
+    ]);
+    gated.fleet.script("git", git_steps);
+    gated
+        .fleet
+        .script("agy", json!([turn("without Git"), turn("with Git")]));
+
+    let control = |server: &mut Server, name: &str, args: Value| -> Value {
+        let reply = server.call(2, name, args);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        serde_json::from_str(text(&reply)).unwrap()
+    };
+
+    // 1. Cancellation interrupts a stalled view-setup worker well before the 2 s Git cap.
+    let started = control(
+        &mut gated.server,
+        "antigravity",
+        json!({"prompt": "cancel", "wait": false}),
+    );
+    gated.server.wait_for_stderr_count(VIEW_GATE_WAIT, 1);
+    let cancel_started = Instant::now();
+    let handle = started["handle"].as_str().unwrap();
+    let cancelled = control(&mut gated.server, "cancel", json!({"handle": handle}));
+    assert_eq!(cancelled["cancel_requested"], true, "{cancelled}");
+    let done = control(&mut gated.server, "await", json!({"handles": [handle]}));
+    assert!(
+        cancel_started.elapsed() < Duration::from_millis(1_500),
+        "cancellation waited too long: {:?}",
+        cancel_started.elapsed()
+    );
+    let cancelled_result = &done["results"][0]["result"];
+    assert_observed_failure(cancelled_result, "cancellation", "");
+    assert_no_dispatch_or_git(cancelled_result);
+    gated.fleet.assert_steps_remaining("git", 12);
+    gated.fleet.assert_steps_remaining("agy", 2);
+
+    // 2. A short call deadline interrupts the view-setup worker before the 2 s Git cap.
+    let timeout_started = Instant::now();
+    let timed = call(
+        &mut gated.server,
+        "antigravity",
+        json!({"prompt": "timeout", "timeout_ms": 700}),
+    );
+    let timeout_elapsed = timeout_started.elapsed();
+    assert!(
+        timeout_elapsed < Duration::from_millis(1_800),
+        "view setup waited {timeout_elapsed:?} for short call deadline"
+    );
+    gated.server.wait_for_stderr_count(VIEW_GATE_WAIT, 2);
+    assert_observed_failure(&timed, "timeout", "deadline");
+    assert_no_dispatch_or_git(&timed);
+    gated.fleet.assert_steps_remaining("git", 10);
+    gated.fleet.assert_steps_remaining("agy", 2);
+
+    // 3. An ordinary delegation bounds both before and after view setup to the 2 s Git cap
+    // and still completes its provider turn cleanly.
+    let cap_started = Instant::now();
+    let skipped = call(
+        &mut gated.server,
+        "antigravity",
+        json!({"prompt": "continue"}),
+    );
+    let cap_elapsed = cap_started.elapsed();
+    assert!(
+        cap_elapsed >= Duration::from_millis(3_800),
+        "expected both before and after 2 s setup caps, elapsed {cap_elapsed:?}"
+    );
+    gated.server.wait_for_stderr_count(VIEW_GATE_WAIT, 4);
+    assert_eq!(skipped["observed"]["state"], "finished", "{skipped}");
+    assert_eq!(skipped["reported"]["content"], "without Git", "{skipped}");
+    assert!(skipped["observed"]["git"].is_null(), "{skipped}");
+    gated.fleet.assert_steps_remaining("git", 6);
+    gated.fleet.assert_steps_remaining("agy", 1);
+
+    // 4. Releasing the gate allows subsequent snapshots to succeed and every stalled lease to
+    // clean up its private directory before orderly shutdown finishes.
+    gated.gate.release();
+    let recovered = call(
+        &mut gated.server,
+        "antigravity",
+        json!({"prompt": "observe"}),
+    );
+    assert_eq!(recovered["observed"]["state"], "finished", "{recovered}");
+    assert_eq!(recovered["reported"]["content"], "with Git", "{recovered}");
+    for when in ["before", "after"] {
+        assert_eq!(
+            recovered["observed"]["git"][when]["untracked"],
+            json!(["recovered.txt"]),
+            "{recovered}"
+        );
+    }
+    gated.fleet.assert_steps_remaining("git", 0);
+    gated.fleet.assert_steps_remaining("agy", 0);
+    assert!(gated.server.finish().0.success());
+    assert_eq!(gated.server.stderr().matches(VIEW_GATE_WAIT).count(), 6);
+    let leaked: Vec<_> = fs::read_dir(&scratch)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with("proxenos-run-"))
+        .collect();
+    assert!(leaked.is_empty(), "leaked Git view directories: {leaked:?}");
+}
+
+#[test]
+fn git_omits_snapshot_when_info_exclude_is_symlink_or_reparse_point() {
+    let repo = Repository::new();
+    let oid = repo.commit_file("tracked.txt", "first\n");
+    fs::write(repo.repo.join("secret.txt"), "private\n").unwrap();
+    fs::write(repo.repo.join("visible.txt"), "public\n").unwrap();
+
+    let info_dir = repo.repo.join(".git").join("info");
+    fs::create_dir_all(&info_dir).unwrap();
+    let exclude = info_dir.join("exclude");
+    let target_file = repo.fleet.root.join("exclude-target");
+    fs::write(&target_file, "secret.txt\n").unwrap();
+    let missing_target = repo.fleet.root.join("missing-exclude-target");
+
+    #[cfg(windows)]
+    let can_file_symlink = {
+        let probe = repo.fleet.root.join("symlink-probe");
+        match std::os::windows::fs::symlink_file(&target_file, &probe) {
+            Ok(()) => {
+                fs::remove_file(&probe).unwrap();
+                true
+            }
+            Err(error) if error.raw_os_error() == Some(1314) => false,
+            Err(error) => panic!("unexpected symlink_file error: {error}"),
+        }
+    };
+
+    let mut steps = Vec::new();
+    #[cfg(unix)]
+    steps.extend([turn("dangling-link"), turn("file-link")]);
+    #[cfg(windows)]
+    {
+        steps.push(turn("junction"));
+        if can_file_symlink {
+            steps.extend([turn("dangling-link"), turn("file-link")]);
+        }
+    }
+    steps.push(turn("regular-file"));
+    repo.fleet.script("agy", Value::Array(steps));
+    let mut server = repo.server(&repo.fleet.root);
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&missing_target, &exclude).unwrap();
+        let dangling = call(
+            &mut server,
+            "antigravity",
+            json!({"cwd": repo.repo, "prompt": "check dangling exclude symlink"}),
+        );
+        assert_eq!(dangling["observed"]["state"], "finished", "{dangling}");
+        assert!(dangling["observed"]["git"].is_null(), "{dangling}");
+        fs::remove_file(&exclude).unwrap();
+
+        std::os::unix::fs::symlink(&target_file, &exclude).unwrap();
+        let linked = call(
+            &mut server,
+            "antigravity",
+            json!({"cwd": repo.repo, "prompt": "check live exclude symlink"}),
+        );
+        assert_eq!(linked["observed"]["state"], "finished", "{linked}");
+        assert!(linked["observed"]["git"].is_null(), "{linked}");
+        fs::remove_file(&exclude).unwrap();
+    }
+
+    #[cfg(windows)]
+    {
+        let junction_target = repo.fleet.root.join("exclude-junction-target");
+        fs::create_dir(&junction_target).unwrap();
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&exclude)
+            .arg(&junction_target)
+            .status()
+            .expect("cmd mklink /J runs");
+        assert!(status.success(), "mklink /J failed: {status}");
+        let junction = call(
+            &mut server,
+            "antigravity",
+            json!({"cwd": repo.repo, "prompt": "check junction exclude"}),
+        );
+        assert_eq!(junction["observed"]["state"], "finished", "{junction}");
+        assert!(junction["observed"]["git"].is_null(), "{junction}");
+        fs::remove_dir(&exclude).unwrap();
+
+        if can_file_symlink {
+            std::os::windows::fs::symlink_file(&missing_target, &exclude).unwrap();
+            let dangling = call(
+                &mut server,
+                "antigravity",
+                json!({"cwd": repo.repo, "prompt": "check dangling exclude symlink"}),
+            );
+            assert_eq!(dangling["observed"]["state"], "finished", "{dangling}");
+            assert!(dangling["observed"]["git"].is_null(), "{dangling}");
+            fs::remove_file(&exclude).unwrap();
+
+            std::os::windows::fs::symlink_file(&target_file, &exclude).unwrap();
+            let linked = call(
+                &mut server,
+                "antigravity",
+                json!({"cwd": repo.repo, "prompt": "check live exclude symlink"}),
+            );
+            assert_eq!(linked["observed"]["state"], "finished", "{linked}");
+            assert!(linked["observed"]["git"].is_null(), "{linked}");
+            fs::remove_file(&exclude).unwrap();
+        }
+    }
+
+    fs::write(&exclude, "secret.txt\n").unwrap();
+    let regular = call(
+        &mut server,
+        "antigravity",
+        json!({"cwd": repo.repo, "prompt": "check regular exclude"}),
+    );
+    assert_eq!(regular["observed"]["state"], "finished", "{regular}");
+    for when in ["before", "after"] {
+        assert_eq!(
+            regular["observed"]["git"][when],
+            json!({
+                "commit": oid.trim(),
+                "changed": [],
+                "untracked": ["visible.txt"],
+            }),
+            "{regular}"
+        );
+    }
+
+    repo.fleet.assert_steps_remaining("agy", 0);
+    assert!(server.finish().0.success());
+}
+
+#[test]
+fn git_queries_core_ignore_case_from_cwd_when_core_worktree_is_external() {
+    let repo = Repository::new();
+    let external = repo.fleet.root.join("external-worktree");
+    fs::create_dir(&external).unwrap();
+    repo.git(&["config", "core.worktree", external.to_str().unwrap()]);
+    repo.git(&["config", "core.ignoreCase", "true"]);
+
+    let info_dir = repo.repo.join(".git").join("info");
+    fs::create_dir_all(&info_dir).unwrap();
+    fs::write(info_dir.join("exclude"), "private.txt\n").unwrap();
+    fs::write(external.join("Private.txt"), "secret\n").unwrap();
+    fs::write(external.join("visible.txt"), "public\n").unwrap();
+
+    repo.fleet.script("agy", json!([turn("external-worktree")]));
+    let mut server = repo.server(&repo.fleet.root);
+    let result = call(
+        &mut server,
+        "antigravity",
+        json!({"cwd": repo.repo, "prompt": "check external core.worktree"}),
+    );
+    assert_eq!(result["observed"]["state"], "finished", "{result}");
+    for when in ["before", "after"] {
+        assert_eq!(
+            result["observed"]["git"][when],
+            json!({
+                "commit": null,
                 "changed": [],
                 "untracked": ["visible.txt"],
             }),

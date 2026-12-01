@@ -77,13 +77,21 @@ fn gated_lookup_event(event: impl std::fmt::Display) {
     }
 }
 
+#[cfg(feature = "test-tools")]
+fn wait_on_test_gate(env_var: &str, message: &str) {
+    if let Some(gate) = std::env::var_os(env_var) {
+        let file = fs::File::open(gate).expect("test gate exists");
+        eprintln!("{message}");
+        file.lock_shared().expect("test gate can be locked");
+    }
+}
+
 fn search_path() -> Option<PathBuf> {
     #[cfg(feature = "test-tools")]
-    if let Some(gate) = std::env::var_os("PROXENOS_TEST_GIT_LOOKUP_LOCK") {
-        let file = fs::File::open(gate).expect("test lookup gate exists");
-        eprintln!("proxenos: git lookup waiting on test gate");
-        file.lock_shared().expect("test lookup gate can be locked");
-    }
+    wait_on_test_gate(
+        "PROXENOS_TEST_GIT_LOOKUP_LOCK",
+        "proxenos: git lookup waiting on test gate",
+    );
     // Only search absolute PATH entries. Do not use the provider cwd or a shell.
     std::env::split_paths(&std::env::var_os("PATH")?)
         .filter(|dir| dir.is_absolute())
@@ -174,7 +182,7 @@ pub(super) async fn snapshot(
         return None;
     }
     let query = launch(
-        root,
+        cwd,
         &[
             "--no-pager",
             "--no-optional-locks",
@@ -202,8 +210,13 @@ pub(super) async fn snapshot(
     let root_owned = root.to_path_buf();
     let exclude_owned = exclude.to_path_buf();
     let setup_activity = activity.clone();
-    let (view, relative) = tokio::task::spawn_blocking(move || {
+    let setup = tokio::task::spawn_blocking(move || {
         let view = DirectoryLease::create_blocking(setup_activity).ok()?;
+        #[cfg(feature = "test-tools")]
+        wait_on_test_gate(
+            "PROXENOS_TEST_GIT_VIEW_SETUP_LOCK",
+            "proxenos: git view setup waiting on test gate",
+        );
         fs::create_dir(view.path().join("refs")).ok()?;
         fs::write(view.path().join("config"), config).ok()?;
         fs::write(view.path().join("HEAD"), head).ok()?;
@@ -217,9 +230,15 @@ pub(super) async fn snapshot(
             .ok()
             .map(Path::to_path_buf);
         Some((view, relative))
-    })
-    .await
-    .expect("Git view setup worker finished")?;
+    });
+    let setup_limit = Instant::now() + GIT_TIMEOUT;
+    let setup_deadline = deadline.map_or(setup_limit, |call| call.min(setup_limit));
+    let (view, relative) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        () = tokio::time::sleep_until(setup_deadline.into()) => None,
+        result = setup => result.expect("Git view setup worker finished"),
+    }?;
     let mut status = launch(
         root,
         &[
@@ -262,9 +281,16 @@ pub(super) async fn snapshot(
 }
 
 fn require_regular_exclude(meta: &fs::Metadata) -> io::Result<()> {
-    if !meta.is_file() {
+    let regular = meta.file_type().is_file();
+    #[cfg(windows)]
+    let regular = {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        regular && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+    };
+    if !regular {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+            ErrorKind::InvalidInput,
             "info/exclude is not a regular file",
         ));
     }
@@ -272,7 +298,7 @@ fn require_regular_exclude(meta: &fs::Metadata) -> io::Result<()> {
 }
 
 fn read_exclude_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let meta = match fs::metadata(path) {
+    let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) => {
             return (error.kind() == ErrorKind::NotFound)
@@ -284,14 +310,22 @@ fn read_exclude_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NONBLOCK | libc::O_NOFOLLOW,
+    );
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
     let file = options.open(path)?;
     require_regular_exclude(&file.metadata()?)?;
     let mut bytes = Vec::new();
     file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > LIMIT {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+            ErrorKind::InvalidData,
             "info/exclude exceeds size limit",
         ));
     }
