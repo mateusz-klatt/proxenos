@@ -246,6 +246,8 @@ pub struct Report {
     #[serde(skip)]
     pub completed: bool,
     #[serde(skip)]
+    pub accept_nonzero_exit: bool,
+    #[serde(skip)]
     pub retry_missing_final: bool,
 }
 

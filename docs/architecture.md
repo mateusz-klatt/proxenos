@@ -134,13 +134,13 @@ including on replies that resend guidance (D19).
 
 A delegation failure has a kind: `not_found`, `unsupported_launcher` (on Windows), `launch`, `busy`,
 `timeout`, `cancellation`, `memory_limit`, `abnormal_exit`, `invalid_request`, `depth_limit`,
-`capture`, `authentication`, `refusal`, `quota`, or `unknown`. Busy is Proxenos's own answer to
-a delegation above its server concurrency limit (D17); a refusal is the provider's. When a call
+`capture`, `authentication`, `refusal`, `quota`, `transport`, or `unknown`. Busy is Proxenos's own
+answer to a delegation above its server concurrency limit (D17); a refusal is the provider's. When a call
 is admitted and waits in the per-host Antigravity lock queue past its own `timeout_ms` deadline
 (D5), it fails with observed `timeout` rather than `busy`, with a diagnostic noting it waited for
 another `agy` run on this host, and never starts an `agy` turn (a cold `agy --version` discovery
-probe still runs before lock acquisition). Authentication, refusal and quota
-are read from what the provider printed, so they are a classification and not an observation.
+probe still runs before lock acquisition). Authentication, refusal, quota and transport
+([ADR 007](adr/007-transport-failure-kind.md)) are classifications of what the provider printed.
 Quota carries the reset time when the provider gives one. A CLI that exits with success without
 having run a turn is a failure.
 
@@ -180,11 +180,17 @@ their 2 KiB truncation. The detector also applies to `observed.failure.message`,
   fallback into `reported.diagnostic` is skipped, and `reported.diagnostic` becomes the unified
   provider-neutral sentence `"The provider CLI is not signed in. Its sign-in output was omitted
   because it can contain one-time login URLs or codes."` (replacing Antigravity's earlier
-  provider-specific sign-in diagnostic). By contrast, when a provider reports a completed turn
-  without `reported.failure` (for example Antigravity `status == "SUCCESS"` with a non-empty
-  `response`) and supervision later records an observed failure such as `abnormal_exit` or
-  `timeout`, the final envelope has `observed.state == "failed"` with `reported.content` (and any
-  `observed.content_file`) intact.
+  provider-specific sign-in diagnostic). When an adapter populates `reported.diagnostic` from a
+  structured provider error event or late-exit notice, any non-empty standard error is appended
+  with a newline so both are checked before D2 redaction and 2 KiB truncation. By contrast, when a
+  provider reports a completed turn without `reported.failure` (for example Antigravity
+  `status == "SUCCESS"` with a non-empty `response`) and supervision later records an observed
+  failure such as `abnormal_exit` or `timeout`, the final envelope has `observed.state == "failed"`
+  with `reported.content` (and any `observed.content_file`) intact. For Copilot specifically, a
+  genuine completed main-agent final answer followed by a late non-zero exit status (with no
+  subsequent error/abort and no failing `result` exit code) finishes as `"finished"` with
+  `failure: null`, keeping the exit code in `observed.attempts[].exit_code` and a redacted late-exit
+  diagnostic alongside a `not_claimed` caveat.
 - Otherwise, `redact_report` makes one all-or-nothing taint decision per `Report`. A `Report` is
   tainted if **any** of the following holds:
   - the linear-time heuristic detector matches anywhere in `reported.failure.message` (cue
@@ -656,14 +662,42 @@ A deterministic loopback endpoint answered one start and one explicit UUID resum
 emitted a completed assistant turn, the answer's model and a terminal session result for both.
 Proxenos runs Copilot with `--output-format json --stream off --no-custom-instructions --allow-all`
 (plus `--resume=<uuid>` on reply, optional `--model` and `--reasoning-effort`, and `-p`), requires
-matching turn IDs, a canonical session UUID and success in both the terminal record and the process
-status, and passes a named model and reasoning effort again on reply. `--no-custom-instructions`
-disables custom instruction files; `--allow-all` requests full access, though Copilot's deny rules
-and organization policy still apply. The adapter offers no read-only mode because we have not
-verified restrictions across all Copilot tools. The CLI also accepts names and prefixes in its
-resume option; checking the returned UUID can detect a different session only after the CLI runs.
-The capture method and its limits are recorded with the
-[Copilot fixtures](../tests/fixtures/copilot/README.md).
+matching turn IDs and a canonical session UUID (verified against both `session.start` and `result`
+when both appear, and against the requested `thread_id` on reply), and passes a named model and
+reasoning effort again on reply. `--no-custom-instructions` disables custom instruction files;
+`--allow-all` requests full access, though Copilot's deny rules and organization policy still apply.
+The adapter offers no read-only mode because we have not verified restrictions across all Copilot
+tools. The CLI also accepts names and prefixes in its resume option; checking the returned UUID can
+detect a different session only after the CLI runs. The capture method and its limits are recorded
+with the [Copilot fixtures](../tests/fixtures/copilot/README.md).
+
+Copilot 1.0.105–1.0.117 session-store logs (`~/.copilot/session-state/<id>/events.jsonl`) record
+failed turns with `session.error` events (`errorType`: `"authorization"`, `"quota"`, `"query"`;
+`errorCode`: `"quota_exceeded"`; `statusCode`: `400`, `401`, `402`), including transport failures
+with `"Execution failed: Failed to get response from the AI model ... [ETIMEDOUT]"` after
+`assistant.turn_end` with empty standard error. Because `--output-format json` stdout was not
+retained from those production failures (raw `events.jsonl` omits ephemeral events and the terminal
+`result` record and includes `session.shutdown` plus private prompts/tool output), full stdout
+captures for both a Copilot transport failure and a late non-zero exit after a completed turn remain
+unmeasured. Based on the observed `session.error` shapes and existing stdout captures:
+
+- Main-session `session.error` events (ignoring subagent events and recovered earlier-turn errors
+  when a later turn completes cleanly) classify into `authentication`, `quota` (extracting
+  text-derived `reset_at`), `refusal`, `transport` (structured `transport`/`network` types or codes,
+  HTTP `408` and `5xx` status codes, or transport/connect/5xx failure messages), or `unknown`. For
+  non-authentication errors, Proxenos copies the error message into `reported.diagnostic` (appending
+  any non-empty standard error) subject to D2 redaction and preserves a confirmed non-foreign
+  `reported.thread_id`.
+- When Copilot exits with a non-zero exit status (not terminated by a signal) after a genuine
+  completed main-agent final answer (no `session.error` or `abort` in or after that turn, no CLI
+  auth/session error on standard error, and `result.exitCode` either `0` or absent before exit),
+  Proxenos accepts the turn as `"finished"` with `failure: null`, persists the confirmed start
+  settings (D19), keeps the exit code in `observed.attempts[].exit_code`, records the late exit
+  status (plus any standard error, subject to D2 redaction) in `reported.diagnostic`, and adds a
+  `not_claimed` entry noting that post-answer work or cleanup may not have completed cleanly. What
+  this cannot do: Proxenos cannot determine whether a late non-zero exit lost file flushes, hooks,
+  or session history written after the final assistant message, and stdout exceeding the 4 MiB
+  capture limit still cannot confirm a completed turn.
 
 Grok Build 1.0.92 completed a Linux headless start and an explicit UUID resume using its
 documented custom-model configuration and an isolated local endpoint. On start, Proxenos chooses
@@ -1960,6 +1994,9 @@ scope of Iris claims.
   Proxenos process dies or exits at D4's shutdown bound, or same-user renames/unlinks on Unix, and
   Proxenos forwards `SSH_*` unchanged without reconciling Antigravity's file vs keyring token
   stores.
+- Accepting a genuine completed main-agent final answer when Copilot exits non-zero at the end (D5)
+  cannot establish whether post-answer hooks, cleanup, or session persistence after that message
+  succeeded or lost work.
 
 ## 5. Not yet known
 

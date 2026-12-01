@@ -46,6 +46,7 @@ pub enum FailureKind {
     Authentication,
     Refusal,
     Quota,
+    Transport,
     Unknown,
 }
 
@@ -67,6 +68,7 @@ impl FailureKind {
             | Self::Authentication
             | Self::Refusal
             | Self::Quota
+            | Self::Transport
             | Self::Unknown => false,
         }
     }
@@ -341,6 +343,11 @@ impl Envelope {
         self.observed["attempts"] = json!(self.attempts);
         self.observed["accounting"] = json!(self.accounting);
         self.observed["redacted"] = json!(self.redacted);
+        if self.report.accept_nonzero_exit {
+            self.not_claimed.push(
+                "A late non-zero exit after the final answer left post-answer work or cleanup intact.",
+            );
+        }
         self.not_claimed.extend_from_slice(self.access_not_claimed);
         let failure = self.top_level_failure();
         let failure_kind = failure.as_ref().map(|failure| failure.kind);

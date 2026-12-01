@@ -389,8 +389,16 @@ impl Registry {
                     .as_ref()
                     .is_some_and(|failure| failure.kind == FailureKind::Authentication)
             {
-                result.report.diagnostic =
-                    Some(String::from_utf8_lossy(finished.stderr.head()).into_owned());
+                let stderr = String::from_utf8_lossy(finished.stderr.head());
+                match &mut result.report.diagnostic {
+                    Some(existing) => {
+                        existing.push('\n');
+                        existing.push_str(&stderr);
+                    }
+                    None => {
+                        result.report.diagnostic = Some(stderr.into_owned());
+                    }
+                }
             }
             match finished.ending {
                 #[cfg(unix)]
@@ -446,7 +454,11 @@ impl Registry {
                 retry = true;
                 continue;
             }
-            if finished.code != Some(0) {
+            if finished.code != Some(0)
+                && !(result.report.completed
+                    && result.report.failure.is_none()
+                    && result.report.accept_nonzero_exit)
+            {
                 let status = exit_description(finished.code, finished.signal);
                 break Err(Failure::new(
                     FailureKind::AbnormalExit,
