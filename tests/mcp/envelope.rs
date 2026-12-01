@@ -101,7 +101,8 @@ fn top_level_failure_covers_peer_authentication_and_exit_zero_reports() {
         ]),
     );
 
-    let mut server = fleet.server("cursor");
+    let mut server = fleet.server("kimi");
+    let mut kimi_server = fleet.server("claude");
 
     // Success has top-level `failure: null`.
     let success = call(&mut server, "antigravity", json!({"prompt": "ok"}));
@@ -112,7 +113,7 @@ fn top_level_failure_covers_peer_authentication_and_exit_zero_reports() {
         "{success}"
     );
 
-    // Non-zero exit with authentication across the Cursor client's peer providers:
+    // Non-zero exit with authentication across all providers:
     // top-level `failure` has kind=authentication, source=reported, fixed message;
     // `observed.failure` keeps abnormal_exit; `reported.failure` and `reported.diagnostic` omit raw login text.
     for (tool, forbidden_in_envelope) in [
@@ -123,7 +124,12 @@ fn top_level_failure_covers_peer_authentication_and_exit_zero_reports() {
         ("grok", "grok login"),
         ("kimi", "No model configured"),
     ] {
-        let result = call(&mut server, tool, json!({"prompt": "auth"}));
+        let client = if tool == "kimi" {
+            &mut kimi_server
+        } else {
+            &mut server
+        };
+        let result = call(client, tool, json!({"prompt": "auth"}));
         assert_reported_failure(
             &result,
             Some(("abnormal_exit", "exit code 1")),
@@ -180,7 +186,7 @@ fn top_level_failure_covers_peer_authentication_and_exit_zero_reports() {
         "{quota_exit_zero}"
     );
 
-    let auth_exit_zero = call(&mut server, "kimi", json!({"prompt": "auth exit 0"}));
+    let auth_exit_zero = call(&mut kimi_server, "kimi", json!({"prompt": "auth exit 0"}));
     assert_reported_failure(
         &auth_exit_zero,
         None,

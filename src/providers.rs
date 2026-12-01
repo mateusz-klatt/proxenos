@@ -5,7 +5,6 @@ mod antigravity;
 mod claude;
 mod codex;
 mod copilot;
-mod cursor;
 mod grok;
 mod kimi;
 
@@ -20,7 +19,6 @@ use crate::mcp::ToolSpec;
 use crate::supervise::Finished;
 
 pub(crate) use codex::SPEC as CODEX;
-pub(crate) use cursor::SPEC as CURSOR;
 pub(crate) use grok::SPEC as GROK;
 
 pub const ALL: &[Provider] = &[
@@ -30,7 +28,6 @@ pub const ALL: &[Provider] = &[
     claude::SPEC,
     copilot::SPEC,
     grok::SPEC,
-    CURSOR,
 ];
 pub const DEFAULT_TIMEOUT_MS: u64 = 3_600_000;
 const MAX_MODEL_LEN: usize = 256;
@@ -43,14 +40,9 @@ pub struct Provider {
     /// Environment overrides for delegated turns.
     pub delegation_env: &'static [(&'static str, &'static str)],
     pub efforts: &'static [&'static str],
-    /// Settings accepted by each CLI entry point. A reply inherits only those it accepts.
-    pub start_settings: &'static [&'static str],
-    pub reply_settings: &'static [&'static str],
     pub access: &'static [(&'static str, &'static str)],
     pub fixed_instructions: bool,
     pub reply_model: bool,
-    /// Reason to refuse a reply when Proxenos has no remembered start settings.
-    pub missing_reply_session: Option<&'static str>,
     pub not_claimed: &'static [&'static str],
     pub read_only_not_claimed: &'static [&'static str],
     pub empty_stdout_timeout_hint: Option<&'static str>,
@@ -81,12 +73,9 @@ macro_rules! full_access_print {
             install_dirs: &[],
             delegation_env: &[],
             efforts: $efforts,
-            start_settings: $crate::providers::PRINT_SETTINGS,
-            reply_settings: $crate::providers::PRINT_SETTINGS,
             access: &[("full", $access)],
             fixed_instructions: false,
             reply_model: false,
-            missing_reply_session: None,
             not_claimed: &[],
             read_only_not_claimed: &[],
             empty_stdout_timeout_hint: None,
@@ -99,8 +88,6 @@ macro_rules! full_access_print {
     };
 }
 use full_access_print;
-
-const PRINT_SETTINGS: &[&str] = &["model", "effort", "cwd", "access", "mode", "instructions"];
 
 pub struct CommandLine {
     pub args: Vec<OsString>,
@@ -231,16 +218,7 @@ pub struct Report {
 }
 
 impl Provider {
-    pub fn supported_settings(&self, reply: bool) -> &'static [&'static str] {
-        if reply {
-            self.reply_settings
-        } else {
-            self.start_settings
-        }
-    }
-
     fn fields(&self, reply: bool) -> Value {
-        let supported = self.supported_settings(reply);
         let access: Vec<_> = self.access.iter().map(|(name, _)| name).collect();
         let mechanisms: Vec<_> = self
             .access
@@ -265,10 +243,6 @@ impl Provider {
         }
         if reply {
             fields["thread_id"] = string;
-            if self.missing_reply_session.is_some() {
-                fields["thread_id"]["description"] =
-                    json!("Use a thread ID from a start that Proxenos still remembers.");
-            }
             if self.reply_model {
                 fields["model"]["description"] = json!(
                     "Required unless the start passed a model or the provider reported one that this server remembers."
@@ -279,17 +253,6 @@ impl Provider {
                     json!("The session keeps its starting mode. A change requires a new session.");
             }
         }
-        fields.as_object_mut().unwrap().retain(|key, _| {
-            matches!(
-                key.as_str(),
-                "prompt"
-                    | "thread_id"
-                    | "timeout_ms"
-                    | "wait"
-                    | "memory_limit_bytes"
-                    | "coordination"
-            ) || supported.contains(&key.as_str())
-        });
         fields
     }
 
@@ -369,10 +332,9 @@ impl Provider {
         let text = |key: &str| args.get(key).and_then(Value::as_str);
         let unknown = reply && start.is_none();
         if unknown
-            && self.missing_reply_session.is_none()
             && ["access", "mode", "cwd"]
                 .iter()
-                .any(|key| self.reply_settings.contains(key) && !args.contains_key(*key))
+                .any(|key| !args.contains_key(*key))
         {
             return Err("This server has no settings for that session. Supply its cwd, access and mode, and any model, effort or instructions used at the start.".into());
         }
@@ -395,12 +357,7 @@ impl Provider {
             .get("timeout_ms")
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_TIMEOUT_MS);
-        let supported = self.supported_settings(reply);
-        settings.model = settings.model.filter(|_| supported.contains(&"model"));
-        settings.effort = settings.effort.filter(|_| supported.contains(&"effort"));
-        settings.instructions = settings
-            .instructions
-            .filter(|_| supported.contains(&"instructions"));
+        settings.effort = settings.effort.filter(|_| !self.efforts.is_empty());
         if fixed
             && (text("mode").is_some_and(|mode| mode != settings.mode)
                 || text("instructions")

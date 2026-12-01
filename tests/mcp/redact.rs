@@ -119,7 +119,8 @@ fn authentication_omits_peer_login_material_in_foreground_and_background() {
         json!([{"stdout": KIMI_LOGIN_OUT, "stderr": KIMI_LOGIN_ERR, "code": 1}]),
     );
 
-    let mut server = fleet.server("cursor");
+    let mut server = fleet.server("kimi");
+    let mut kimi_server = fleet.server("claude");
 
     let cases: &[(&str, &[&str])] = &[
         (
@@ -167,7 +168,12 @@ fn authentication_omits_peer_login_material_in_foreground_and_background() {
     ];
 
     for &(tool, forbidden) in cases {
-        let result = call(&mut server, tool, json!({"prompt": "auth check"}));
+        let client = if tool == "kimi" {
+            &mut kimi_server
+        } else {
+            &mut server
+        };
+        let result = call(client, tool, json!({"prompt": "auth check"}));
         assert_reported_failure(
             &result,
             Some(("abnormal_exit", "exit code 1")),
@@ -790,7 +796,8 @@ fn peer_diagnostics_are_withheld_on_hit_and_preserved_verbatim_on_no_hit() {
         ]),
     );
 
-    let mut server = fleet.server("cursor");
+    let mut server = fleet.server("kimi");
+    let mut kimi_server = fleet.server("claude");
 
     // 1. Antigravity: detector hit + oversized hit never writes secrets to archive, clean preserves
     // verbatim + clean oversized writes original text to archive.
@@ -1051,7 +1058,7 @@ fn peer_diagnostics_are_withheld_on_hit_and_preserved_verbatim_on_no_hit() {
     assert_eq!(grok_ok_res["observed"]["redacted"], false);
 
     // 6. Kimi: hit withholds failure & diagnostic and removes text-derived reset_at; clean passes verbatim.
-    let kimi_hit_res = call(&mut server, "kimi", json!({"prompt": "kimi hit"}));
+    let kimi_hit_res = call(&mut kimi_server, "kimi", json!({"prompt": "kimi hit"}));
     assert_reported_failure(
         &kimi_hit_res,
         Some(("abnormal_exit", "exit code 1")),
@@ -1068,7 +1075,7 @@ fn peer_diagnostics_are_withheld_on_hit_and_preserved_verbatim_on_no_hit() {
         "{kimi_hit_raw}"
     );
 
-    let kimi_ok_res = call(&mut server, "kimi", json!({"prompt": "kimi clean"}));
+    let kimi_ok_res = call(&mut kimi_server, "kimi", json!({"prompt": "kimi clean"}));
     assert_reported_failure(
         &kimi_ok_res,
         Some(("abnormal_exit", "exit code 1")),

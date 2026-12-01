@@ -33,7 +33,7 @@ static EMBEDDED: LazyLock<Arc<Catalog>> = LazyLock::new(|| {
                 (
                     row.id,
                     Roster {
-                        models: Some(models.collect()),
+                        models: models.collect(),
                         default_model: None,
                     },
                 )
@@ -92,10 +92,10 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(input).map(Some)
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Roster {
     default_model: Option<String>,
-    models: Option<BTreeMap<String, Option<Vec<String>>>>,
+    models: BTreeMap<String, Option<Vec<String>>>,
 }
 
 #[derive(Clone)]
@@ -185,7 +185,10 @@ impl Catalog {
                 return Err("catalog.json contains an invalid default model ID.");
             }
 
-            let roster = merged.providers.entry(row.id).or_default();
+            let roster = merged
+                .providers
+                .get_mut(provider.name)
+                .expect("catalogue includes every provider");
             roster.default_model = row.default_model;
             let mut models = BTreeSet::new();
             for model in row.models {
@@ -213,9 +216,8 @@ impl Catalog {
                     }
                     None => None,
                 };
-                let roster_models = roster.models.get_or_insert_with(BTreeMap::new);
-                roster_models.insert(model.id, levels);
-                if roster_models.len() > MAX_MODELS {
+                roster.models.insert(model.id, levels);
+                if roster.models.len() > MAX_MODELS {
                     return Err("catalog.json would give a provider more than 32 models.");
                 }
             }
@@ -224,21 +226,16 @@ impl Catalog {
     }
 
     pub fn default_model(&self, provider: &str) -> Option<&str> {
-        self.providers.get(provider)?.default_model.as_deref()
+        self.providers[provider].default_model.as_deref()
     }
 
     pub fn annotate(&self, provider: &str, reply: bool, fields: &mut Value) {
         let default = self.default_model(provider).filter(|_| !reply);
-        if let (Some(id), Some(model)) = (default, fields.get_mut("model")) {
+        let model = &mut fields["model"];
+        if let Some(id) = default {
             model["description"] = json!(format!("Configured default model is {id}."));
         }
-        let models = self
-            .providers
-            .get(provider)
-            .and_then(|row| row.models.as_ref());
-        let (Some(models), Some(model)) = (models, fields.get_mut("model")) else {
-            return;
-        };
+        let models = &self.providers[provider].models;
         let ids: Vec<_> = models.keys().map(String::as_str).collect();
         let note = model["description"].as_str();
         let reserved = note.map_or(0, |note| if default.is_some() { note.len() + 1 } else { 1 });
@@ -327,6 +324,7 @@ mod tests {
         assert!(EMBEDDED_JSON.len() < DESCRIPTION_BUDGET);
         assert_eq!(seed._schema_version, SCHEMA_VERSION);
         assert!(seed.generated_at_epoch_s > 0);
+        assert_eq!(seed.providers.len(), ALL.len());
         assert!(
             seed.providers
                 .windows(2)
@@ -337,7 +335,6 @@ mod tests {
                 .iter()
                 .find(|provider| provider.name == row.id)
                 .expect("catalogue provider is declared in providers::ALL");
-            assert!(provider.supported_settings(false).contains(&"model"));
             assert!(
                 (1..=MAX_MODELS).contains(&row.models.len()),
                 "{}",
@@ -360,12 +357,10 @@ mod tests {
             for reply in [false, true] {
                 let tool = provider.tool(reply, &EMBEDDED);
                 let properties = &tool.input_schema["properties"];
-                if provider.supported_settings(reply).contains(&"model") {
-                    assert_eq!(
-                        properties["model"]["examples"].as_array().unwrap().len(),
-                        row.models.len()
-                    );
-                }
+                assert_eq!(
+                    properties["model"]["examples"].as_array().unwrap().len(),
+                    row.models.len()
+                );
                 for field in ["model", "effort"] {
                     let description = properties[field]["description"]
                         .as_str()

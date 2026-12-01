@@ -19,8 +19,6 @@ mod common;
 mod content;
 #[path = "mcp/copilot.rs"]
 mod copilot;
-#[path = "mcp/cursor.rs"]
-mod cursor;
 #[path = "mcp/discovery.rs"]
 mod discovery;
 #[path = "mcp/envelope.rs"]
@@ -111,15 +109,30 @@ fn both_pairs_and_shared_tools_are_listed_with_their_own_capabilities() {
 }
 
 #[test]
+fn tools_list_omits_cursor_even_when_cursor_agent_is_on_path() {
+    let fleet = Fleet::new(&["codex", "cursor-agent"]);
+    let mut server = fleet.server("claude");
+    let listed = server.request(1, "tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "codex"), "{listed}");
+    for removed in ["cursor", "cursor-reply"] {
+        assert!(
+            tools.iter().all(|tool| tool["name"] != removed),
+            "{listed}"
+        );
+    }
+    assert!(fleet.records().is_empty());
+}
+
+#[test]
 fn a_chain_that_has_used_either_bridge_stops_before_discovery() {
-    const ALL_DEPTH: [&str; 8] = [
+    const ALL_DEPTH: [&str; 7] = [
         "PROXENOS_DEPTH",
         "CLAUDE_DELEGATOR_CODEX_DEPTH",
         "CLAUDE_DELEGATOR_AGY_DEPTH",
         "CLAUDE_DELEGATOR_CLAUDE_DEPTH",
         "CLAUDE_DELEGATOR_KIMI_DEPTH",
         "CLAUDE_DELEGATOR_GROK_DEPTH",
-        "CLAUDE_DELEGATOR_CURSOR_DEPTH",
         "CLAUDE_DELEGATOR_COPILOT_DEPTH",
     ];
     let refuse_fleet = Fleet::new(&["codex"]);

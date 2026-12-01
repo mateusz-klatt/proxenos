@@ -19,14 +19,14 @@ mod linux {
     use crate::provider_support::{Fleet, stub};
 
     #[test]
-    fn cursor_reports_timeout_and_cancellation_while_exec_is_still_blocked() {
+    fn copilot_usage_reports_timeout_and_cancellation_while_exec_is_still_blocked() {
         for cancel in [false, true] {
             let fleet = Fleet::new(&[]);
-            let executable = fleet.root.join("bin/cursor-agent");
+            let executable = fleet.root.join("bin/gh");
             // Use a separate inode so the lease cannot stall other tests of the same stub.
             fs::copy(stub(), &executable).unwrap();
-            fleet.script("cursor-agent", json!([{"sleep_ms":60_000}]));
-            let mut server = fleet.server("cursor");
+            fleet.script("gh", json!([{"sleep_ms":60_000}]));
+            let mut server = fleet.server("copilot");
             let lease = File::options().write(true).open(executable).unwrap();
             let fd = lease.as_raw_fd();
             // SAFETY: both commands take one integer argument and use the open lease descriptor.
@@ -34,14 +34,14 @@ mod linux {
                 assert_eq!(libc::fcntl(fd, libc::F_SETLEASE, libc::F_WRLCK), 0);
                 assert_eq!(libc::fcntl(fd, libc::F_SETOWN, 0), 0);
             }
-            server.start_call(9, "usage", json!({"providers":["cursor"]}));
+            server.start_call(9, "usage", json!({"providers":["copilot"]}));
             let until = Instant::now() + WAIT;
             loop {
                 // SAFETY: F_GETLEASE only reads the current state of this open descriptor.
                 if unsafe { libc::fcntl(fd, libc::F_GETLEASE) } == libc::F_RDLCK {
                     break;
                 }
-                assert!(Instant::now() < until, "cursor-agent did not enter execve");
+                assert!(Instant::now() < until, "gh did not enter execve");
                 std::thread::sleep(Duration::from_millis(10));
             }
             if cancel {
@@ -54,8 +54,8 @@ mod linux {
             assert_eq!(frame["id"], 9);
             let reason = if cancel { "cancelled" } else { "timeout" };
             assert_eq!(
-                report["providers"]["cursor"],
-                json!({"status":"unavailable","reason":reason})
+                report["providers"]["copilot"],
+                json!({"status":"unavailable","reason":reason,"routable":false})
             );
             assert!(fleet.records().is_empty(), "stub ran before lease release");
             drop(lease);

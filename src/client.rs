@@ -8,18 +8,16 @@ pub enum Client {
     Antigravity,
     Kimi,
     Grok,
-    Cursor,
     Copilot,
 }
 
 impl Client {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::Claude,
         Self::Codex,
         Self::Antigravity,
         Self::Kimi,
         Self::Grok,
-        Self::Cursor,
         Self::Copilot,
     ];
 
@@ -30,7 +28,6 @@ impl Client {
             Self::Antigravity => "antigravity",
             Self::Kimi => "kimi",
             Self::Grok => "grok",
-            Self::Cursor => "cursor",
             Self::Copilot => "copilot",
         }
     }

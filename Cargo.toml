@@ -13,9 +13,6 @@ categories = ["command-line-utilities", "development-tools"]
 include = [
     "/src",
     "/data/catalog.json",
-    "/build.rs",
-    "/assets/*.ico",
-    "/assets/*.svg",
     "/README.md",
     "/LICENSE",
     "/NOTICE",

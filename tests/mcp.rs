@@ -19,7 +19,6 @@ fn every_client_name_is_served() {
         "antigravity",
         "kimi",
         "grok",
-        "cursor",
         "copilot",
     ] {
         let mut server = Server::start(&["mcp", "--client", client]);

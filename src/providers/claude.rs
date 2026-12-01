@@ -12,7 +12,6 @@ use super::{CommandLine, Failure, Provider, Report, Turn, is_canonical_uuid, is_
 use crate::envelope::FailureKind;
 use crate::supervise::Finished;
 
-const SETTINGS: &[&str] = &["model", "cwd", "access", "mode", "instructions", "effort"];
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 const MAX_DENY_RULES: usize = 128;
 const MAX_DENY_RULE_LEN: usize = 512;
@@ -26,8 +25,6 @@ pub(super) const SPEC: Provider = Provider {
     install_dirs: &[("USERPROFILE", ".local/bin"), ("APPDATA", "npm")],
     delegation_env: &[],
     efforts: &["low", "medium", "high", "xhigh", "max"],
-    start_settings: SETTINGS,
-    reply_settings: SETTINGS,
     access: &[
         (
             "full",
@@ -40,7 +37,6 @@ pub(super) const SPEC: Provider = Provider {
     ],
     fixed_instructions: true,
     reply_model: false,
-    missing_reply_session: None,
     not_claimed: &[
         "That project settings in the working directory (hooks, env, MCP servers) were withheld; with --print Claude Code skips workspace trust.",
     ],

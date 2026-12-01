@@ -30,7 +30,6 @@ const DEPTH: &[&str] = &[
     "CLAUDE_DELEGATOR_CLAUDE_DEPTH",
     "CLAUDE_DELEGATOR_KIMI_DEPTH",
     "CLAUDE_DELEGATOR_GROK_DEPTH",
-    "CLAUDE_DELEGATOR_CURSOR_DEPTH",
     "CLAUDE_DELEGATOR_COPILOT_DEPTH",
 ];
 
@@ -237,15 +236,11 @@ impl Registry {
         } else {
             None
         };
-        let missing_reply_session = reply && start.is_none();
         let mut turn = p
             .turn(args, reply, start)
             .map_err(|message| Failure::new(FailureKind::InvalidRequest, message))?;
         let call_deadline = started + Duration::from_millis(turn.timeout_ms);
         prepare(p, &mut turn, call_deadline, cancel, activity.clone()).await?;
-        if missing_reply_session && let Some(message) = p.missing_reply_session {
-            return Err(Failure::new(FailureKind::InvalidRequest, message));
-        }
         if !reply && turn.settings.model.is_none() {
             let catalogue = await_bounded(
                 async { Ok(self.catalogue(activity).await) },

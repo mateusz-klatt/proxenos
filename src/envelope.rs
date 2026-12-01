@@ -208,11 +208,9 @@ impl Envelope {
         let result = &attempt.finished;
         let reply = turn.thread_id.is_some();
         let mut passed = json!(turn.settings);
-        let supported = provider.supported_settings(reply);
-        passed
-            .as_object_mut()
-            .unwrap()
-            .retain(|key, _| supported.contains(&key.as_str()));
+        if provider.efforts.is_empty() {
+            passed.as_object_mut().unwrap().remove("effort");
+        }
         if reply && provider.fixed_instructions {
             passed.as_object_mut().unwrap().remove("mode");
             passed.as_object_mut().unwrap().remove("instructions");

@@ -41,23 +41,23 @@ use std::time::{Duration, Instant};
 
 use client::Client;
 
-const USAGE: &str = "usage: proxenos --version\n       proxenos mcp --client <claude|codex|antigravity|kimi|grok|cursor|copilot>\n       proxenos integrate <claude-code|codex> [--remove]\n       proxenos doctor [--json]";
+const USAGE: &str = "usage: proxenos --version\n       proxenos mcp --client <claude|codex|antigravity|kimi|grok|copilot>\n       proxenos integrate <claude-code|codex> [--remove]\n       proxenos doctor [--json]";
 
 /// How long the runtime may take to stop once serving has ended.
 const RUNTIME_STOPS_WITHIN: Duration = Duration::from_millis(500);
 
-enum Command {
+enum Command<'a> {
     Version,
-    Mcp(Client),
+    Mcp(&'a str),
     Integrate(fn() -> Result<String, integrate::IntegrateError>),
     Doctor { json: bool },
 }
 
-fn parse(args: &[OsString]) -> Option<Command> {
+fn parse(args: &[OsString]) -> Option<Command<'_>> {
     let args: Vec<&str> = args.iter().map(|arg| arg.to_str()).collect::<Option<_>>()?;
     match args.as_slice() {
         ["--version" | "version"] => Some(Command::Version),
-        ["mcp", "--client", name] => Client::parse(name).map(Command::Mcp),
+        &["mcp", "--client", name] => Some(Command::Mcp(name)),
         ["integrate", "claude-code"] => Some(Command::Integrate(integrate::integrate_claude_code)),
         ["integrate", "claude-code", "--remove"] => {
             Some(Command::Integrate(integrate::remove_claude_code))
@@ -77,7 +77,13 @@ fn main() -> ExitCode {
             let line = format!("proxenos {}\n", env!("CARGO_PKG_VERSION"));
             emit(true, &line, None)
         }
-        Some(Command::Mcp(client)) => serve(client),
+        Some(Command::Mcp(name)) => match Client::parse(name) {
+            Some(client) => serve(client),
+            None => {
+                eprintln!("proxenos: unsupported MCP client {name:?}\n{USAGE}");
+                ExitCode::from(2)
+            }
+        },
         Some(Command::Integrate(action)) => match action() {
             Ok(message) => emit(true, &message, None),
             Err(error) => emit(false, "", Some(&format!("proxenos: {error}"))),

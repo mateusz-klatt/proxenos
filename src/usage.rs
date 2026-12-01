@@ -26,7 +26,6 @@ type CommandReport = fn(&[u8]) -> Result<Value, &'static str>;
 #[serde(rename_all = "lowercase")]
 enum Source {
     Codex,
-    Cursor,
     Claude,
     Antigravity,
     Kimi,
@@ -35,9 +34,8 @@ enum Source {
 }
 
 impl Source {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 6] = [
         Self::Codex,
-        Self::Cursor,
         Self::Claude,
         Self::Antigravity,
         Self::Kimi,
@@ -48,7 +46,6 @@ impl Source {
     fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
-            Self::Cursor => "cursor",
             Self::Claude => "claude",
             Self::Antigravity => "antigravity",
             Self::Kimi => "kimi",
@@ -72,12 +69,6 @@ impl Source {
                         .map_err(ReadError::Discovery)?;
                 let snapshot = codex::read(exe, deadline, cancel, activity).await?;
                 Ok(codex_report(snapshot)?)
-            }
-            Self::Cursor => {
-                let spec = &crate::providers::CURSOR;
-                CommandRead::new(spec.cli, spec.install_dirs, &["about", "--format", "json"])
-                    .read(deadline, cancel, activity, cursor_report)
-                    .await
             }
             Self::Claude | Self::Antigravity => {
                 let spec = crate::providers::ALL
@@ -155,7 +146,7 @@ pub async fn call(
 ) -> ToolOutcome {
     let Ok(request) = serde_json::from_value::<Request>(Value::Object(args)) else {
         return crate::background::invalid_request(
-            "Expected providers from codex, cursor, claude, antigravity, kimi, grok and copilot, and an optional boolean full.",
+            "Expected providers from codex, claude, antigravity, kimi, grok and copilot, and an optional boolean full.",
         );
     };
     if request.providers.is_empty()
@@ -210,7 +201,7 @@ impl ReadError {
             Self::Reason(reason) => json!(reason),
         };
         let mut report = json!({"status":"unavailable","reason":reason});
-        if !matches!(source, Source::Codex | Source::Cursor) {
+        if source != Source::Codex {
             report["routable"] = json!(false);
         }
         let detail = match (source, &self) {
@@ -376,18 +367,6 @@ async fn read_stdout(
     Ok(run.stdout.bytes)
 }
 
-fn cursor_report(bytes: &[u8]) -> Result<Value, &'static str> {
-    let about: Value = serde_json::from_slice(bytes).map_err(|_| "invalid_report")?;
-    match about.get("subscriptionTier") {
-        Some(Value::String(plan)) => {
-            let plan = cursor_tier(plan).ok_or("invalid_report")?;
-            Ok(json!({"status":"plan_only","plan":plan,"windows":null}))
-        }
-        Some(Value::Null) => Err("plan_not_reported"),
-        _ => Err("invalid_report"),
-    }
-}
-
 fn unix_seconds(timestamp: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(timestamp)
         .ok()
@@ -425,39 +404,6 @@ struct RateLimits {
     rate_limits: Snapshot,
     rate_limits_by_limit_id: Option<BTreeMap<String, Snapshot>>,
     ordinary_usage_allowed: Option<bool>,
-}
-
-fn cursor_tier(raw: &str) -> Option<&'static str> {
-    const TIERS: &[(&str, &str)] = &[
-        ("free", "Free"),
-        ("hobby", "Hobby"),
-        ("freetrial", "Free Trial"),
-        ("plus", "Plus"),
-        ("pro", "Pro"),
-        ("pro+", "Pro Plus"),
-        ("proplus", "Pro Plus"),
-        ("premium", "Premium"),
-        ("super", "Super"),
-        ("ultra", "Ultra"),
-        ("team", "Teams"),
-        ("teams", "Teams"),
-        ("business", "Business"),
-        ("enterprise", "Enterprise"),
-    ];
-    if raw.trim().is_empty() {
-        return None;
-    }
-    let key: String = raw
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '_' | '-'))
-        .flat_map(char::to_lowercase)
-        .collect();
-    Some(
-        TIERS
-            .iter()
-            .find(|(alias, _)| *alias == key)
-            .map_or("other", |(_, tier)| *tier),
-    )
 }
 
 fn map_known(raw: &str, known: &[&'static str]) -> Option<&'static str> {

@@ -1,1 +1,0 @@
-cursor-agent --print --output-format json --force --model grok-4.7-low-fast -- Reply\ with\ exactly\ OK.\ Do\ not\ call\ tools. 
