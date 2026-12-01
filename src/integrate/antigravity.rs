@@ -8,11 +8,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    IntegrateError, MCP_SERVER_NAME, Manifest, ResolvedSettingsPath, ServerRegistration,
-    backups_dir, check_existing_backup, check_settings_location, finish_client_removal, io_err,
-    load_manifest, manifest_path, parse_json_object, pending_previous_registration, read_optional,
-    remove_if_exists, resolve_settings_target, section_object, sha256_hex, shared_created_dirs,
-    validate_server_record, write_json_atomic, write_manifest,
+    IntegrateError, MCP_SERVER_NAME, Manifest, ResolvedSettingsPath, ServerRecordFields,
+    ServerRegistration, backups_dir, begin_client_install, begin_client_remove,
+    check_settings_location, commit_client_install, finish_client_removal, io_err,
+    open_registered_settings, parse_json_object, parse_validated_record,
+    pending_previous_registration, plan_settings_backup, read_optional, remove_if_exists,
+    resolve_settings_target, section_object, sha256_hex, shared_created_dirs, write_json_atomic,
+    write_manifest,
 };
 use crate::state;
 
@@ -126,30 +128,25 @@ impl Record {
 }
 
 fn read_record(value: &Value) -> Result<Record, IntegrateError> {
-    let record: Record = serde_json::from_value(value.clone()).map_err(|error| {
-        IntegrateError::Message(format!(
-            "Could not parse {DISPLAY_NAME} integration record: {error}"
-        ))
-    })?;
-    validate_server_record(
-        DISPLAY_NAME,
-        CLIENT,
-        ARGS,
-        &record.client,
-        record.pending,
-        &record.binary_path,
-        &record.entries,
-        record.previous_entries.as_ref(),
-    )?;
-    Ok(record)
+    parse_validated_record(value, DISPLAY_NAME, CLIENT, ARGS, |record: &Record| {
+        ServerRecordFields {
+            client: &record.client,
+            pending: record.pending,
+            binary_path: &record.binary_path,
+            entries: &record.entries,
+            previous_entries: record.previous_entries.as_ref(),
+        }
+    })
 }
 
 fn manifest_record(manifest: &Manifest) -> Result<Option<Record>, IntegrateError> {
     manifest.clients.get(CLIENT).map(read_record).transpose()
 }
 
+const BACKUP_FILE_NAME: &str = "antigravity-mcp-config.json";
+
 fn backup_file(state_dir: &Path) -> PathBuf {
-    backups_dir(state_dir).join("antigravity-mcp-config.json")
+    backups_dir(state_dir).join(BACKUP_FILE_NAME)
 }
 
 fn config_path() -> Result<PathBuf, IntegrateError> {
@@ -191,9 +188,8 @@ fn apply_test_concurrent_edit(target: &Path) -> Result<(), IntegrateError> {
     if action == "DELETE" {
         remove_if_exists(target)?;
     } else {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(io_err(parent))?;
-        }
+        let parent = target.parent().expect("settings target has a parent");
+        fs::create_dir_all(parent).map_err(io_err(parent))?;
         fs::write(target, action.as_bytes()).map_err(io_err(target))?;
     }
     Ok(())
@@ -282,46 +278,32 @@ pub fn check_antigravity_permissions() -> AntigravityPermissionsReport {
 }
 
 pub fn integrate_antigravity() -> Result<String, IntegrateError> {
-    let state_dir = state::require_state_dir().map_err(IntegrateError::Message)?;
-    let path = config_path()?;
-    let path_string = state::path_string(&path).map_err(io_err(&path))?;
-    let binary = state::current_executable().map_err(io_err("current executable"))?;
-    let binary_path = state::path_string(&binary).map_err(io_err(&binary))?;
-    let entry = ServerRegistration {
-        command: binary_path.clone(),
-        args: ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
-    };
-
-    let manifest_file = manifest_path(&state_dir);
-    let _lock = state::lock_integration(&state_dir).map_err(io_err(&manifest_file))?;
-    let mut manifest = load_manifest(&manifest_file)?;
-    let existing = manifest_record(&manifest)?;
-    let prior_record = manifest.clients.get(CLIENT).cloned();
-    let resolved = resolve_settings_target(&path)?;
+    let (mut ctx, existing) = begin_client_install(config_path, ARGS, manifest_record)?;
+    let prior_record = ctx.manifest.clients.get(CLIENT).cloned();
     if let Some(record) = &existing {
-        record.check_path(&path, &path_string, &resolved)?;
+        record.check_path(&ctx.path, &ctx.path_string, &ctx.resolved)?;
     }
 
-    let data = read_optional(&resolved.target)?;
+    let data = read_optional(&ctx.resolved.target)?;
     let (mut config_map, orig_bytes, orig_mode) = match data {
         Some(file) => (
-            parse_json_object(CONFIG_LABEL, &path, &file.bytes)?,
+            parse_json_object(CONFIG_LABEL, &ctx.path, &file.bytes)?,
             Some(file.bytes),
             file.mode,
         ),
         None => (Map::new(), None, None),
     };
 
-    let servers_map = section_object(&config_map, SERVERS, &path)?;
+    let servers_map = section_object(&config_map, SERVERS, &ctx.path)?;
     let current = servers_map
         .and_then(|servers| servers.get(MCP_SERVER_NAME))
         .cloned();
-    let desired = entry_value(&entry);
+    let desired = entry_value(&ctx.entry);
     if let Some(current) = &current {
         let Some(record) = &existing else {
             return Err(IntegrateError::Message(format!(
                 "Refusing to take over existing {SERVERS}.{MCP_SERVER_NAME} in {}; it was not written by proxenos.",
-                path.display()
+                ctx.path.display()
             )));
         };
         match record.entry_state(current) {
@@ -329,16 +311,16 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
             EntryState::OwnedDisabled => {
                 return Err(IntegrateError::Message(format!(
                     "Refusing to overwrite {SERVERS}.{MCP_SERVER_NAME} in {}: entry is disabled (`disabled: true`). Run `agy mcp enable {MCP_SERVER_NAME}` to re-enable it or `proxenos integrate antigravity --remove` to remove it.",
-                    path.display()
+                    ctx.path.display()
                 )));
             }
-            EntryState::Modified => return Err(modified(&path, "overwrite")),
+            EntryState::Modified => return Err(modified(&ctx.path, "overwrite")),
         }
     }
 
     let previous_entries = pending_previous_registration(
         current.as_ref(),
-        |found| inspect_entry(&entry, found) == EntryState::OwnedEnabled,
+        |found| inspect_entry(&ctx.entry, found) == EntryState::OwnedEnabled,
         |found| {
             existing.as_ref().is_some_and(|record| {
                 inspect_entry(&record.entries, found) == EntryState::OwnedEnabled
@@ -360,22 +342,7 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
     let will_write = orig_bytes.is_none()
         || current
             .as_ref()
-            .is_none_or(|found| inspect_entry(&entry, found) != EntryState::OwnedEnabled);
-
-    let backup_dir = backups_dir(&state_dir);
-    let backup = backup_file(&state_dir);
-    let (backup_exists, backup_string) = check_existing_backup(
-        &backup,
-        existing
-            .as_ref()
-            .and_then(|record| record.backup_path.as_deref()),
-    )?;
-    let need_backup = !backup_exists
-        && orig_bytes.is_some()
-        && !settings_created
-        && current.is_none()
-        && existing.as_ref().is_none_or(|record| record.pending);
-    let backup_path = (backup_exists || need_backup).then_some(backup_string);
+            .is_none_or(|found| inspect_entry(&ctx.entry, found) != EntryState::OwnedEnabled);
 
     let writing = if will_write {
         config_map
@@ -391,20 +358,25 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
     } else {
         None
     };
-    let previous_digest = existing
-        .as_ref()
-        .and_then(|record| record.settings_written_sha256.clone());
-    let settings_written_sha256 = match &writing {
-        None => previous_digest,
-        Some(bytes) => {
-            let digest = sha256_hex(bytes);
-            (need_backup || (backup_exists && previous_digest.as_ref() == Some(&digest)))
-                .then_some(digest)
-        }
-    };
+    let backup_plan = plan_settings_backup(
+        &ctx.state_dir,
+        BACKUP_FILE_NAME,
+        existing
+            .as_ref()
+            .and_then(|record| record.backup_path.as_deref()),
+        existing
+            .as_ref()
+            .and_then(|record| record.settings_written_sha256.clone()),
+        orig_bytes.is_some()
+            && !settings_created
+            && current.is_none()
+            && existing.as_ref().is_none_or(|record| record.pending),
+        writing.as_deref(),
+    )?;
 
-    let integrate_dir = state_dir.join("integrate");
-    let config_dir = path
+    let integrate_dir = ctx.state_dir.join("integrate");
+    let config_dir = ctx
+        .path
         .parent()
         .expect("Antigravity settings path has a parent");
     let gemini_dir = config_dir.parent().unwrap_or(config_dir);
@@ -412,81 +384,75 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
         .as_ref()
         .map(|record| record.created_dirs.clone())
         .unwrap_or_default();
-    state::plan_private_dir_tree(&state_dir, &integrate_dir, &mut created_dirs)
+    state::plan_private_dir_tree(&ctx.state_dir, &integrate_dir, &mut created_dirs)
         .map_err(io_err(&integrate_dir))?;
-    if need_backup {
-        state::plan_private_dir_tree(&state_dir, &backup_dir, &mut created_dirs)
-            .map_err(io_err(&backup_dir))?;
+    if backup_plan.need_backup {
+        state::plan_private_dir_tree(&ctx.state_dir, &backup_plan.backup_dir, &mut created_dirs)
+            .map_err(io_err(&backup_plan.backup_dir))?;
     }
     let rollback_dirs = created_dirs.clone();
     state::plan_private_dir_tree(gemini_dir, config_dir, &mut created_dirs)
         .map_err(io_err(config_dir))?;
-    let created_dirs = shared_created_dirs(&state_dir, config_dir, &manifest, created_dirs);
+    let created_dirs = shared_created_dirs(&ctx.state_dir, config_dir, &ctx.manifest, created_dirs);
 
     let mut record = Record {
         client: CLIENT.to_owned(),
         pending: true,
-        binary_path: binary_path.clone(),
-        settings_path: path_string.clone(),
+        binary_path: ctx.binary_path.clone(),
+        settings_path: ctx.path_string.clone(),
         settings_created,
-        settings_is_symlink: resolved.symlink_target.is_some(),
-        settings_symlink_target: resolved.symlink_target.clone(),
+        settings_is_symlink: ctx.resolved.symlink_target.is_some(),
+        settings_symlink_target: ctx.resolved.symlink_target.clone(),
         created_mcp_servers,
-        backup_path,
-        settings_written_sha256,
-        entries: entry,
+        backup_path: backup_plan.backup_path,
+        settings_written_sha256: backup_plan.settings_written_sha256,
+        entries: ctx.entry.clone(),
         previous_entries,
         created_dirs,
     };
 
-    state::ensure_private_dir_tree(&state_dir, &integrate_dir).map_err(io_err(&integrate_dir))?;
-    manifest.insert(CLIENT, &record);
-    write_manifest(&manifest_file, &manifest)?;
+    state::ensure_private_dir_tree(&ctx.state_dir, &integrate_dir)
+        .map_err(io_err(&integrate_dir))?;
+    ctx.manifest.insert(CLIENT, &record);
+    write_manifest(&ctx.manifest_file, &ctx.manifest)?;
 
-    if need_backup {
-        state::ensure_private_dir_tree(&state_dir, &backup_dir).map_err(io_err(&backup_dir))?;
+    if backup_plan.need_backup {
+        state::ensure_private_dir_tree(&ctx.state_dir, &backup_plan.backup_dir)
+            .map_err(io_err(&backup_plan.backup_dir))?;
         let source = orig_bytes
             .as_deref()
             .expect("backup requires an existing configuration");
-        state::write_atomic(&backup, source, None).map_err(io_err(&backup))?;
+        state::write_atomic(&backup_plan.backup, source, None)
+            .map_err(io_err(&backup_plan.backup))?;
     }
     if let Some(bytes) = &writing {
         #[cfg(feature = "test-tools")]
-        apply_test_concurrent_edit(&resolved.target)?;
-        if let Err(err) = ensure_config_unchanged(&path, &resolved, orig_bytes.as_deref()) {
+        apply_test_concurrent_edit(&ctx.resolved.target)?;
+        if let Err(err) = ensure_config_unchanged(&ctx.path, &ctx.resolved, orig_bytes.as_deref()) {
             rollback_pending_install(
-                &mut manifest,
-                &manifest_file,
+                &mut ctx.manifest,
+                &ctx.manifest_file,
                 prior_record,
                 &rollback_dirs,
-                need_backup.then_some(&backup),
+                backup_plan.need_backup.then_some(&backup_plan.backup),
             )?;
             return Err(err);
         }
         state::ensure_private_dir_tree(gemini_dir, config_dir).map_err(io_err(config_dir))?;
-        state::write_atomic(&resolved.target, bytes, orig_mode)
-            .map_err(io_err(&resolved.target))?;
-    }
-
-    #[cfg(feature = "test-tools")]
-    if std::env::var_os("PROXENOS_TEST_FAIL_FINAL_MANIFEST").is_some() {
-        return Err(IntegrateError::Message(
-            "Injected failure before committing final integration manifest.".to_owned(),
-        ));
+        state::write_atomic(&ctx.resolved.target, bytes, orig_mode)
+            .map_err(io_err(&ctx.resolved.target))?;
     }
 
     record.pending = false;
     record.previous_entries = None;
-    manifest.insert(CLIENT, &record);
-    write_manifest(&manifest_file, &manifest)?;
-    let status = match existing {
-        None => "Integrated Proxenos with Antigravity.",
-        Some(previous) if previous.pending || writing.is_some() => {
-            "Updated Proxenos Antigravity integration."
-        }
-        Some(_) => "Proxenos Antigravity integration is up to date.",
-    };
-    let mut message = format!("{status}\n  settings: {path_string}\n  binary: {binary_path}\n");
+    let mut message = commit_client_install(
+        &mut ctx,
+        CLIENT,
+        DISPLAY_NAME,
+        &record,
+        existing.as_ref().map(|previous| previous.pending),
+        writing.is_some(),
+    )?;
     if let Some(warning) = check_antigravity_permissions().warning {
         message.push_str(&format!("  note: {warning}\n"));
     }
@@ -494,70 +460,61 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
 }
 
 pub fn remove_antigravity() -> Result<String, IntegrateError> {
-    let state_dir = state::require_state_dir().map_err(IntegrateError::Message)?;
-    if !state_dir.try_exists().map_err(io_err(&state_dir))? {
-        return Ok(NOT_INSTALLED.to_owned());
-    }
-    let path = config_path()?;
-    let manifest_file = manifest_path(&state_dir);
-    let _lock = state::lock_integration(&state_dir).map_err(io_err(&manifest_file))?;
-    let mut manifest = load_manifest(&manifest_file)?;
-    let Some(record) = manifest_record(&manifest)? else {
+    let Some(mut ctx) = begin_client_remove(config_path, manifest_record)? else {
         return Ok(NOT_INSTALLED.to_owned());
     };
-    let resolved = resolve_settings_target(&path)?;
-    let path_string = state::path_string(&path).map_err(io_err(&path))?;
-    record.check_path(&path, &path_string, &resolved)?;
+    ctx.record
+        .check_path(&ctx.path, &ctx.path_string, &ctx.resolved)?;
 
-    let backup = backup_file(&state_dir);
+    let backup = backup_file(&ctx.state_dir);
     let backup_string = state::path_string(&backup).map_err(io_err(&backup))?;
-    let recorded_backup = record.backup_path.as_deref() == Some(&backup_string);
-    if let Some(data) = read_optional(&resolved.target)? {
-        let mut config_map = parse_json_object(CONFIG_LABEL, &path, &data.bytes)?;
+    let recorded_backup = ctx.record.backup_path.as_deref() == Some(&backup_string);
+    if let Some(data) = read_optional(&ctx.resolved.target)? {
+        let mut config_map = parse_json_object(CONFIG_LABEL, &ctx.path, &data.bytes)?;
         if let Some(current) =
-            section_object(&config_map, SERVERS, &path)?.and_then(|s| s.get(MCP_SERVER_NAME))
+            section_object(&config_map, SERVERS, &ctx.path)?.and_then(|s| s.get(MCP_SERVER_NAME))
         {
-            if record.entry_state(current) == EntryState::Modified {
-                return Err(modified(&path, "remove"));
+            if ctx.record.entry_state(current) == EntryState::Modified {
+                return Err(modified(&ctx.path, "remove"));
             }
             let restored = if recorded_backup
-                && record.settings_written_sha256.as_deref() == Some(&sha256_hex(&data.bytes))
+                && ctx.record.settings_written_sha256.as_deref() == Some(&sha256_hex(&data.bytes))
             {
                 read_optional(&backup)?.map(|file| file.bytes)
             } else {
                 None
             };
             #[cfg(feature = "test-tools")]
-            apply_test_concurrent_edit(&resolved.target)?;
-            ensure_config_unchanged(&path, &resolved, Some(&data.bytes))?;
+            apply_test_concurrent_edit(&ctx.resolved.target)?;
+            ensure_config_unchanged(&ctx.path, &ctx.resolved, Some(&data.bytes))?;
             if let Some(original_bytes) = restored {
-                state::write_atomic(&resolved.target, &original_bytes, data.mode)
-                    .map_err(io_err(&resolved.target))?;
+                state::write_atomic(&ctx.resolved.target, &original_bytes, data.mode)
+                    .map_err(io_err(&ctx.resolved.target))?;
             } else {
                 let servers = config_map
                     .get_mut(SERVERS)
                     .and_then(Value::as_object_mut)
                     .expect("mcpServers validated as object");
                 servers.shift_remove(MCP_SERVER_NAME);
-                if record.created_mcp_servers && servers.is_empty() {
+                if ctx.record.created_mcp_servers && servers.is_empty() {
                     config_map.shift_remove(SERVERS);
                 }
-                if record.settings_created
-                    && resolved.symlink_target.is_none()
+                if ctx.record.settings_created
+                    && ctx.resolved.symlink_target.is_none()
                     && config_map.is_empty()
                 {
-                    remove_if_exists(&path)?;
+                    remove_if_exists(&ctx.path)?;
                 } else {
-                    write_json_atomic(&resolved.target, &Value::Object(config_map), data.mode)?;
+                    write_json_atomic(&ctx.resolved.target, &Value::Object(config_map), data.mode)?;
                 }
             }
         }
     }
     finish_client_removal(
-        &mut manifest,
-        &manifest_file,
+        &mut ctx.manifest,
+        &ctx.manifest_file,
         CLIENT,
-        &record.created_dirs,
+        &ctx.record.created_dirs,
         recorded_backup.then_some(backup_string.as_str()),
     )?;
     Ok("Removed Proxenos Antigravity integration.\n".to_owned())
@@ -567,16 +524,13 @@ pub fn read_antigravity_registration(
     value: &Value,
 ) -> Result<(PathBuf, PathBuf, Vec<String>), IntegrateError> {
     let record = read_record(value)?;
-    if record.pending {
-        return Err(IntegrateError::Message(
-            "Antigravity registration is pending. Run `proxenos integrate antigravity` to recover it."
-                .to_owned(),
-        ));
-    }
-    let path = config_path()?;
-    let resolved = resolve_settings_target(&path)?;
-    let path_string = state::path_string(&path).map_err(io_err(&path))?;
-    record.check_path(&path, &path_string, &resolved)?;
+    let (path, resolved) = open_registered_settings(
+        DISPLAY_NAME,
+        CLIENT,
+        record.pending,
+        config_path,
+        |p, s, r| record.check_path(p, s, r),
+    )?;
     let data = read_optional(&resolved.target)?.ok_or_else(|| {
         IntegrateError::Message(format!(
             "No {SERVERS}.{MCP_SERVER_NAME} entry in {}.",

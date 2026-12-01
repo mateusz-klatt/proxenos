@@ -1194,7 +1194,7 @@ fn refuses_non_strict_json_duplicate_keys_and_non_roundtripping_numbers() {
         "{",
         "\"empty_obj\":{},",
         "\"empty_arr\":[],",
-        "\"vals\":[true,false,null,\"escaped\\\"quote\",0,0.0,-5,3.5,1.0,1e2,18446744073709551615,-9223372036854775808],",
+        "\"vals\":[true,false,null,\"escaped\\\"quote\",0,0.0,-5,3.5,1.0,1e2,18446744073709551615,-9223372036854775808,-3.5,-1.5e-2],",
         "\"keep\":\"before\"",
         "}"
     );
@@ -1219,6 +1219,8 @@ fn refuses_non_strict_json_duplicate_keys_and_non_roundtripping_numbers() {
     assert_eq!(remaining["vals"][3], "escaped\"quote");
     assert_eq!(remaining["vals"][10], json!(u64::MAX));
     assert_eq!(remaining["vals"][11], json!(i64::MIN));
+    assert_eq!(remaining["vals"][12], json!(-3.5));
+    assert_eq!(remaining["vals"][13], json!(-0.015));
 }
 
 #[test]

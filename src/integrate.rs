@@ -266,6 +266,213 @@ fn validate_server_record(
     Ok(())
 }
 
+struct ServerRecordFields<'a> {
+    client: &'a str,
+    pending: bool,
+    binary_path: &'a str,
+    entries: &'a ServerRegistration,
+    previous_entries: Option<&'a ServerRegistration>,
+}
+
+fn parse_validated_record<T: DeserializeOwned>(
+    value: &Value,
+    display_name: &str,
+    expected_client: &str,
+    expected_args: &[&str],
+    inspect: impl FnOnce(&T) -> ServerRecordFields<'_>,
+) -> Result<T, IntegrateError> {
+    let record: T = serde_json::from_value(value.clone()).map_err(|error| {
+        IntegrateError::Message(format!(
+            "Could not parse {display_name} integration record: {error}"
+        ))
+    })?;
+    let fields = inspect(&record);
+    validate_server_record(
+        display_name,
+        expected_client,
+        expected_args,
+        fields.client,
+        fields.pending,
+        fields.binary_path,
+        fields.entries,
+        fields.previous_entries,
+    )?;
+    Ok(record)
+}
+
+struct BackupPlan {
+    backup_dir: PathBuf,
+    backup: PathBuf,
+    need_backup: bool,
+    backup_path: Option<String>,
+    settings_written_sha256: Option<String>,
+}
+
+fn plan_settings_backup(
+    state_dir: &Path,
+    backup_name: &str,
+    existing_backup_path: Option<&str>,
+    previous_digest: Option<String>,
+    can_take_backup: bool,
+    written_bytes: Option<&[u8]>,
+) -> Result<BackupPlan, IntegrateError> {
+    let backup_dir = backups_dir(state_dir);
+    let backup = backup_dir.join(backup_name);
+    let (backup_exists, backup_string) = check_existing_backup(&backup, existing_backup_path)?;
+    let need_backup = !backup_exists && can_take_backup;
+    let backup_path = (backup_exists || need_backup).then_some(backup_string);
+    let settings_written_sha256 = match written_bytes {
+        None => previous_digest,
+        Some(bytes) => {
+            let digest = sha256_hex(bytes);
+            (need_backup || (backup_exists && previous_digest.as_ref() == Some(&digest)))
+                .then_some(digest)
+        }
+    };
+    Ok(BackupPlan {
+        backup_dir,
+        backup,
+        need_backup,
+        backup_path,
+        settings_written_sha256,
+    })
+}
+
+struct ClientInstallContext {
+    state_dir: PathBuf,
+    path: PathBuf,
+    path_string: String,
+    binary_path: String,
+    entry: ServerRegistration,
+    manifest_file: PathBuf,
+    _lock: fs::File,
+    manifest: Manifest,
+    resolved: ResolvedSettingsPath,
+}
+
+fn begin_client_install<R>(
+    config_path: impl FnOnce() -> Result<PathBuf, IntegrateError>,
+    args: &[&str],
+    load_record: impl FnOnce(&Manifest) -> Result<Option<R>, IntegrateError>,
+) -> Result<(ClientInstallContext, Option<R>), IntegrateError> {
+    let state_dir = state::require_state_dir().map_err(IntegrateError::Message)?;
+    let path = config_path()?;
+    let path_string = state::path_string(&path).map_err(io_err(&path))?;
+    let binary = state::current_executable().map_err(io_err("current executable"))?;
+    let binary_path = state::path_string(&binary).map_err(io_err(&binary))?;
+    let entry = ServerRegistration {
+        command: binary_path.clone(),
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+    };
+    let manifest_file = manifest_path(&state_dir);
+    let lock = state::lock_integration(&state_dir).map_err(io_err(&manifest_file))?;
+    let manifest = load_manifest(&manifest_file)?;
+    let existing = load_record(&manifest)?;
+    let resolved = resolve_settings_target(&path)?;
+    Ok((
+        ClientInstallContext {
+            state_dir,
+            path,
+            path_string,
+            binary_path,
+            entry,
+            manifest_file,
+            _lock: lock,
+            manifest,
+            resolved,
+        },
+        existing,
+    ))
+}
+
+fn commit_client_install<R: Serialize>(
+    ctx: &mut ClientInstallContext,
+    client: &str,
+    display_name: &str,
+    record: &R,
+    existing_pending: Option<bool>,
+    wrote: bool,
+) -> Result<String, IntegrateError> {
+    #[cfg(feature = "test-tools")]
+    if std::env::var_os("PROXENOS_TEST_FAIL_FINAL_MANIFEST").is_some() {
+        return Err(IntegrateError::Message(
+            "Injected failure before committing final integration manifest.".to_owned(),
+        ));
+    }
+    ctx.manifest.insert(client, record);
+    write_manifest(&ctx.manifest_file, &ctx.manifest)?;
+    let status = match existing_pending {
+        None => format!("Integrated Proxenos with {display_name}."),
+        Some(pending) if pending || wrote => {
+            format!("Updated Proxenos {display_name} integration.")
+        }
+        Some(_) => format!("Proxenos {display_name} integration is up to date."),
+    };
+    Ok(format!(
+        "{status}\n  settings: {}\n  binary: {}\n",
+        ctx.path_string, ctx.binary_path
+    ))
+}
+
+struct ClientRemoveContext<R> {
+    state_dir: PathBuf,
+    path: PathBuf,
+    path_string: String,
+    manifest_file: PathBuf,
+    _lock: fs::File,
+    manifest: Manifest,
+    record: R,
+    resolved: ResolvedSettingsPath,
+}
+
+fn begin_client_remove<R>(
+    config_path: impl FnOnce() -> Result<PathBuf, IntegrateError>,
+    load_record: impl FnOnce(&Manifest) -> Result<Option<R>, IntegrateError>,
+) -> Result<Option<ClientRemoveContext<R>>, IntegrateError> {
+    let state_dir = state::require_state_dir().map_err(IntegrateError::Message)?;
+    if !state_dir.try_exists().map_err(io_err(&state_dir))? {
+        return Ok(None);
+    }
+    let path = config_path()?;
+    let manifest_file = manifest_path(&state_dir);
+    let lock = state::lock_integration(&state_dir).map_err(io_err(&manifest_file))?;
+    let manifest = load_manifest(&manifest_file)?;
+    let Some(record) = load_record(&manifest)? else {
+        return Ok(None);
+    };
+    let resolved = resolve_settings_target(&path)?;
+    let path_string = state::path_string(&path).map_err(io_err(&path))?;
+    Ok(Some(ClientRemoveContext {
+        state_dir,
+        path,
+        path_string,
+        manifest_file,
+        _lock: lock,
+        manifest,
+        record,
+        resolved,
+    }))
+}
+
+fn open_registered_settings(
+    display_name: &str,
+    client: &str,
+    pending: bool,
+    config_path: impl FnOnce() -> Result<PathBuf, IntegrateError>,
+    check_path: impl FnOnce(&Path, &str, &ResolvedSettingsPath) -> Result<(), IntegrateError>,
+) -> Result<(PathBuf, ResolvedSettingsPath), IntegrateError> {
+    if pending {
+        return Err(IntegrateError::Message(format!(
+            "{display_name} registration is pending. Run `proxenos integrate {client}` to recover it."
+        )));
+    }
+    let path = config_path()?;
+    let resolved = resolve_settings_target(&path)?;
+    let path_string = state::path_string(&path).map_err(io_err(&path))?;
+    check_path(&path, &path_string, &resolved)?;
+    Ok((path, resolved))
+}
+
 fn pending_previous_registration<T>(
     current: Option<T>,
     matches_desired: impl FnOnce(&T) -> bool,
