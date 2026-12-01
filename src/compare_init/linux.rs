@@ -25,8 +25,17 @@ fn sample_in(procfs: &Path, root: u32) -> io::Result<TreeSample> {
             format!("server process {root} has exited"),
         ));
     }
-    let mut pending = vec![Process { pid: root, status }];
-    let mut children = children_by_parent(procfs, root)?;
+    let children = children_by_parent(procfs, root)?;
+    sum_tree(procfs, Process { pid: root, status }, children)
+}
+
+fn sum_tree(
+    procfs: &Path,
+    root: Process,
+    mut children: HashMap<u32, Vec<Process>>,
+) -> io::Result<TreeSample> {
+    let root_pid = root.pid;
+    let mut pending = vec![root];
     let mut total = TreeSample {
         processes: 0,
         rss_bytes: 0,
@@ -39,15 +48,43 @@ fn sample_in(procfs: &Path, root: u32) -> io::Result<TreeSample> {
         if dead(&process.status) {
             continue;
         }
-        let dir = procfs.join(process.pid.to_string());
-        let rollup = dir.join("smaps_rollup");
-        let memory = fs::read_to_string(&rollup).map_err(|error| file_error(&rollup, error))?;
-        total.rss_bytes += bytes(&process.status, "VmRSS:", &dir.join("status"))?;
-        total.private_bytes +=
-            bytes(&memory, "Private_Clean:", &rollup)? + bytes(&memory, "Private_Dirty:", &rollup)?;
-        total.processes += 1;
+        if let Some((rss, private)) = read_memory(procfs, &process, process.pid == root_pid)? {
+            total.rss_bytes += rss;
+            total.private_bytes += private;
+            total.processes += 1;
+        }
     }
     Ok(total)
+}
+
+fn read_memory(procfs: &Path, process: &Process, is_root: bool) -> io::Result<Option<(u64, u64)>> {
+    let dir = procfs.join(process.pid.to_string());
+    let rollup = dir.join("smaps_rollup");
+    let memory = match fs::read_to_string(&rollup) {
+        Ok(memory) => memory,
+        Err(error) if !is_root && disappeared(&error) => return Ok(None),
+        Err(error) => return Err(file_error(&rollup, error)),
+    };
+    let status_path = dir.join("status");
+    let counters = (|| {
+        let rss = bytes(&process.status, "VmRSS:", &status_path)?;
+        let private =
+            bytes(&memory, "Private_Clean:", &rollup)? + bytes(&memory, "Private_Dirty:", &rollup)?;
+        Ok((rss, private))
+    })();
+    if counters.is_err() && !is_root && exited_since_scan(&status_path)? {
+        return Ok(None);
+    }
+    counters.map(Some)
+}
+
+fn exited_since_scan(status_path: &Path) -> io::Result<bool> {
+    // A descendant can lose its address space while its procfs directory still exists.
+    match read_status(status_path) {
+        Ok(status) => Ok(dead(&status) || field(&status, "VmRSS:").is_none()),
+        Err(error) if disappeared(&error) => Ok(true),
+        Err(error) => Err(file_error(status_path, error)),
+    }
 }
 
 fn children_by_parent(procfs: &Path, root: u32) -> io::Result<HashMap<u32, Vec<Process>>> {
@@ -169,6 +206,75 @@ mod tests {
         assert_eq!(sample.processes, 3);
         assert_eq!(sample.rss_bytes, 41 * 1024);
         assert_eq!(sample.private_bytes, 15 * 1024);
+    }
+
+    #[test]
+    fn skips_descendants_that_lose_their_memory_after_tree_discovery() {
+        let procfs = Procfs::new();
+        let root_status = "State: S (sleeping)\nPPid: 1\nVmRSS: 11 kB\n";
+        let child_status = "State: S (sleeping)\nPPid: 10\nVmRSS: 13 kB\n";
+        let memory = "Private_Clean: 3 kB\nPrivate_Dirty: 2 kB\n";
+        procfs.process(10, root_status, memory);
+        for pid in [20, 30, 40, 50] {
+            procfs.process(pid, child_status, memory);
+        }
+        let children = children_by_parent(&procfs.0, 10).unwrap();
+        assert_eq!(children[&10].len(), 4);
+
+        // Change the fixture after the scan so the race is independent of test timing.
+        fs::remove_dir_all(procfs.0.join("20")).unwrap();
+        for pid in [30, 40, 50] {
+            fs::write(procfs.0.join(format!("{pid}/smaps_rollup")), "").unwrap();
+        }
+        fs::write(procfs.0.join("30/status"), "State: Z (zombie)\nPPid: 10\n").unwrap();
+        fs::remove_file(procfs.0.join("40/status")).unwrap();
+        fs::write(
+            procfs.0.join("50/status"),
+            "State: S (sleeping)\nPPid: 10\n",
+        )
+        .unwrap();
+
+        let root = Process {
+            pid: 10,
+            status: root_status.into(),
+        };
+        let sample = sum_tree(&procfs.0, root, children).unwrap();
+        assert_eq!(sample.processes, 1);
+        assert_eq!(sample.rss_bytes, 11 * 1024);
+        assert_eq!(sample.private_bytes, 5 * 1024);
+    }
+
+    #[test]
+    fn reports_counter_and_read_errors_for_live_descendants() {
+        let procfs = Procfs::new();
+        let root_status = "State: S (sleeping)\nPPid: 1\nVmRSS: 11 kB\n";
+        let child_status = "State: S (sleeping)\nPPid: 10\nVmRSS: 13 kB\n";
+        procfs.process(
+            10,
+            root_status,
+            "Private_Clean: 3 kB\nPrivate_Dirty: 2 kB\n",
+        );
+        procfs.process(20, child_status, "Private_Clean: 3 B\n");
+        let error = sample_in(&procfs.0, 10).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("20/smaps_rollup"));
+
+        let children = children_by_parent(&procfs.0, 10).unwrap();
+        let status = procfs.0.join("20/status");
+        fs::remove_file(&status).unwrap();
+        fs::create_dir(&status).unwrap();
+        let error = read_memory(&procfs.0, &children[&10][0], false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
+        assert!(error.to_string().contains("20/status"));
+
+        fs::remove_dir(status).unwrap();
+        fs::write(procfs.0.join("20/status"), child_status).unwrap();
+        let rollup = procfs.0.join("20/smaps_rollup");
+        fs::remove_file(&rollup).unwrap();
+        fs::create_dir(rollup).unwrap();
+        let error = sample_in(&procfs.0, 10).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
+        assert!(error.to_string().contains("20/smaps_rollup"));
     }
 
     #[test]

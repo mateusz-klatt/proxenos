@@ -256,13 +256,14 @@ async fn measure(
         .args(&target.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true);
     let start = Instant::now();
     let mut child = command.spawn()?;
     let root = child.id().expect("new child has a process ID");
     let mut input = child.stdin.take().expect("piped stdin");
     let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
-    let result = async {
+    let result: Result<_> = async {
         let startup = bounded(
             "waiting for initialize or tools/list",
             LIMIT,
@@ -273,21 +274,24 @@ async fn measure(
             Some(idle) => Some(idle_samples(&mut output, root, idle).await?),
             None => None,
         };
-        Ok::<_, Box<dyn std::error::Error>>((startup, samples))
+        drop(input);
+        bounded("waiting for server shutdown", LIMIT, async {
+            tokio::io::copy(&mut output, &mut tokio::io::sink()).await?;
+            if !child.wait().await?.success() {
+                return Err("server exited unsuccessfully".into());
+            }
+            Ok(())
+        })
+        .await?;
+        Ok((startup, samples))
     }
     .await;
-    drop(input);
-    let shutdown = bounded("waiting for server shutdown", LIMIT, async {
-        tokio::io::copy(&mut output, &mut tokio::io::sink()).await?;
-        if !child.wait().await?.success() {
-            return Err("server exited unsuccessfully".into());
-        }
-        Ok(())
-    })
-    .await;
-    let samples = result?;
-    shutdown?;
-    Ok(samples)
+    if result.is_err() {
+        // A failed session only needs to reap the root. Preserve the measurement error.
+        let _ = child.start_kill();
+        let _ = timeout(LIMIT, child.wait()).await;
+    }
+    result
 }
 
 fn ranked<T: PartialOrd>(values: impl Iterator<Item = T>, index: usize) -> T {

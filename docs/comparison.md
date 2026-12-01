@@ -114,7 +114,9 @@ tree immediately after that reply, then closes stdin and waits for exit. The las
 open for three idle samples beginning after 60 seconds, one second apart, before shutdown.
 `--idle-seconds 0` before the first target shortens the wait for a smoke test.
 The handshake through `tools/list` and the shutdown after stdin closes each have a 10-second
-deadline. The harness allows 1 MiB per reply, including preceding notifications for that request.
+deadline. On failure the harness requests termination of the root server and waits up to 10 seconds
+to reap it. Target stderr is discarded. The harness allows 1 MiB per reply, including preceding
+notifications for that request.
 
 The JSON retains the cold observation, all warm and idle samples, p50 and p95 of the warm
 observations and idle medians. Warm ranks are one-based: p50 uses rank 10 and p95 rank 19 out
@@ -125,15 +127,16 @@ kernel's approximate `VmRSS` fields, and private memory sums `Private_Clean` and
 in `/proc/<pid>/smaps_rollup`. Both memory totals count resident pages. On Windows, the sampler
 follows parent IDs from a Toolhelp process snapshot. The working set sums `WorkingSetSize` and
 private bytes sum `PrivateUsage` from `GetProcessMemoryInfo`, corresponding to `WorkingSet64`
-and `PrivateMemorySize64`. Windows private bytes count private committed memory, so compare
-private-memory results within an OS.
+and `PrivateMemorySize64`. The JSON field `rss_bytes` carries working set bytes on Windows.
+Windows private bytes count private committed memory, so compare private-memory results within an OS.
 All totals include the root server and the live descendants visible during the sample. Summed
 RSS or working set can count a shared page more than once. Sampling can miss transient or
-detached processes and does not measure a peak or system-wide memory cost. The harness sends
-no `tools/call`. A server can still launch its own startup checks, and tool counts depend on
-the installed CLIs and what the target chooses to expose. The harness closes the server's
-input at shutdown and can kill its root process on failure. Cleanup of detached descendants
-depends on the target.
+detached processes and does not measure a peak or system-wide memory cost. The sampler skips
+descendants observed to exit during sampling. An unreadable root or live descendant fails the
+sample. On Windows, comparing creation times requires opening the process. An access denial
+can refer to an elevated descendant, so it fails the sample. The harness sends no `tools/call`.
+A server can still launch its own startup checks, and tool counts depend on the installed CLIs
+and what the target chooses to expose. Cleanup of detached descendants depends on the target.
 
 ## Reading a result
 

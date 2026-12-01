@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::io;
 use std::os::windows::io::{AsRawHandle, HandleOrInvalid, HandleOrNull, OwnedHandle};
 
-use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -18,8 +20,7 @@ use windows_sys::Win32::System::Threading::{
 
 use super::TreeSample;
 
-pub(super) const COUNTERS: &str =
-    "PROCESS_MEMORY_COUNTERS_EX.PrivateUsage (private bytes) and WorkingSetSize (working set)";
+pub(super) const COUNTERS: &str = "PROCESS_MEMORY_COUNTERS_EX.PrivateUsage (private committed bytes) and WorkingSetSize (working set), in bytes";
 
 pub(super) fn sample(root: u32) -> io::Result<TreeSample> {
     sum_tree(root, process_snapshot()?, sample_process)
@@ -68,7 +69,7 @@ struct ProcessSample {
 fn sum_tree(
     root: u32,
     entries: Vec<(u32, u32)>,
-    read: fn(u32, u64) -> io::Result<Option<ProcessSample>>,
+    read: fn(u32, u64, bool) -> io::Result<Option<ProcessSample>>,
 ) -> io::Result<TreeSample> {
     let mut children = HashMap::<_, Vec<_>>::new();
     let mut root_present = false;
@@ -89,7 +90,7 @@ fn sum_tree(
     let mut tree = TreeSample::default();
     let mut pending = vec![(root, 0)];
     while let Some((pid, parent_created)) = pending.pop() {
-        let process = read(pid, parent_created)
+        let process = read(pid, parent_created, pid == root)
             .map_err(|error| io::Error::new(error.kind(), format!("PID {pid}: {error}")))?;
         if let Some(process) = process {
             tree.processes += 1;
@@ -115,15 +116,40 @@ fn open_process(pid: u32) -> io::Result<OwnedHandle> {
     OwnedHandle::try_from(process).map_err(|_| io::Error::last_os_error())
 }
 
-fn sample_process(pid: u32, parent_created: u64) -> io::Result<Option<ProcessSample>> {
-    let process = open_process(pid)?;
+fn sample_process(
+    pid: u32,
+    parent_created: u64,
+    is_root: bool,
+) -> io::Result<Option<ProcessSample>> {
+    sample_process_handle(open_process(pid), parent_created, is_root)
+}
+
+fn sample_process_handle(
+    process: io::Result<OwnedHandle>,
+    parent_created: u64,
+    is_root: bool,
+) -> io::Result<Option<ProcessSample>> {
+    // Toolhelp has no creation time. An access error could hide an elevated
+    // descendant, so only an invalid PID can be omitted at this point.
+    let process = match process {
+        Err(error) if !is_root && error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+            return Ok(None);
+        }
+        result => result?,
+    };
     let created = creation_time(&process)?;
     // Toolhelp keeps the original parent's PID after it exits. A child older
     // than its supposed parent belongs to a previous owner of that PID.
     if created < parent_created {
         return Ok(None);
     }
-    require_running(&process)?;
+    if !running(&process)? {
+        return if is_root {
+            Err(io::Error::new(io::ErrorKind::NotFound, "process exited"))
+        } else {
+            Ok(None)
+        };
+    }
     let (private_bytes, rss_bytes) = memory(&process)?;
     Ok(Some(ProcessSample {
         created,
@@ -148,11 +174,11 @@ fn creation_time(process: &OwnedHandle) -> io::Result<u64> {
     Ok(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
 }
 
-fn require_running(process: &OwnedHandle) -> io::Result<()> {
+fn running(process: &OwnedHandle) -> io::Result<bool> {
     // SAFETY: The caller keeps the handle open throughout this nonblocking wait.
     match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
-        WAIT_TIMEOUT => Ok(()),
-        WAIT_OBJECT_0 => Err(io::Error::new(io::ErrorKind::NotFound, "process exited")),
+        WAIT_TIMEOUT => Ok(true),
+        WAIT_OBJECT_0 => Ok(false),
         _ => Err(io::Error::last_os_error()),
     }
 }
@@ -186,15 +212,17 @@ mod tests {
     use std::os::windows::io::AsHandle;
     use std::process::{self, Command, Stdio};
 
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+
     use super::*;
 
     #[test]
     fn queries_native_process_memory_and_rejects_an_older_child() {
         let pid = process::id();
-        let process = sample_process(pid, 0).unwrap().unwrap();
+        let process = sample_process(pid, 0, true).unwrap().unwrap();
         assert!(process.private_bytes > 0);
         assert!(process.rss_bytes > 0);
-        assert!(sample_process(pid, u64::MAX).unwrap().is_none());
+        assert!(sample_process(pid, u64::MAX, false).unwrap().is_none());
     }
 
     #[test]
@@ -202,11 +230,12 @@ mod tests {
         let tree = sum_tree(
             1,
             vec![(1, 2), (2, 1), (3, 2), (4, 1), (5, 4), (6, 9)],
-            |pid, parent_created| {
+            |pid, parent_created, is_root| {
                 assert_ne!(pid, 5);
                 assert_ne!(pid, 6);
                 let created = u64::from(pid);
                 assert_eq!(parent_created, [0, 0, 1, 2, 1][pid as usize]);
+                assert_eq!(is_root, pid == 1);
                 Ok((pid != 4).then_some(ProcessSample {
                     created,
                     private_bytes: created * 1024,
@@ -221,15 +250,27 @@ mod tests {
     }
 
     #[test]
-    fn fails_when_the_root_or_a_listed_child_cannot_be_sampled() {
+    fn fails_for_an_unavailable_root_but_omits_a_vanished_descendant() {
         let error = sum_tree(1, vec![(2, 1)], sample_process).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(error.to_string().contains("server PID 1"));
-        let root = process::id();
-        let error = sum_tree(root, vec![(root, 0), (0, root)], sample_process)
-            .err()
-            .unwrap();
+
+        // PID 0 reliably fails OpenProcess with ERROR_INVALID_PARAMETER.
+        let error = sum_tree(0, vec![(0, 0)], sample_process).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32).kind()
+        );
         assert!(error.to_string().contains("PID 0"));
+        let root = process::id();
+        let tree = sum_tree(root, vec![(root, 0), (0, root)], sample_process).unwrap();
+        assert_eq!(tree.processes, 1);
+        assert!(tree.private_bytes > 0);
+        assert!(tree.rss_bytes > 0);
+
+        let denied = io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+        let failure = sample_process_handle(Err(denied), 0, false).err().unwrap();
+        assert_eq!(failure.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
     }
 
     #[test]
@@ -264,7 +305,7 @@ mod tests {
             ))
         };
         assert_eq!(
-            require_running(&OwnedHandle::try_from(handle).unwrap())
+            running(&OwnedHandle::try_from(handle).unwrap())
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied
@@ -277,9 +318,15 @@ mod tests {
             .unwrap();
         let handle = child.as_handle().try_clone_to_owned().unwrap();
         assert!(child.wait().unwrap().success());
-        assert_eq!(
-            require_running(&handle).unwrap_err().kind(),
-            io::ErrorKind::NotFound
+        let failure = sample_process_handle(Ok(handle.try_clone().unwrap()), 0, true)
+            .err()
+            .unwrap();
+        assert_eq!(failure.kind(), io::ErrorKind::NotFound);
+        assert_eq!(failure.to_string(), "process exited");
+        assert!(
+            sample_process_handle(Ok(handle), 0, false)
+                .unwrap()
+                .is_none()
         );
     }
 }

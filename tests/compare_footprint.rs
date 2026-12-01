@@ -24,6 +24,7 @@ mod supported {
     use std::fmt::Write;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -332,6 +333,34 @@ mod supported {
             .output()
             .unwrap();
         assert_failure(out, "expected a file");
+    }
+
+    #[test]
+    fn protocol_error_stops_a_hung_peer_and_suppresses_its_stderr() {
+        let fixture = Fixture::new();
+        let start = Instant::now();
+        let out = fixture
+            .command()
+            .args(["--target", "hung-peer", "--"])
+            .arg(fixture.executable())
+            .args([
+                "err:fixture target diagnostic",
+                r#"out:{"jsonrpc":"2.0","id":9,"result":{}}"#,
+                "sleep:30000",
+            ])
+            .output()
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(9),
+            "the peer should be stopped before the 10-second shutdown deadline: {elapsed:?}"
+        );
+        let diagnostic = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !diagnostic.contains("fixture target diagnostic"),
+            "{diagnostic}"
+        );
+        assert_failure(out, "hung-peer cold session: invalid initialize response");
     }
 
     #[test]
