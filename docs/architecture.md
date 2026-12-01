@@ -1161,7 +1161,7 @@ defines no `signs:` block so a local `goreleaser release` with a personal token 
 release or sign outside the workflow.
 
 Compilation and signing are separated across jobs so Cargo build scripts never see signing
-credentials or write tokens. There is **no `v*` tag-push trigger**: a pushed tag executes the
+credentials or GitHub write tokens. There is **no `v*` tag-push trigger**: a pushed tag executes the
 workflow YAML from the tagged commit, so an unmerged tagged commit could skip tag checks and request
 signing secrets. Instead, a release starts only via `workflow_dispatch` on branch `main` with a
 non-empty `version` input (e.g. `0.1.0`). Branch `main` is guarded by GitHub ruleset `28030033`
@@ -1170,10 +1170,11 @@ non-empty `version` input (e.g. `0.1.0`). Branch `main` is guarded by GitHub rul
 `release tag creation` (`28075912`) blocks creating `refs/tags/v*` with a bypass for the repository
 admin role (which the owner's publication of the draft uses to create the tag). All seven Certum and
 Apple secrets live in the GitHub `release` environment, whose deployment policy allows **only branch
-`main`** and requires review by the owner. Only the four signing jobs (`sign-macos` and
-`sign-windows` in `release.yml`, and `sign` in each signing proof) use `environment: release`. One
-release therefore needs **two** `release` environment approvals: `sign-macos` and then
-`sign-windows`, a few minutes apart (after Apple notarization and `verify-macos`).
+`main`** and requires review by the owner. The four signing jobs (`sign-macos` and `sign-windows`
+in `release.yml`, and `sign` in each signing proof) and `publish-crate` use `environment: release`.
+One release needs **three** approvals in sequence. The owner approves `sign-macos`, then
+`sign-windows` after Apple notarization and `verify-macos`, then `publish-crate` after making the
+GitHub release public.
 
 Downloaded release tools (`goreleaser` v2.20.0 for Linux x86-64 and macOS universal `Darwin_all`,
 `syft` v1.54.0 for Linux amd64 and macOS arm64, and `cosign` v3.1.4 for Linux amd64) are fetched
@@ -1274,6 +1275,16 @@ a non-empty `version` input runs:
   asset SHA-256 digests, and prints the expected 14-asset `(name, sha256:<digest>)` list together
   with the copy-ready verification and `PATCH` publication commands (real release ID, tag,
   `prerelease` value and dispatched commit SHA) in the run summary.
+- **Source crate publication (`publish-crate`, `ubuntu-latest`, `environment: release`,
+  `contents: read`, `id-token: write`)**: waits for `publish` to succeed and for the owner's
+  approval. It verifies that the exact GitHub release ID is public under `v<version>`, checks out
+  that tag and verifies its commit equals the dispatched SHA. It reads the crates.io sparse index
+  and fails if `proxenos` already has that exact version, including a yanked version, or if the
+  lookup fails. The official crates.io auth action exchanges GitHub's OIDC identity
+  (`mateusz-klatt/proxenos`, `release.yml`, environment `release`) for a short-lived publish token.
+  With the toolchain pinned in `rust-toolchain.toml`, `cargo publish --locked` uploads the
+  `proxenos` source package selected by `Cargo.toml`'s `include` allowlist. Only the publish step
+  receives the token as `CARGO_REGISTRY_TOKEN`.
 
 Publishing the draft: the owner does **not** click **Publish** in the GitHub UI (a writer could have
 changed a pending draft's `target_commitish`, `prerelease` flag, or assets without creating the tag
@@ -1296,6 +1307,10 @@ derived from whether the validated SemVer has a pre-release part):
 ```sh
 gh api -X PATCH repos/mateusz-klatt/proxenos/releases/<draft-id> -F draft=false -F prerelease=<true|false> -f tag_name=v<version> -f target_commitish=<dispatched-sha>
 ```
+
+After the `PATCH` succeeds, the owner approves **Publish crate to crates.io** in the same run.
+If the crate job fails for a transient reason, the owner can rerun the failed job. A fresh dispatch
+for the same version would fail because the GitHub tag and release already exist.
 
 Consumer verification: verify `checksums.txt` with:
 
@@ -1382,6 +1397,14 @@ What this cannot do:
 - Workflow logs, Rekor transparency entries for `checksums.txt`, GitHub build provenance
   attestations for the 12 listed files and one-day handoff artifacts are public before the draft
   release is published (the git tag itself is created only when the owner publishes the draft).
+- GitHub release publication and crates.io upload are separate operations. A crate upload failure
+  can leave the GitHub release public without a matching crate version. The sparse index check
+  cannot reserve a version against a concurrent publisher. Once published, a crate version cannot
+  be replaced or deleted by the publisher. Yanking it changes normal future dependency resolution
+  while leaving existing lockfiles and downloads usable.
+- Trusted Publishing verifies the workflow identity for the token exchange. It cannot certify that
+  the crate reproduces the signed binaries. Cargo's package verification can run build scripts
+  in the publish step while the short-lived registry token is in the environment.
 - Restricting `ssign`'s child environment to five variables filters environment variables on a
   shared runner; it is not a process sandbox.
 - Native signature verification checks valid signatures from the pinned identities; it does not
