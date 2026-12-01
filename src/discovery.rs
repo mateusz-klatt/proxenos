@@ -20,7 +20,7 @@ use crate::client::Client;
 use crate::envelope::{Failure, FailureKind};
 use crate::mcp::Activity;
 use crate::providers::{self, Provider};
-use crate::supervise::{self, Ending, Launch};
+use crate::supervise::{self, CAPTURE_LIMIT, CaptureMode, Ending, Launch};
 
 /// Own limit of a version probe. A caller's deadline may be sooner; the probe stops at the
 /// earlier of the two. The result is cached only when the probe succeeds.
@@ -347,7 +347,7 @@ async fn probe(
         env_remove: crate::delegation::env_remove(),
         deadline: deadline.map_or(limit, |call| call.min(limit)),
         memory_limit_bytes: None,
-        capture_limit: crate::envelope::CAPTURE_LIMIT,
+        capture: CaptureMode::Head(CAPTURE_LIMIT),
         temporary_files: Vec::new(),
     };
     let outcome = supervise::run(launch, cancel, activity)

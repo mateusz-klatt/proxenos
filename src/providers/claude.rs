@@ -8,7 +8,10 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::{CommandLine, Failure, Provider, Report, Turn, is_canonical_uuid, is_valid_model};
+use super::{
+    CommandLine, CompletionEvidence, Failure, Provider, Report, Stdout, Turn, is_canonical_uuid,
+    is_valid_model,
+};
 use crate::envelope::FailureKind;
 use crate::supervise::Finished;
 
@@ -44,6 +47,7 @@ pub(super) const SPEC: Provider = Provider {
         "Claude Code's plan mode enforced an OS sandbox, applied project or local sandbox settings, or prevented user and managed settings or permission allow-lists from interacting with it.",
     ],
     empty_stdout_timeout_hint: None,
+    completion_evidence: CompletionEvidence::Whole,
     interrupted_start_notes: None,
     interrupted_reply_notes: None,
     prepare,
@@ -363,9 +367,9 @@ fn error_reason(value: &Value, stderr: &str, subtype: Option<&str>, is_error: bo
     }
 }
 
-fn parse(finished: &Finished, _output: &str, expected: Option<&str>) -> Report {
-    let stderr = String::from_utf8_lossy(&finished.stderr.bytes);
-    let Some(value) = result_object(&finished.stdout.bytes) else {
+fn parse(finished: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&str>) -> Report {
+    let stderr = String::from_utf8_lossy(finished.stderr.head());
+    let Some(value) = result_object(stdout.completion) else {
         return Report {
             failure: classify(stderr.trim(), None, None),
             ..Report::default()

@@ -9,6 +9,47 @@ const FINISHED: &str = include_str!("../fixtures/codex/finished.jsonl");
 const EMPTY: &str = include_str!("../fixtures/codex/empty.jsonl");
 const THREAD: &str = "eeb3a731-d53a-4444-8a6a-4d9d89e76073";
 
+#[test]
+fn an_elided_codex_stream_keeps_the_startup_id_and_requires_tail_completion_and_answer() {
+    let fleet = Fleet::new(&["codex"]);
+    let (startup, _) = FINISHED.split_once('\n').unwrap();
+    let noise = format!(
+        "{}\n",
+        json!({"type":"item.completed","item":{"type":"command_execution","aggregated_output":"x".repeat(8 << 10)}})
+    );
+    let middle = noise.repeat((4 << 20) / noise.len() + 1);
+    let earlier = json!({
+        "type":"item.completed",
+        "item":{"type":"agent_message","text":"Earlier step."}
+    });
+    let prefix = format!("{startup}\n{earlier}\n{middle}");
+    let completion = "{\"type\":\"turn.completed\"}";
+    fleet.script(
+        "codex",
+        json!([
+            {"stdout":format!("{prefix}{completion}\n"),"final_message":"Final answer."},
+            {"stdout":format!("{prefix}{completion}\n")},
+            {"stdout":prefix,"final_message":"Unconfirmed answer."}
+        ]),
+    );
+    let mut server = fleet.server("claude");
+    let result = call(&mut server, "codex", json!({"prompt":"check"}));
+    assert_eq!(result["observed"]["state"], "finished", "{result}");
+    assert_eq!(result["reported"]["thread_id"], THREAD);
+    assert_eq!(result["reported"]["content"], "Final answer.");
+    assert_eq!(
+        result["observed"]["attempts"][0]["stdout_middle_elided"],
+        true
+    );
+    for prompt in ["missing answer", "missing completion"] {
+        let missing = call(&mut server, "codex", json!({"prompt":prompt}));
+        assert_observed_failure(&missing, "capture", "capture limit");
+        assert_eq!(missing["reported"]["thread_id"], THREAD);
+        assert!(missing["reported"]["content"].is_null());
+        assert_eq!(missing["observed"]["attempts"].as_array().unwrap().len(), 1);
+    }
+}
+
 fn invocations(fleet: &Fleet) -> Vec<Value> {
     fleet
         .records()

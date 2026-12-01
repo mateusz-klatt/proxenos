@@ -48,9 +48,28 @@ pub struct Provider {
     pub empty_stdout_timeout_hint: Option<&'static str>,
     pub interrupted_start_notes: Option<&'static InterruptedSessionNotes>,
     pub interrupted_reply_notes: Option<&'static InterruptedSessionNotes>,
+    completion_evidence: CompletionEvidence,
     pub prepare: fn(&mut Turn) -> Result<(), String>,
     pub argv: fn(&Turn, &Path) -> CommandLine,
-    pub parse: fn(&Finished, &str, Option<&str>) -> Report,
+    parse: fn(&Finished, Stdout<'_>, &str, Option<&str>) -> Report,
+}
+
+enum CompletionEvidence {
+    Whole,
+    Tail,
+}
+
+struct Stdout<'a> {
+    /// Complete startup records available before an elision in a JSONL stream.
+    head: &'a [u8],
+    /// The complete stream, the intact JSONL suffix, or an empty slice for a cut whole object.
+    completion: &'a [u8],
+}
+
+fn jsonl_events(bytes: &[u8]) -> impl Iterator<Item = Value> + '_ {
+    bytes
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
 }
 
 pub struct InterruptedSessionNotes {
@@ -62,7 +81,8 @@ pub struct InterruptedSessionNotes {
 macro_rules! full_access_print {
     (
         name: $name:literal, unix_dirs: $dirs:expr, efforts: $efforts:expr,
-        full_access: $access:literal, handlers: ($prepare:path, $argv:path, $parse:path),
+        full_access: $access:literal, completion_evidence: $evidence:ident,
+        handlers: ($prepare:path, $argv:path, $parse:path),
     ) => {
         $crate::providers::Provider {
             name: $name,
@@ -81,6 +101,7 @@ macro_rules! full_access_print {
             empty_stdout_timeout_hint: None,
             interrupted_start_notes: None,
             interrupted_reply_notes: None,
+            completion_evidence: $crate::providers::CompletionEvidence::$evidence,
             prepare: $prepare,
             argv: $argv,
             parse: $parse,
@@ -218,6 +239,15 @@ pub struct Report {
 }
 
 impl Provider {
+    pub fn parse_turn(&self, run: &Finished, output: &str, expected: Option<&str>) -> Report {
+        let (head, completion): (&[u8], &[u8]) = match self.completion_evidence {
+            CompletionEvidence::Tail => run.stdout.jsonl_parts(),
+            CompletionEvidence::Whole if !run.stdout.truncated() => (&[], run.stdout.head()),
+            CompletionEvidence::Whole => (&[], &[]),
+        };
+        (self.parse)(run, Stdout { head, completion }, output, expected)
+    }
+
     fn fields(&self, reply: bool) -> Value {
         let access: Vec<_> = self.access.iter().map(|(name, _)| name).collect();
         let mechanisms: Vec<_> = self

@@ -22,6 +22,8 @@ use crate::platform;
 
 /// How long a descendant may hold the pipes after the child exits or its group is stopped.
 const DRAIN: Duration = Duration::from_secs(2);
+pub const CAPTURE_LIMIT: usize = 4 << 20;
+const CAPTURE_HEAD: usize = CAPTURE_LIMIT / 4;
 
 /// Resource usage and limit status observed for one supervised launch (D18).
 #[derive(Clone, Debug, Serialize)]
@@ -46,10 +48,15 @@ pub struct Launch {
     pub deadline: Instant,
     /// Optional memory limit in bytes (D18). None by default.
     pub memory_limit_bytes: Option<u64>,
-    /// How many bytes to keep from each stream.
-    pub capture_limit: usize,
+    pub capture: CaptureMode,
     /// Files created exclusively for this launch. Their ownership passes to the supervisor.
     pub temporary_files: Vec<cleanup::TemporaryFile>,
+}
+
+#[derive(Clone, Copy)]
+pub enum CaptureMode {
+    Head(usize),
+    HeadAndTail,
 }
 
 #[derive(Clone, Copy)]
@@ -87,26 +94,106 @@ impl Ending {
 
 #[derive(Default)]
 pub struct Captured {
+    /// Retained bytes in stream order, with a possible gap. Use the views below for parsing.
     pub bytes: Vec<u8>,
     pub total: u64,
     pub eof: bool,
     last_output: Option<Duration>,
+    elision: Option<Elision>,
+}
+
+struct Elision {
+    head_len: usize,
+    tail_cursor: usize,
+    before_tail: u8,
 }
 
 impl Captured {
-    pub fn truncated(&self) -> bool {
-        self.total > self.bytes.len() as u64
+    pub fn dropped_bytes(&self) -> u64 {
+        self.total - self.bytes.len() as u64
     }
-}
 
-impl Captured {
+    pub fn truncated(&self) -> bool {
+        self.dropped_bytes() != 0
+    }
+
+    /// Contiguous diagnostic bytes from the start of the stream.
+    pub fn head(&self) -> &[u8] {
+        let end = self
+            .elision
+            .as_ref()
+            .map_or(self.bytes.len(), |elision| elision.head_len);
+        &self.bytes[..end]
+    }
+
+    /// Separate complete JSONL records across a gap. With no gap, the second slice is the stream.
+    pub fn jsonl_parts(&self) -> (&[u8], &[u8]) {
+        let Some(elision) = &self.elision else {
+            return (&[], &self.bytes);
+        };
+        let (head, tail) = self.bytes.split_at(elision.head_len);
+        let head_end = head
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |index| index + 1);
+        let tail_start = if elision.before_tail == b'\n' {
+            0
+        } else {
+            tail.iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(tail.len(), |index| index + 1)
+        };
+        (&head[..head_end], &tail[tail_start..])
+    }
+
+    fn append(&mut self, data: &[u8], head_len: usize, limit: usize) {
+        self.total += data.len() as u64;
+        let keep = data.len().min(limit - self.bytes.len());
+        let len = self.bytes.len() + keep;
+        let capacity = self.bytes.capacity();
+        if len > capacity {
+            let next = capacity.saturating_mul(2).max(len).min(limit);
+            self.bytes.reserve_exact(next - self.bytes.len());
+        }
+        let (prefix, mut overflow) = data.split_at(keep);
+        self.bytes.extend_from_slice(prefix);
+
+        if head_len < limit && !overflow.is_empty() {
+            let elision = self.elision.get_or_insert(Elision {
+                head_len,
+                tail_cursor: 0,
+                before_tail: 0,
+            });
+            let tail = &mut self.bytes[elision.head_len..];
+            while !overflow.is_empty() {
+                let count = overflow.len().min(tail.len() - elision.tail_cursor);
+                let end = elision.tail_cursor + count;
+                // The last displaced byte immediately precedes the oldest retained byte.
+                elision.before_tail = tail[end - 1];
+                tail[elision.tail_cursor..end].copy_from_slice(&overflow[..count]);
+                elision.tail_cursor = end % tail.len();
+                overflow = &overflow[count..];
+            }
+        }
+    }
+
+    fn order_tail(&mut self) {
+        if let Some(elision) = &self.elision {
+            self.bytes[elision.head_len..].rotate_left(elision.tail_cursor);
+        }
+    }
+
     async fn read(
         &mut self,
         mut pipe: impl AsyncRead + Unpin,
-        limit: usize,
+        capture: CaptureMode,
         started: Instant,
         #[cfg(feature = "test-tools")] ready: Option<&Notify>,
     ) -> io::Result<()> {
+        let (head_len, limit) = match capture {
+            CaptureMode::Head(limit) => (limit, limit),
+            CaptureMode::HeadAndTail => (CAPTURE_HEAD, CAPTURE_LIMIT),
+        };
         let mut chunk = [0; 8192];
         loop {
             let count = pipe.read(&mut chunk).await?;
@@ -115,9 +202,7 @@ impl Captured {
                 return Ok(());
             }
             self.last_output = Some(started.elapsed());
-            self.total += count as u64;
-            let keep = count.min(limit - self.bytes.len());
-            self.bytes.extend_from_slice(&chunk[..keep]);
+            self.append(&chunk[..count], head_len, limit);
             #[cfg(feature = "test-tools")]
             if let Some(ready) = ready {
                 ready.notify_one();
@@ -315,14 +400,14 @@ async fn run_inner(
             let (out, err) = tokio::join!(
                 stdout.read(
                     out,
-                    launch.capture_limit,
+                    launch.capture,
                     started,
                     #[cfg(feature = "test-tools")]
                     expire_after_stdout.then_some(&deadline_ready),
                 ),
                 stderr.read(
                     err,
-                    launch.capture_limit,
+                    launch.capture,
                     started,
                     #[cfg(feature = "test-tools")]
                     None,
@@ -399,6 +484,9 @@ async fn run_inner(
             ending = &mut watch => (ending, tokio::time::timeout(DRAIN, read).await.unwrap_or_default()),
         }
     };
+    // Ordering also runs when the drain budget cancels the readers.
+    stdout.order_tail();
+    stderr.order_tail();
     // Close the group or job even when a reader or the stop failed. Preserve the first error
     // alongside the dispatch evidence and accounting that were already observed.
     let (status, accounting) = child.finish().await;

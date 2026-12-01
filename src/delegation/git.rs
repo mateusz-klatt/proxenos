@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::mcp::Activity;
 use crate::supervise::cleanup::DirectoryLease;
-use crate::supervise::{self, Ending, Finished, Launch};
+use crate::supervise::{self, CaptureMode, Ending, Finished, Launch};
 
 // Input filenames can contain line breaks; status uses NUL termination.
 // If the listing does not fit, omit it instead of presenting an incomplete inventory.
@@ -126,7 +126,7 @@ pub(super) async fn snapshot(
             .to_vec(),
             deadline: deadline.map_or(limit, |call| call.min(limit)),
             memory_limit_bytes: None,
-            capture_limit: LIMIT,
+            capture: CaptureMode::Head(LIMIT),
             temporary_files: Vec::new(),
         }
     };

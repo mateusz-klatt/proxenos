@@ -3,7 +3,7 @@
 mod content;
 mod redact;
 
-pub use content::{AnswerArchive, CAPTURE_LIMIT};
+pub use content::AnswerArchive;
 pub(crate) use redact::{diagnostic_excerpt, probe_version_excerpt};
 
 use std::time::Instant;
@@ -242,7 +242,11 @@ impl Envelope {
             "provider_file_bytes": attempt.file_bytes,
             "provider_file_captured": attempt.file_captured,
             "stdout_captured": result.stdout.bytes.len(),
+            "stdout_middle_elided": result.stdout.truncated(),
+            "stdout_elided_bytes": result.stdout.dropped_bytes(),
             "stderr_captured": result.stderr.bytes.len(),
+            "stderr_middle_elided": result.stderr.truncated(),
+            "stderr_elided_bytes": result.stderr.dropped_bytes(),
             "last_output_ms": result.last_output.map(|at| at.as_millis()),
             "accounting": result.accounting,
         }));

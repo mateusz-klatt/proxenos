@@ -10,9 +10,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::{Envelope, Failure, FailureKind};
+use crate::supervise::CAPTURE_LIMIT;
 use crate::supervise::cleanup::{create_private_directory, temp_root};
 
-pub const CAPTURE_LIMIT: usize = 4 << 20;
 const EXCERPT: usize = 16 << 10;
 const KEEP: usize = 8;
 

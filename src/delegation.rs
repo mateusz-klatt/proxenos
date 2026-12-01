@@ -15,12 +15,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::background::MAX_CONCURRENT;
 use crate::discovery::{Executable, exit_description};
-use crate::envelope::{CAPTURE_LIMIT, Envelope, Failure, FailureKind};
+use crate::envelope::{Envelope, Failure, FailureKind};
 use crate::mcp::{Activity, ToolOutcome};
 use crate::providers::{DEFAULT_TIMEOUT_MS, Provider, RememberedStart, Report, Turn};
 use crate::sessions::{self, SaveOutcome, SessionLookup};
 use crate::supervise::cleanup::DirectoryLease;
-use crate::supervise::{self, Ending, Finished, Launch};
+use crate::supervise::{self, CAPTURE_LIMIT, CaptureMode, Ending, Finished, Launch};
 use crate::tools::{Registry, StartEntry};
 
 const DEPTH: &[&str] = &[
@@ -348,7 +348,7 @@ impl Registry {
                 .thread_id
                 .as_deref()
                 .or(turn.starting_session_id.as_deref());
-            result.report = (p.parse)(finished, &attempt.output, expected);
+            result.report = p.parse_turn(finished, &attempt.output, expected);
             if result.report.thread_id.is_none() {
                 result.report.thread_id = prior_thread;
             } else if reply {
@@ -361,7 +361,7 @@ impl Registry {
                 result.report.from_truncated_capture = true;
             }
             if (finished.code != Some(0) || !result.report.completed)
-                && !finished.stderr.bytes.is_empty()
+                && !finished.stderr.head().is_empty()
                 && !result
                     .report
                     .failure
@@ -369,7 +369,7 @@ impl Registry {
                     .is_some_and(|failure| failure.kind == FailureKind::Authentication)
             {
                 result.report.diagnostic =
-                    Some(String::from_utf8_lossy(&finished.stderr.bytes).into_owned());
+                    Some(String::from_utf8_lossy(finished.stderr.head()).into_owned());
             }
             match finished.ending {
                 #[cfg(unix)]
@@ -433,7 +433,7 @@ impl Registry {
                 ));
             }
             if !result.report.completed && result.report.failure.is_none() {
-                if finished.stdout.total > finished.stdout.bytes.len() as u64 {
+                if finished.stdout.truncated() {
                     break Err(Failure::new(
                         FailureKind::Capture,
                         "The CLI wrote beyond the capture limit. Its captured stdout cannot confirm a completed turn.",
@@ -830,7 +830,7 @@ async fn launch(
         env_remove: env_remove(),
         deadline,
         memory_limit_bytes: turn.memory_limit_bytes,
-        capture_limit: CAPTURE_LIMIT,
+        capture: CaptureMode::HeadAndTail,
         temporary_files: vec![scratch.for_child()],
     };
     let mut done = supervise::run(launch, cancel, activity.clone()).await?;

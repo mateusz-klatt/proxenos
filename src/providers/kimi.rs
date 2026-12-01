@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
-use serde_json::Value;
-
-use super::{CommandLine, Failure, Provider, Report, Turn};
+use super::{
+    CommandLine, CompletionEvidence, Failure, Provider, Report, Stdout, Turn, jsonl_events,
+};
 use crate::envelope::FailureKind;
 use crate::supervise::Finished;
 
@@ -30,6 +30,7 @@ pub(super) const SPEC: Provider = Provider {
     fixed_instructions: false,
     reply_model: false,
     empty_stdout_timeout_hint: None,
+    completion_evidence: CompletionEvidence::Tail,
     interrupted_start_notes: None,
     interrupted_reply_notes: None,
     prepare,
@@ -146,19 +147,14 @@ fn classify(stderr: &str) -> Option<Failure> {
     Some(failure)
 }
 
-fn parse(finished: &Finished, _output: &str, expected: Option<&str>) -> Report {
+fn parse(finished: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&str>) -> Report {
     let mut report = Report::default();
     let mut messages = Vec::new();
     let mut raw_id: Option<String> = None;
     let mut conflicting_hints = false;
     let mut saw_resume_hint = false;
 
-    for event in finished
-        .stdout
-        .bytes
-        .split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-    {
+    for event in jsonl_events(stdout.completion) {
         match (event["role"].as_str(), event["content"].as_str()) {
             (Some("assistant"), Some(text)) if !text.trim().is_empty() => {
                 messages.push(text.to_owned());
@@ -203,15 +199,17 @@ fn parse(finished: &Finished, _output: &str, expected: Option<&str>) -> Report {
         return report;
     }
 
-    let stderr = String::from_utf8_lossy(&finished.stderr.bytes);
+    let stderr = String::from_utf8_lossy(finished.stderr.head());
     if finished.code == Some(0) && saw_resume_hint {
         if messages.is_empty() {
-            report.failure = Some(classify(&stderr).unwrap_or_else(|| {
-                Failure::new(
-                    FailureKind::Unknown,
-                    "Kimi completed the turn without an assistant answer.",
-                )
-            }));
+            report.failure = classify(&stderr).or_else(|| {
+                (!finished.stdout.truncated()).then(|| {
+                    Failure::new(
+                        FailureKind::Unknown,
+                        "Kimi completed the turn without an assistant answer.",
+                    )
+                })
+            });
         } else {
             report.content = Some(messages.join("\n\n"));
             report.completed = true;

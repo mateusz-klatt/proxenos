@@ -6,7 +6,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    CommandLine, Failure, InterruptedSessionNotes, Provider, Report, Turn, is_valid_model,
+    CommandLine, Failure, InterruptedSessionNotes, Provider, Report, Stdout, Turn, is_valid_model,
     token_usage,
 };
 use crate::envelope::FailureKind;
@@ -45,6 +45,7 @@ pub(crate) const SPEC: Provider = Provider {
         unix_dirs: &[("HOME", ".local/bin"), ("HOME", ".grok/bin")],
         efforts: &["low", "medium", "high", "xhigh"],
         full_access: "Grok auto-approves tool executions with --always-approve. We have not verified a read-only configuration across its tools.",
+        completion_evidence: Whole,
         handlers: (prepare, argv, parse),
     }
 };
@@ -80,12 +81,9 @@ fn sole_model(usage: &Value) -> Option<String> {
     .then(|| model.clone())
 }
 
-fn parse(run: &Finished, _output: &str, expected: Option<&str>) -> Report {
+fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&str>) -> Report {
     let mut report = Report::default();
-    if run.stdout.total > run.stdout.bytes.len() as u64 {
-        return report;
-    }
-    let Ok(value) = serde_json::from_slice::<Value>(&run.stdout.bytes) else {
+    let Ok(value) = serde_json::from_slice::<Value>(stdout.completion) else {
         return report;
     };
     if value["type"] == "error" {

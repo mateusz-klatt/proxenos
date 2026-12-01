@@ -4,7 +4,10 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{CommandLine, Failure, Provider, Report, Turn, is_canonical_uuid, is_valid_model};
+use super::{
+    CommandLine, Failure, Provider, Report, Stdout, Turn, is_canonical_uuid, is_valid_model,
+    jsonl_events,
+};
 use crate::envelope::FailureKind;
 use crate::supervise::Finished;
 
@@ -13,6 +16,7 @@ pub(super) const SPEC: Provider = super::full_access_print! {
     unix_dirs: &[("HOME", ".local/bin")],
     efforts: &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
     full_access: "Copilot runs with --allow-all. CLI deny rules and organization policy still apply. No read-only configuration has been verified across its tools.",
+    completion_evidence: Tail,
     handlers: (prepare, argv, parse),
 };
 
@@ -47,17 +51,14 @@ fn cli_failure(stderr: &[u8], expected: Option<&str>) -> Option<Failure> {
     Some(Failure::new(kind, line))
 }
 
-fn parse(run: &Finished, _output: &str, expected: Option<&str>) -> Report {
+fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&str>) -> Report {
     let mut report = Report::default();
-    if run.stdout.total > run.stdout.bytes.len() as u64 {
-        if run.code != Some(0) {
-            report.failure = cli_failure(&run.stderr.bytes, expected);
-        }
+    if run.stdout.truncated() && run.code != Some(0) {
+        report.failure = cli_failure(run.stderr.head(), expected);
         return report;
     }
-    let mut lines = run
-        .stdout
-        .bytes
+    let mut lines = stdout
+        .completion
         .split(|b| *b == b'\n')
         .filter(|line| !line.iter().all(u8::is_ascii_whitespace));
     let terminal: Value = lines
@@ -67,7 +68,7 @@ fn parse(run: &Finished, _output: &str, expected: Option<&str>) -> Report {
     let result = (terminal["type"] == "result").then_some(&terminal);
     let status = result.and_then(|event| event["exitCode"].as_i64());
     if run.code != Some(0) || status != Some(0) {
-        report.failure = cli_failure(&run.stderr.bytes, expected).or_else(|| {
+        report.failure = cli_failure(run.stderr.head(), expected).or_else(|| {
             status.filter(|&code| code != 0).map(|code| {
                 Failure::new(
                     FailureKind::Unknown,
@@ -91,7 +92,14 @@ fn parse(run: &Finished, _output: &str, expected: Option<&str>) -> Report {
     let mut turn_id = None;
     let mut answer = None;
     let mut ended = false;
-    for event in lines.filter_map(|line| serde_json::from_slice::<Value>(line).ok()) {
+    // Session and turn IDs can come from the head. The answer and turn end must be in the suffix.
+    let start_events = jsonl_events(stdout.head).filter(|event| {
+        matches!(
+            event["type"].as_str(),
+            Some("session.start" | "assistant.turn_start")
+        )
+    });
+    for event in start_events.chain(lines.filter_map(|line| serde_json::from_slice(line).ok())) {
         let data = &event["data"];
         if !event["agentId"].is_null() || !data["parentToolCallId"].is_null() {
             continue;
@@ -144,7 +152,7 @@ fn parse(run: &Finished, _output: &str, expected: Option<&str>) -> Report {
             .as_f64()
             .filter(|n| *n >= 0.0)
             .map(|_| json!({"premium_requests":premium}));
-    } else {
+    } else if !run.stdout.truncated() {
         report.failure = Some(Failure::new(
             FailureKind::Unknown,
             "Copilot did not report a completed assistant answer.",

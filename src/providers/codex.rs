@@ -4,7 +4,10 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::{CommandLine, Failure, Provider, Report, Turn, is_canonical_uuid};
+use super::{
+    CommandLine, CompletionEvidence, Failure, Provider, Report, Stdout, Turn, is_canonical_uuid,
+    jsonl_events,
+};
 use crate::envelope::FailureKind;
 use crate::supervise::Finished;
 
@@ -35,6 +38,7 @@ pub(crate) const SPEC: Provider = Provider {
     not_claimed: &[],
     read_only_not_claimed: &[],
     empty_stdout_timeout_hint: None,
+    completion_evidence: CompletionEvidence::Tail,
     interrupted_start_notes: None,
     interrupted_reply_notes: None,
     prepare,
@@ -208,16 +212,17 @@ fn diagnostic(raw: &str) -> Failure {
     failure
 }
 
-fn parse(run: &Finished, final_message: &str, expected: Option<&str>) -> Report {
+fn parse(
+    run: &Finished,
+    stdout: Stdout<'_>,
+    final_message: &str,
+    expected: Option<&str>,
+) -> Report {
     let mut report = Report::default();
     let mut streamed = None;
     let mut last_error = None;
-    for event in run
-        .stdout
-        .bytes
-        .split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-    {
+    let thread_events = jsonl_events(stdout.head).filter(|event| event["type"] == "thread.started");
+    for event in thread_events.chain(jsonl_events(stdout.completion)) {
         match event["type"].as_str() {
             Some("thread.started") => {
                 report.thread_id = event["thread_id"]
@@ -281,6 +286,7 @@ fn parse(run: &Finished, final_message: &str, expected: Option<&str>) -> Report 
             _ => {}
         }
     }
+    report.completed &= !run.stdout.truncated() || report.thread_id.is_some();
     if expected.is_some() && expected != report.thread_id.as_deref() && report.completed {
         report.failure = Some(Failure::new(
             FailureKind::Unknown,
@@ -290,14 +296,17 @@ fn parse(run: &Finished, final_message: &str, expected: Option<&str>) -> Report 
     } else if report.completed && report.failure.is_none() {
         report.content = nonempty(final_message).map(str::to_owned).or(streamed);
         if report.content.is_none() {
-            report.failure = Some(Failure::new(
-                FailureKind::Unknown,
-                "Codex completed the turn without a final message.",
-            ));
-            report.retry_missing_final = true;
+            report.completed = !run.stdout.truncated();
+            if report.completed {
+                report.failure = Some(Failure::new(
+                    FailureKind::Unknown,
+                    "Codex completed the turn without a final message.",
+                ));
+                report.retry_missing_final = true;
+            }
         }
     } else if report.failure.is_none() {
-        let stderr = String::from_utf8_lossy(&run.stderr.bytes);
+        let stderr = String::from_utf8_lossy(run.stderr.head());
         report.failure = last_error.or_else(|| {
             let parsed = diagnostic(&stderr);
             (parsed.kind != FailureKind::Unknown).then_some(parsed)

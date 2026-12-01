@@ -264,18 +264,25 @@ tool of Proxenos can read it back.
 
 In step 3 the server sends schema version 1. Each attempt records its process status, elapsed
 time, deadline, last output, total and captured byte counts, including the private CLI output
-file. The request's timeout covers discovery, workspace inspection and both attempts of a retry.
+file. In `observed.attempts`, `stdout_bytes` and `stderr_bytes` count all bytes drained from the
+pipes. `stdout_captured` and `stderr_captured` count the bytes retained, including any boundary
+fragments skipped by the parser. `stdout_elided_bytes` and `stderr_elided_bytes` give the
+difference. `stdout_middle_elided` and `stderr_middle_elided` are true when the respective count
+is nonzero (D6). The request's timeout covers discovery, workspace inspection and both attempts
+of a retry.
 Version probes have a ten-second cap (D1) and git commands two seconds each. Their cleanup
 budgets also apply, so the response can arrive later. A cancelled MCP request has no response.
 A connection whose input ends can still receive the cancellation result during the drain
 described in D4.
 
-The supervisor keeps the first 4 MiB from each stream and reads up to 4 MiB of the Codex
-final-message file. Output beyond the limit can include a terminal record that the parser cannot
-see. Answers and provider-controlled failure messages longer than 16 KiB have a UTF-8 excerpt and
-an archive path. On a version-probe failure, `observed` includes the executable and exit status,
-and `reported.diagnostic` carries the captured CLI text subject to D2 redaction. This step keeps the
-eight most recent long answers per server, up to 4 MiB apiece, in a separate temporary directory.
+The supervisor keeps up to 4 MiB from each delegation stream (D6) and reads the first 4 MiB of
+the Codex final-message file. An elision can still hide completion evidence. If stdout was elided
+and a zero-exit call has neither enough evidence to confirm a turn nor a recognized provider
+failure, the result reports an observed `capture` failure. Answers and provider-controlled failure
+messages longer than 16 KiB have a UTF-8 excerpt and an archive path. On a version-probe failure,
+`observed` includes the executable and exit status, and `reported.diagnostic` carries the
+captured CLI text subject to D2 redaction. This step keeps the eight most recent long answers per
+server, up to 4 MiB apiece, in a separate temporary directory.
 An orderly exit removes its files where permitted. An abrupt exit or a denied deletion can leave
 them behind. Unix directories use mode 0700 and answer files 0600. Windows inherits the user's
 temporary directory permissions. A caller inside another sandbox may only be able to read the
@@ -682,6 +689,21 @@ Across the six providers, `reported.model`, `reported.usage`, and `reported.sess
   a descendant gets up to two more seconds to finish writing. Proxenos then closes its readers
   and kills the remaining group or job members. The result keeps the child's exit status and
   the time of the last read from either stream, including bytes beyond the capture limit.
+
+  For provider turns, each stream is contiguous through 4 MiB. Above that limit, a ring buffer
+  keeps the last 3 MiB alongside the first 1 MiB. The result records the elision for each stream
+  (D2). Version probes keep the first 4 MiB of each stream. Git snapshots and usage commands
+  retain their own prefix limits. Stderr diagnostics use the contiguous prefix, which is 1 MiB
+  when stderr was elided.
+  Each adapter declares where it reads its completion evidence. Copilot, Codex and Kimi use the
+  JSONL suffix when stdout was elided. The parser drops a cut line at the end of the head and
+  skips the first tail line if the byte before it was inside a line. Copilot can recover session
+  and turn-start records from the head, and requires a matching answer and turn end in the tail
+  with the terminal result. Codex can recover the thread ID from the head and requires a tail
+  completion event with an answer from the final-message file or the tail. Kimi requires the
+  resume hint and assistant content in the tail. An elision can omit earlier Kimi messages.
+  Antigravity, Claude and Grok require an intact stdout capture for their JSON objects.
+
   After the final group signal or job close, the caller waits up to two seconds for the leader's
   status and file cleanup together. Once reaped, the status can be returned while a worker
   finishes cleanup. Failed and skipped launches also report their outcome before cleanup.

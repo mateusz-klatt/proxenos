@@ -214,17 +214,65 @@ fn stream(events: &[Value]) -> String {
 }
 
 #[test]
+fn a_long_jsonl_turn_keeps_its_final_answer_and_resumable_session() {
+    const LIMIT: usize = 4 << 20;
+    let fleet = Fleet::new(&["copilot"]);
+    let start = json!({"type":"assistant.turn_start","data":{"turnId":"main"}});
+    let noise = format!(
+        "{}\n",
+        json!({"type":"tool.execution_complete","data":{"output":"x".repeat(8 << 10)}})
+    );
+    let suffix = stream(&[
+        json!({"type":"assistant.message","data":{"turnId":"main","content":"Final answer.","toolRequests":[]}}),
+        json!({"type":"assistant.turn_end","data":{"turnId":"main"}}),
+        json!({"type":"result","exitCode":0,"sessionId":SESSION}),
+    ]);
+    let stdout = format!(
+        "{start}\n{}{suffix}\n",
+        noise.repeat(2 * LIMIT / noise.len() + 1)
+    );
+    fleet.script("copilot", json!([{"stdout":stdout},{"stdout":REPLY}]));
+
+    let mut server = fleet.server("codex");
+    let result = call(&mut server, "copilot", json!({"prompt":"check"}));
+    assert_eq!(result["observed"]["state"], "finished", "{result}");
+    assert!(result["failure"].is_null());
+    assert_eq!(result["reported"]["content"], "Final answer.");
+    assert_eq!(result["reported"]["thread_id"], SESSION);
+    let attempt = &result["observed"]["attempts"][0];
+    assert_eq!(attempt["stdout_bytes"], stdout.len());
+    assert_eq!(attempt["stdout_captured"], LIMIT);
+    assert_eq!(attempt["stdout_middle_elided"], true);
+    assert_eq!(attempt["stdout_elided_bytes"], stdout.len() - LIMIT);
+
+    let reply = call(
+        &mut server,
+        "copilot-reply",
+        json!({"thread_id":SESSION,"prompt":"check again"}),
+    );
+    assert_eq!(reply["observed"]["state"], "finished", "{reply}");
+    assert_eq!(reply["reported"]["thread_id"], SESSION);
+    let attempt = &reply["observed"]["attempts"][0];
+    assert_eq!(attempt["stdout_captured"], REPLY.len());
+    assert_eq!(attempt["stdout_middle_elided"], false);
+    assert_eq!(attempt["stdout_elided_bytes"], 0);
+}
+
+#[test]
 fn a_result_in_a_truncated_stream_cannot_confirm_a_turn() {
     let fleet = Fleet::new(&["copilot"]);
     let stdout = format!(
         "{START}{}\n{{\"type\":\"assistant.idle\"}}\n",
         " ".repeat(4 << 20)
     );
+    let stderr = format!("{LOGIN_ERR}{}", "x".repeat(4 << 20));
+    let terminal = START.lines().last().unwrap();
     fleet.script(
         "copilot",
         json!([
             {"stdout":stdout},
-            {"code":1,"stdout":stdout,"stderr":LOGIN_ERR}
+            {"code":1,"stdout":stdout,"stderr":stderr},
+            {"stdout":format!("{stdout}{terminal}\n")}
         ]),
     );
     let mut server = fleet.server("codex");
@@ -243,6 +291,15 @@ fn a_result_in_a_truncated_stream_cannot_confirm_a_turn() {
         AUTHENTICATION_FAILURE_MESSAGE,
     );
     assert!(failed["reported"]["content"].is_null());
+    let attempt = &failed["observed"]["attempts"][0];
+    assert_eq!(attempt["stderr_bytes"], stderr.len());
+    assert_eq!(attempt["stderr_captured"], 4 << 20);
+    assert_eq!(attempt["stderr_middle_elided"], true);
+    assert_eq!(attempt["stderr_elided_bytes"], LOGIN_ERR.len());
+
+    let missing = call(&mut server, "copilot", json!({"prompt":"answer elided"}));
+    assert_observed_failure(&missing, "capture", "capture limit");
+    assert!(missing["reported"]["content"].is_null());
 }
 
 #[test]
