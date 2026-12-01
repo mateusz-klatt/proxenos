@@ -9,7 +9,8 @@ name: release
 #   reviewed workflow YAML on `main` can request the `release` environment.
 # - The pipeline never pushes a git tag. `publish` creates a draft GitHub
 #   release for `v<version>` targeting the dispatched commit; GitHub creates the
-#   tag only when the owner publishes the draft.
+#   tag only when the owner publishes the draft. The owner then approves
+#   `publish-crate` to upload the source crate from that tag to crates.io.
 on:
   pull_request:
     branches: [main]
@@ -1422,6 +1423,8 @@ jobs:
       contents: write # check drafts, create the draft GitHub release and upload verified assets
       id-token: write # keyless cosign signing and build provenance attestation
       attestations: write
+    outputs:
+      release-id: ${{ steps.draft.outputs.release-id }}
     steps:
       - name: Verify exact repository and main ref
         shell: bash
@@ -1652,6 +1655,7 @@ jobs:
           subject-checksums: ${{ runner.temp }}/release-bundle/checksums.txt
 
       - name: Create verified draft GitHub release and upload all 14 assets
+        id: draft
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1799,6 +1803,80 @@ jobs:
                   f"Then publish with one owner-authorised API request that sets every field explicitly:\n\n"
                   f"```sh\n"
                   f"gh api -X PATCH repos/{repo}/releases/{release_id} -F draft=false -F prerelease={prerelease_flag} -f tag_name={tag} -f target_commitish={commit}\n"
-                  f"```\n"
+                  "```\n\n"
+                  "After publishing the draft, approve **Publish crate to crates.io** in the `release` environment.\n"
               )
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"release-id={release_id}\n")
           PY
+
+  publish-crate:
+    name: Publish crate to crates.io
+    needs: [check-release, publish]
+    if: github.repository == 'mateusz-klatt/proxenos' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # crates.io Trusted Publishing
+    steps:
+      - name: Verify the GitHub release is public
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.publish.outputs.release-id }}
+          RELEASE_TAG: ${{ needs.check-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" |
+            jq -e --arg tag "$RELEASE_TAG" '.draft == false and .published_at != null and .tag_name == $tag' >/dev/null; then
+            echo "::error::Could not verify published GitHub release $RELEASE_TAG (ID $RELEASE_ID). Publish the draft before approving this job."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.check-release.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify the release tag matches the dispatched commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          if [[ "$commit" != "$GITHUB_SHA" ]]; then
+            echo "::error::Release tag commit $commit differs from dispatched commit $GITHUB_SHA"
+            exit 1
+          fi
+
+      - name: Verify the crate version is unused
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.check-release.outputs.version }}
+        run: |
+          set -euo pipefail
+          published="$(curl --proto '=https' --tlsv1.2 -fsS --max-time 30 https://index.crates.io/pr/ox/proxenos |
+            jq -s --arg version "$RELEASE_VERSION" '
+              if length > 0 and all(.[]; .name == "proxenos" and (.vers | type == "string"))
+              then any(.[]; .vers == $version)
+              else error("Invalid proxenos sparse index response")
+              end
+            ')"
+          if [[ "$published" == true ]]; then
+            echo "::error::proxenos $RELEASE_VERSION already exists on crates.io"
+            exit 1
+          fi
+
+      # rustup selects the toolchain pinned in rust-toolchain.toml.
+      - name: Show the toolchain
+        run: cargo --version --verbose
+
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: crates-io-auth
+
+      - name: Publish the source crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+        run: cargo publish --locked
