@@ -8,9 +8,10 @@ looked after envoys from other cities.)
 One Rust process per client serves every other installed provider CLI, where claude-delegator
 runs one Node.js bridge per provider. Proxenos supervises each delegated process tree with a
 deadline and cleanup, and separates what it `observed` from what the provider `reported`. On
-Linux under WSL2 (v0.1.2, p50 of 20 warm runs), one Proxenos process answered its first
-`tools/list` 2.8 ms after launch, with 4.9 MiB RSS. One claude-delegator 3.5.1 bridge took 35.9 ms (Codex)
-or 554.3 ms (Antigravity) with 51.2 MiB RSS. Conditions and the Windows runs are in
+Linux under WSL2 (v0.1.2, p50 of 20 warm runs; timings start at process launch and the first
+`tools/list` timing includes `initialize`), one Proxenos process answered its first `tools/list`
+in 2.8 ms, with 4.9 MiB RSS. One claude-delegator 3.5.1 bridge took 35.9 ms (Codex) or
+554.3 ms (Antigravity) with 51.2 MiB RSS. Conditions and the Windows runs are in
 [the comparison](docs/comparison.md#results-linux-wsl2-2026-12-01-v012).
 
 ## Quickstart
@@ -71,12 +72,13 @@ sequenceDiagram
 - a read-only mode for Grok ([#44](https://github.com/mateusz-klatt/proxenos/issues/44));
 - re-supplying instructions on a reply after a server restart ([#36](https://github.com/mateusz-klatt/proxenos/issues/36)).
 
-Read [section 4 of the architecture](docs/architecture.md#4-what-proxenos-cannot-guarantee) before relying on any guarantee. It lists what Proxenos cannot enforce. One example: a delegated CLI keeps the user's MCP servers, and no access mode limits their tools ([#46](https://github.com/mateusz-klatt/proxenos/issues/46)).
+Read [section 4 of the architecture](docs/architecture.md#4-what-proxenos-cannot-guarantee) before relying on any guarantee. It lists what Proxenos cannot enforce. For example, Proxenos leaves the provider's MCP configuration in place: the provider's own policy decides which MCP tools it can use, and a provider deny rule can block MCP tools ([#46](https://github.com/mateusz-klatt/proxenos/issues/46)).
 
 ## Why Proxenos
 
-Proxenos compares single-server startup, memory and cleanup against the Node.js bridges of
-claude-delegator 3.5.1 in [the comparison doc](docs/comparison.md). Measurements cover Windows 11
+Proxenos compares single-server startup and memory against the Node.js bridges of
+claude-delegator 3.5.1, and reports Proxenos-only process-tree cleanup trials, in
+[the comparison doc](docs/comparison.md). Measurements cover Windows 11
 x86-64 (v0.1.0 and v0.1.1) and Linux under WSL2 (v0.1.2, not bare metal; no macOS host was
 measured); `v0.1.1` and later defer each CLI's `--version` probe to that provider's first call
 rather than running it before `tools/list`.
@@ -85,8 +87,9 @@ rather than running it before `tools/list`.
   client's own (up to 13 tools on current `main` with all six CLIs installed, vs 15 in v0.1.2
   before Cursor was removed). The claude-delegator design uses one Node process per provider.
   [Process counts](docs/comparison.md#footprint)
-- **Linux (WSL2), v0.1.2 (20 warm runs):** Proxenos v0.1.2 (15 tools) took 1.8 ms at p50 for
-  `initialize` and 2.8 ms through the first `tools/list`, with 1.4 MiB private memory and
+- **Linux (WSL2), v0.1.2 (20 warm runs):** timings start at process launch, so the first
+  `tools/list` timing includes `initialize`. Proxenos v0.1.2 (15 tools) took 1.8 ms at p50 for
+  `initialize` and 2.8 ms for the first `tools/list`, with 1.4 MiB private memory and
   4.9 MiB RSS, versus 35.6 / 35.9 ms and 11.6 MiB private / 51.2 MiB RSS for the Codex bridge
   and 554.1 / 554.3 ms and 11.5 MiB private / 51.2 MiB RSS for the Antigravity bridge (2 tools
   each). [Linux (WSL2) v0.1.2 footprint results](docs/comparison.md#results-linux-wsl2-2026-12-01-v012)
@@ -101,7 +104,7 @@ rather than running it before `tools/list`.
 - **Windows 11 x86-64, v0.1.0 memory (20 warm runs):** at p50 the Codex bridge had about 7× the
   working set (59.4 MiB versus 8.7 MiB) and 4.5× the private memory (26.5 MiB versus 5.9 MiB)
   of Proxenos v0.1.0. [Memory measurements](docs/comparison.md#footprint)
-- **Windows 11 x86-64, v0.1.0 process cleanup:** background cancellation, closure of standard
+- **Windows 11 x86-64, v0.1.0 process cleanup (Proxenos only):** background cancellation, closure of standard
   input and forced server termination each left zero surviving descendants at 2 s and 10 s. A
   process can survive if the server dies before assigning it to the Windows job.
   [Cleanup results](docs/comparison.md#process-cleanup-proxenos-only)
@@ -201,15 +204,16 @@ Run the registration command for the client you use, then start a new client ses
 | Codex CLI | `proxenos integrate codex` | `proxenos integrate codex --remove` |
 | Claude Code | `proxenos integrate claude-code` | `proxenos integrate claude-code --remove` |
 
-`integrate` edits only Proxenos's own entries (in Codex's `config.toml` or a local Claude Code
-marketplace in `settings.json`), backs up existing settings first, and `--remove` removes only
-entries Proxenos still owns.
+`integrate` adds an MCP entry to Codex's `config.toml` or registers and enables a local plugin
+through Claude Code's `settings.json`, backing up an existing settings file before the first
+registration edit; `--remove` removes only entries Proxenos still owns.
 
 To check the setup without spending a model turn, run `proxenos doctor` (or `proxenos doctor
---json`). It checks the registration, probes the provider CLIs and asks the registered server to
-list its tools. In JSON output, look for `codex.handshake` or `claude-code.handshake` in
-`checks`; on a successful handshake, `details.tools` lists the tools the server advertised for
-that client.
+--json`). It checks the registration, probes provider CLI versions and launches the registered
+Proxenos command for an MCP handshake (`initialize` and `tools/list`). In JSON output, look for
+`codex.handshake` or `claude-code.handshake` in `checks`; on a successful handshake,
+`details.tools` lists the tools the server advertised for that client. Start a new client session
+to confirm the client loaded the tools.
 
 For Antigravity, Kimi, Grok, Copilot or any manual MCP registration, configure the client to
 launch `proxenos mcp --client <client>` over standard I/O. The accepted client names are
@@ -221,13 +225,17 @@ cursor` exits with status 2 and reports an unsupported MCP client on standard er
 
 The available providers are Claude Code (`claude`), Codex CLI (`codex`), Antigravity
 (`antigravity`, using `agy`), Kimi Code (`kimi`), GitHub Copilot CLI (`copilot`) and Grok Build
-(`grok`).
+(`grok`). The Grok adapter was measured with Grok Build 1.0.92, and Unified 2.x support is
+tracked in [#106](https://github.com/mateusz-klatt/proxenos/issues/106).
 Each provider whose CLI is found offers a start tool and a matching `-reply` tool, alongside
 `await`, `cancel` and `usage`.
 The server omits the client’s own provider. `claude`, `codex` and `antigravity` accept
-`access: "full"` or `"read-only"` (what `read-only` restricts differs by CLI, from an OS sandbox
-in Codex to shell-only denial in Antigravity); `kimi`, `copilot` and `grok` support only
-`access: "full"`.
+`access: "full"` or `"read-only"` (what `read-only` enforces differs by CLI: Codex uses an OS
+sandbox, Claude Code uses plan mode and forwards project/local `permissions.deny` rules, and
+Antigravity's `read-only` denies shell permission in print mode while still permitting file
+writes, web search and URL fetching); `kimi`, `copilot` and `grok` support only `access: "full"`.
+Proxenos leaves the provider's MCP configuration in place: the provider's own policy decides
+which MCP tools it can use, and a provider deny rule can block MCP tools.
 
 For example, Claude Code can call `codex` with a `prompt`, then call `codex-reply` with a
 new prompt and the `thread_id` from `reported.thread_id`.
