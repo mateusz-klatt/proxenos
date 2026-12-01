@@ -1,7 +1,7 @@
 # <img src="assets/proxenos.svg" alt="Proxenos icon" width="32" height="32" align="absmiddle" /> Proxenos
 
 Proxenos lets one coding agent consult another. An agent working in Claude Code, Codex CLI,
-Antigravity CLI, Kimi Code, Grok CLI, Cursor Agent or GitHub Copilot CLI hands a task to one of
+Antigravity CLI, Kimi Code, Grok CLI or GitHub Copilot CLI hands a task to one of
 the available providers over MCP and gets the answer back in the same conversation.
 
 In a Greek city, a proxenos was a citizen who looked after the envoys of another city. This one
@@ -10,15 +10,15 @@ looks after other agents.
 ## Development status
 
 **What works:**
-- seven provider adapters, including Cursor Agent with a recorded native start and reply on macOS;
+- six provider adapters.
 - start and reply tools for each, with remembered sessions;
 - background delegations with `await` and `cancel`; a finished result whose body has been evicted reports `expired`, with a tombstone while the tombstone is retained (then `tombstone: null`), and `unknown` is kept for handles the current server process never issued;
 - process-tree supervision with resource accounting;
 - a result envelope with one top-level `failure`;
 - withholding of sign-in material from failure text;
 - `integrate` and `doctor` for Claude Code and Codex CLI;
-- `usage` accepts all seven providers. Codex, Claude, Antigravity, Copilot, and Grok can report
-  subscription windows. Cursor reports the plan tier, and Kimi reports that quota is unavailable.
+- `usage` accepts all six providers. Codex, Claude, Antigravity, Copilot, and Grok can report
+  subscription windows. Kimi reports that quota is unavailable.
 - model and effort hints from an offline catalogue in the tool schemas, with an [optional user overlay](#configure-model-defaults); unlisted models are still accepted.
 
 **Still planned:**
@@ -136,23 +136,16 @@ for `codex.handshake` or `claude-code.handshake` in `checks`. On a successful ha
 
 For a manual MCP registration, configure the client to launch `proxenos mcp --client <client>`
 over standard I/O. The accepted client names are `claude`, `codex`, `antigravity`, `kimi`,
-`grok`, `cursor` and `copilot`.
+`grok` and `copilot`. Running `proxenos mcp --client cursor` exits with status 2 and reports an
+unsupported MCP client on standard error. [Removal decision](docs/adr/006-drop-cursor-after-the-unified-merge.md)
 
 ## Delegate a task
 
 The available providers are Claude Code (`claude`), Codex CLI (`codex`), Antigravity
 (`antigravity`, using `agy`), Kimi Code (`kimi`), GitHub Copilot CLI (`copilot`), Grok Build
-(`grok`) and Cursor Agent (`cursor`, using `cursor-agent`).
+(`grok`).
 Each provider whose CLI is found offers a start tool and a matching `-reply` tool.
-The server omits the client’s own provider. Copilot, Grok and Cursor support only `access: "full"`.
-Cursor receives `--force` to accept workspace trust and request unattended command execution
-subject to Cursor's deny rules. Cursor controls MCP approval and sandboxing.
-
-`cursor-reply` requires settings from a start that Proxenos still remembers. A Cursor session
-started outside Proxenos, or one whose settings are gone from both the session store and cache,
-cannot be continued. Cursor can silently start an empty session under an unknown ID and echo
-that ID back. Even with saved settings, Proxenos cannot tell if Cursor lost the conversation.
-[Cursor fixture notes](tests/fixtures/cursor/README.md)
+The server omits the client’s own provider. Copilot and Grok support only `access: "full"`.
 
 For example, Claude Code can call `codex` with a `prompt`, then call `codex-reply` with a
 new prompt and the `thread_id` returned by Codex.
@@ -186,7 +179,8 @@ separate from private session state. The following file supplies a default for C
 An explicit `model` takes precedence. Restart the MCP server to pick up changes for new
 starts. Replies can reuse the model passed at the original start when their provider
 accepts it. Run `proxenos doctor` to check the file. The CLI decides which models and effort
-levels it accepts. [Architecture D8](docs/architecture.md#d8-data-ships-inside-the-binary-and-can-be-overlaid)
+levels it accepts. Remove any `cursor` row from an existing overlay so it can still load.
+[Architecture D8](docs/architecture.md#d8-data-ships-inside-the-binary-and-can-be-overlaid)
 
 ## Licence
 

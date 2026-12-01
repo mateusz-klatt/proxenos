@@ -1,1 +1,0 @@
-rc=0 secs=7 cwd=<fresh empty dir: resume>

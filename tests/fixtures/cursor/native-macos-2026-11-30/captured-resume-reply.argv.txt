@@ -1,1 +1,0 @@
-cursor-agent --print --output-format json --force --resume=2353f1b4-dfcc-4024-b4f4-c36176d459c6 -- What\ token\ did\ I\ ask\ you\ to\ remember\?\ Reply\ with\ only\ the\ token.\ Do\ not\ call\ tools. 

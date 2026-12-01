@@ -6,31 +6,31 @@ changes it. [ADR 001](adr/001-decisions-by-the-families-that-can-answer.md) says
 taken, and [votes.md](votes.md) records who proposed and who supported each one.
 
 **D13 milestone 2 is in progress.** `proxenos mcp --client <client>` serves the MCP layer of D4.
-Codex, Antigravity, Kimi, Claude Code, GitHub Copilot CLI, Grok Build and Cursor Agent
+Codex, Antigravity, Kimi, Claude Code, GitHub Copilot CLI and Grok Build
 run through the D6 supervisor. They support D17 background delegations (`wait: false`,
 `await`, `cancel`, at most three concurrent delegations), D18 resource accounting and optional
 memory limits, and D19 persisted session settings. The shared `usage` MCP tool (D9) accepts all
-seven providers and reports where their subscription windows can be read. `proxenos
+six providers and reports where their subscription windows can be read. `proxenos
 integrate` (currently `claude-code` and `codex`) and `proxenos doctor` (D10) are implemented.
 Provider tool schemas include offline model and effort hints and support a user catalogue
 overlay (D8, D13). `proxenos catalog refresh` and `expert` (D15) are future work.
-Behavioural tests install the crate’s stub in a private search path. Native Cursor start and reply
-have been recorded on macOS. The full comparison with claude-delegator (beyond the `compare_init`
-initialization benchmark) remains in this milestone. Remaining client integrations, releases
+Behavioural tests install the crate’s stub in a private search path. The full comparison with
+claude-delegator (beyond the `compare_init` initialization benchmark) remains in this
+milestone. Remaining client integrations, releases
 (workflows in D11) and the rollout to the four hosts are later D13 work.
 
 ## 1. Terms
 
 - **Client**: the agent CLI that asks. Claude Code, Codex CLI, Antigravity CLI, Kimi Code, Grok
-  CLI, Cursor Agent and GitHub Copilot CLI are the seven supported.
-- **Provider**: the agent CLI that is asked. The same seven.
+  CLI and GitHub Copilot CLI are the six supported.
+- **Provider**: the agent CLI that is asked. The same six.
 - **Delegation**: one request from a client to a provider, started through an MCP tool and run by
   spawning the provider's CLI once.
 - **Role**: a text that tells the provider how to act in a delegation, such as reviewing code or
   judging a plan.
 
 Proxenos replaces claude-delegator, a Node.js project that did the same job with one MCP server
-process per provider. What that project measured about the seven CLIs is carried over provider by
+process per provider. What that project measured is carried over provider by
 provider, as each is ported, and stays the reason for most of the rules below.
 
 ## 2. Decisions
@@ -39,10 +39,13 @@ provider, as each is ported, and stays the reason for most of the rules below.
 
 `proxenos mcp --client <client>` serves every provider's tools to that client from one process.
 The binary currently implements `--version` (`version`), `mcp --client <client>`, `integrate`
-(currently `claude-code` and `codex`; the remaining five clients belong to D13), and
-`doctor [--json]`. The shared MCP tool `usage` (D9) accepts all seven providers. The embedded
+(currently `claude-code` and `codex`), and
+`doctor [--json]`. The shared MCP tool `usage` (D9) accepts all six providers. The embedded
 catalogue (D8, D13) supplies hints through `tools/list`. CLI subcommands for usage and catalogue
-refresh are future work.
+refresh and automatic integration for the remaining four clients are future work.
+
+`proxenos mcp --client cursor` exits with status 2 and reports an unsupported MCP client
+on standard error. [ADR 006](adr/006-drop-cursor-after-the-unified-merge.md)
 
 - The server leaves out the client's own provider, so no client delegates to itself.
 - It lists a provider only when that provider's CLI is found. A CLI that is found but fails its
@@ -160,7 +163,7 @@ zero-exit version-probe output are decided as single fields):
 - When `reported.failure.kind` is `authentication`, both `reported.failure.message` and top-level
   `failure.message` (when `source` is `"reported"`) become the fixed sentence `"The provider
   reported that it is not signed in."`, any `reset_at` is removed, `reported.content` is omitted
-  (whenever a provider reports `reported.failure` across the seven adapters, including Antigravity
+  (whenever a provider reports `reported.failure` across the six adapters, including Antigravity
   `ERROR` records and `authentication`, it does not populate `reported.content`), the raw stderr
   fallback into `reported.diagnostic` is skipped, and `reported.diagnostic` becomes the unified
   provider-neutral sentence `"The provider CLI is not signed in. Its sign-in output was omitted
@@ -271,10 +274,8 @@ The supervisor keeps the first 4 MiB from each stream and reads up to 4 MiB of t
 final-message file. Output beyond the limit can include a terminal record that the parser cannot
 see. Answers and provider-controlled failure messages longer than 16 KiB have a UTF-8 excerpt and
 an archive path. On a version-probe failure, `observed` includes the executable and exit status,
-and `reported.diagnostic` carries the captured CLI text subject to D2 redaction. When Cursor
-reports a locked macOS login keychain during the probe, the `launch` failure includes a fixed
-explanation that is also shown by `doctor`. This step keeps the eight most recent long answers per
-server, up to 4 MiB apiece, in a separate temporary directory.
+and `reported.diagnostic` carries the captured CLI text subject to D2 redaction. This step keeps the
+eight most recent long answers per server, up to 4 MiB apiece, in a separate temporary directory.
 An orderly exit removes its files where permitted. An abrupt exit or a denied deletion can leave
 them behind. Unix directories use mode 0700 and answer files 0600. Windows inherits the user's
 temporary directory permissions. A caller inside another sandbox may only be able to read the
@@ -290,7 +291,7 @@ seconds, within its call deadline, and stops waiting on cancellation. It uses th
 both snapshots. A stalled filesystem lookup can outlive the caller. The worker remains tracked
 until it finishes or the server reaches D4's shutdown limit.
 
-The same object as MCP structured content is left out until it has been measured on the seven
+The same object as MCP structured content is left out until it has been measured on the six
 clients: sent twice, a long answer could cost its reader twice.
 
 Why: `workspace-write`, the old name for the default, meant full unattended access and said
@@ -373,7 +374,7 @@ answered with a parse error, and a `tools/call` without a name is "method not fo
 
 Not measured: Windows, macOS, and any real client.
 
-### D5. Seven providers, each with the same four seams
+### D5. Six providers, each with the same four seams
 
 The set of providers is closed. Each provider module decides four things and nothing else: its
 tool schemas, the command line it builds, how it reads the CLI's output, and how it tells failure
@@ -390,7 +391,7 @@ have been built against it. Building both in the first milestone was a provision
 alone.
 
 Where providers differ, each one's tests assert its own behaviour through the compiled binary.
-Antigravity's reply must name a model; Cursor's must not. A shared test could assert neither.
+Antigravity's reply must name a model, for example.
 
 For Codex, a completed turn and a final answer are separate evidence. Codex accepts a thread name
 as well as a UUID in the resume position, so Proxenos requires a canonical UUID before dispatch,
@@ -447,9 +448,9 @@ settings, or prevented user and managed settings or permission allow-lists from 
 it—and in the tool schema.
 Self-delegation is stopped by D1 (a client never sees its own provider tools), and recursive
 delegation by the D13 depth guard, as far as the guard's variables reach the nested server: for every provider turn and discovery
-`--version` probe, Proxenos sets `PROXENOS_DEPTH=1` and all seven `CLAUDE_DELEGATOR_*_DEPTH=1`
-variables, strips `CLAUDECODE`, `IRIS_EXECUTION`, and `CODEX_DELEGATOR_CODEX_BIN`
-case-insensitively from those children, and refuses before discovery when any of the eight depth
+`--version` probe, Proxenos sets `PROXENOS_DEPTH=1` and the six supported providers' legacy
+`CLAUDE_DELEGATOR_*_DEPTH=1` variables, strips `CLAUDECODE`, `IRIS_EXECUTION`, and `CODEX_DELEGATOR_CODEX_BIN`
+case-insensitively from those children, and refuses before discovery when any of the seven depth
 variables has a present, non-empty value other than `"0"` (unset, `""`, and `"0"` are treated as
 depth 0 and allowed; any other value, including `"yes"`, `"00"`, whitespace, or non-UTF-8 bytes,
 fails closed as `depth_limit`). A provider with full access can still invoke another CLI directly
@@ -501,7 +502,7 @@ error can establish an authentication failure when that field is absent, blank o
 and a line starts with the exact `agy` sign-in prompt above. When both the JSON error and the sign-in prompt are absent, Proxenos reads other failure kinds
 from standard error. It never classifies agent-authored `response` text, and every Antigravity
 record whose reported status is not `"SUCCESS"` (including `authentication`) or whose `response` is
-empty omits `reported.content` (matching the other six providers' handling of provider-reported
+empty omits `reported.content` (matching the other five providers' handling of provider-reported
 failures; an Antigravity `SUCCESS` record paired with an observed non-zero exit or timeout still
 retains `reported.content`). On a non-zero exit or incomplete turn, captured standard error
 is inspected before truncating up to 2 KiB into `reported.diagnostic` (omitted when the turn
@@ -633,30 +634,7 @@ including servers from `~/.claude.json` and Claude Code plugins. An operator can
 `disabled_mcp_servers` in `~/.grok/config.toml` to reduce the servers Grok starts. Proxenos
 leaves the user's MCP configuration in place and cannot repair the startup race.
 
-For Cursor Agent, Proxenos invokes `cursor-agent --print --output-format json --force`, with
-`--model <model>` on starts that name one and `--resume=<uuid>` on replies. The guidance and
-prompt follow `--` as one argument. Proxenos accepts a single non-empty success result from a
-zero-exit process and requires a canonical session UUID. A reply must return the requested UUID
-before Proxenos accepts its content. The native macOS start and reply returned the same ID and
-the reply recalled a token supplied only at the start. Cursor also returned success when asked
-to resume an unknown UUID, starting an empty session under that ID. Proxenos refuses replies
-without remembered start settings (D19). A matching UUID cannot establish that Cursor retained
-the earlier conversation. The result records this limitation in `not_claimed`.
-
-A signed-out Linux capture establishes the authentication failure shape. The macOS workspace
-trust error and both model rejection captures surface as `abnormal_exit` with a stderr diagnostic
-subject to D2. The unknown-model diagnostic does not establish a general distinction between
-invalid names and unavailable models. The plan exclusion does not establish quota exhaustion.
-
-Cursor offers only `access: full`. Proxenos passes `--force` to accept workspace trust and request
-unattended command execution subject to Cursor's deny rules. Cursor controls MCP approval and
-sandboxing. On macOS, `--force` alone was enough for workspace trust in both Git and non-Git
-directories. The positive control created both requested files. In all four `--mode ask` runs the
-model declined the requested file and shell calls and created neither file. No call reached the
-permission layer in those four runs, so read-only enforcement remains unverified.
-See the [Cursor fixture notes](../tests/fixtures/cursor/README.md).
-
-Across the seven providers, `reported.model`, `reported.usage`, and `reported.session_cost_usd`
+Across the six providers, `reported.model`, `reported.usage`, and `reported.session_cost_usd`
 (omitted on every provider except Claude when present) are populated as follows:
 
 | Provider | `reported.model` | `reported.usage` |
@@ -667,7 +645,6 @@ Across the seven providers, `reported.model`, `reported.usage`, and `reported.se
 | `kimi` | Never set (`null`). (`kimi 2.8.0` emits none in `stream-json`.) | Never set (`null`). (`kimi 2.8.0` emits none in `stream-json`.) |
 | `copilot` | On a completed turn: validated `data.model` from the final main `assistant.message`; otherwise `null`. | On a completed turn: `{"premium_requests": <number>}` when terminal `result.usage.premiumRequests` is a non-negative number; otherwise `null` (no token counters). |
 | `grok` | On a completed turn: sole valid key in `modelUsage` with `modelCalls > 0`; otherwise `null` (also when several models contributed). | On a completed turn, independently of `reported.model`: allowlisted per-invocation `u64` fields from `usage` (`input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`, `reasoning_tokens`, `total_tokens`), or `null` if none match. |
-| `cursor` | Never set (`null`). | Never set for delegation (`null`). The separate `usage` MCP tool reads the subscription tier (D9). |
 
 ### D6. Children are supervised to the end
 
@@ -783,10 +760,9 @@ the next call runs the check again and can succeed once macOS caches the verific
 
 ### D8. Data ships inside the binary and can be overlaid
 
-The binary embeds a model catalogue with [source records](../data/README.md). In `tools/list`,
-schemas with a `model` field include sorted IDs in `examples` and `description` when the
-snapshot has an entry for the provider. Cursor accepts a model only on starts. Descriptions
-also carry the known model and effort pairings for tools that accept effort. The list needs no
+The binary embeds a model catalogue for all six providers with [source records](../data/README.md).
+In `tools/list`, start and reply schemas include sorted model IDs in `examples` and `description`.
+Descriptions also carry the known model and effort pairings for tools that accept effort. The list needs no
 additional CLI invocation or network request. Clients may ignore hints or strip `examples`
 while keeping the descriptions. A client that rejects the annotation may omit the tool.
 Embedded snapshots can age between CLI releases.
@@ -839,7 +815,7 @@ configuration name it.
 ### D9. Usage reads subscription metadata
 
 `usage` reports subscription windows from account reads and CLI commands that were measured
-without a model turn. It accepts one or more distinct names from `codex`, `cursor`, `claude`,
+without a model turn. It accepts one or more distinct names from `codex`, `claude`,
 `antigravity`, `kimi`, `grok`, and `copilot`, including the calling client's provider.
 The result uses the schema-versioned `providers` map and reports each provider's status
 independently. Window percentages are used
@@ -879,13 +855,6 @@ how the CLI will handle `/usage`.
   no two buckets in one report share a label and raw provider strings never reach the client. A
   signed-out profile returned an
   authentication error. [Codex app-server protocol](https://developers.openai.com/codex/app-server/)
-- `cursor-agent about --format json` exposes the subscription tier. Its measured response
-  included no usage windows. The tool returns `plan_only` for a supplied tier and
-  `plan_not_reported` when the tier is null. Documented Cursor tiers map to fixed names, and any
-  unrecognized non-empty tier maps to `other` so raw provider strings never reach the client.
-  Cursor requires standard output to reach EOF before accepting a report: if the launcher prints
-  JSON and exits 0 while a descendant still holds standard output past D6's two-second drain,
-  `usage` fails with `timeout`. It discards email, machine details and request IDs.
 - Claude Code 2.1.333 on macOS ran its built-in `claude -p /usage --output-format json` from an
   empty temporary directory with `--setting-sources '' --strict-mcp-config --no-session-persistence`.
   With the same flags and `TZ=UTC`, it reports UTC reset labels. Proxenos clears `CLAUDECODE` so
@@ -947,19 +916,18 @@ Copilot reports `available` and `routable: true` only with a future reset and a 
 that matches the HTTP date to the second and is no later than the local clock.
 It reports `freshness_unknown` for other readings and `plan_only` when
 only the plan is usable. Same-second reuse without an `Age` header is indistinguishable from
-a fresh response. Unavailable readings for the five added providers and any Copilot
-status other than `available` set `routable: false`. Codex and Cursor retain their existing
-status fields. Cursor's plan has no window to route on, and Codex exposes reset times directly.
+a fresh response. Unavailable readings for Claude, Antigravity, Kimi, Grok and Copilot set
+`routable: false`. Copilot also sets it for other statuses besides `available`. Codex exposes
+reset times directly.
 These statuses describe the evidence for the reading. They do not predict whether the next
 delegation will be accepted or how much quota it will need.
 
 What this cannot do: on Windows, D7 inspects only `.exe`, `.cmd`, and `.bat` entries on `PATH` and
 in install directories, and for `.cmd` or `.bat` shims checks only the batch wrapper's own lines
-(it does not inspect the body of a `.ps1` script that a recognized wrapper forwards to). An
-installation whose `cursor-agent.cmd` contains control flow or unrecognized syntax (such as the
-vendor installer's staged-update hook) is therefore rejected as `unsupported_launcher` without
-running the batch file, and a standalone `cursor-agent.ps1` is not discovered without a recognized
-`.cmd` or `.bat` forwarding wrapper. When `usage` fails with `unsupported_launcher`, it includes a
+(it does not inspect the body of a `.ps1` script that a recognized wrapper forwards to). A
+wrapper with control flow or syntax outside the recognized shapes is refused as
+`unsupported_launcher`. A standalone `.ps1` needs a recognized `.cmd` or `.bat` forwarding
+wrapper to be discovered. When `usage` fails with `unsupported_launcher`, it includes a
 fixed, path-free `hint` advising the caller to point `PATH` at a native executable's directory
 ahead of the shim (if one exists) or set `PROXENOS_NODE_BIN` for a JavaScript launcher.
 The CLI captures establish behavior for the versions measured. A CLI upgrade can change its built-in
@@ -1453,12 +1421,12 @@ The order of work:
    result of D2; background delegations (D17) and accounting (D18); remembered settings (D19);
    the Codex and Antigravity providers; the Claude Code registration. All of it through the
    compiled binary against stub CLIs, at full coverage on three platforms.
-2. The other five providers, and the comparison with claude-delegator.
+2. The other four providers, and the comparison with claude-delegator.
 3. `usage` and the catalogue. The embedded catalogue and user overlay supply provider schema
    hints, optional user defaults and diagnostics. The staging of embedded roles with persisted replies is
    proposed pending owner acceptance under [ADR 001](adr/001-decisions-by-the-families-that-can-answer.md).
    Catalogue refresh follows once no-cost CLI discovery has been measured.
-4. Registration for the other six clients, and `doctor`.
+4. Registration for the other five clients, and `doctor`.
 5. Releases.
 6. The four hosts, one at a time.
 
@@ -1467,7 +1435,8 @@ reviewers of vote 4 wanted the contract tested before the remaining providers ar
 added that otherwise every provider would be written twice.
 
 While both projects run on one host, Proxenos reads and sets claude-delegator's delegation-depth
-variables as well as its own, so that a chain passing through both still stops. For the same
+variables for the six supported providers as well as its own, so that a chain passing through both
+can stop when one of those markers reaches the nested server. For the same
 migration compatibility, Antigravity's conversation-store lookup falls back to
 `CLAUDE_DELEGATOR_AGY_CONVERSATIONS_DIR` when `PROXENOS_AGY_CONVERSATIONS_DIR` is unset or blank
 (D5).
@@ -1577,7 +1546,7 @@ the caller misses the handle response.
 If a client times out a `wait: true` start or reply, the caller has no handle for that
 delegation. A caller whose `await` times out keeps its handles. Kimi Code documents a
 default of 60 seconds, as Kimi pointed out in vote 6. What becomes of the delegation depends on
-whether the client also sends a cancellation, which has not been measured for any of the seven
+whether the client also sends a cancellation, which has not been measured for any of the six
 (section 5). Not decided: what to do about it. Kimi's proposals were a handle before a bounded
 wait, or a larger limit for the server, set in the client's registration (D10).
 
@@ -1637,12 +1606,8 @@ model. Proxenos never guesses a model.
 
 The settings of a session are kept in a file in the user's state directory, without secrets, for a
 limited time (7 days in milestone 1 step 4). When a session is not found there or has expired,
-Proxenos asks for the settings and supplies no defaults of its own for providers that accept
-explicit settings in this case. It cannot check that the settings a caller then gives match the
-forgotten start. For Cursor, a missing start is an `invalid_request` before CLI launch, including
-when the caller supplies settings. Sessions started outside Proxenos or whose settings are gone
-from both the cache and session store cannot be continued through Proxenos. Cursor can silently
-create an empty session under an unknown ID. See [ADR 005](adr/005-cursor-replies-require-remembered-starts.md).
+Proxenos asks for the settings and supplies no defaults of its own. It cannot check that
+the settings a caller then gives match the forgotten start.
 A reply may change the mode where the CLI accepts it. Codex and Claude keep the start's developer
 instructions, including its mode, for the session. Proxenos refuses a change before dispatch.
 
@@ -1776,7 +1741,7 @@ scope of Iris claims.
   other CLIs remain to be measured (issue #46).
 - If the user's MCP configuration includes Proxenos or another delegator, a delegated agent can
   delegate further. The depth guard (D5, D13) refuses a nested Proxenos call only when
-  one of its eight markers (`PROXENOS_DEPTH` or a `CLAUDE_DELEGATOR_*_DEPTH` variable, set to any
+  one of its seven markers (`PROXENOS_DEPTH` or a supported `CLAUDE_DELEGATOR_*_DEPTH` variable, set to any
   non-empty value other than `"0"`) reaches that nested server. A CLI does not necessarily pass its environment on
   to the MCP servers it starts. Codex 0.172.0, for one, leaves these variables out of a stdio MCP
   server's environment by default, and `proxenos integrate codex` registers only the command and
@@ -1806,9 +1771,9 @@ scope of Iris claims.
   is set. The registration that `proxenos integrate codex` writes today lists none, so a Proxenos
   nested under Codex does not see the markers (section 4). Listing them in that registration should
   close the gap; this has not been verified end to end.
-- How Grok and Cursor treat a Claude Code plugin they load by themselves, and whether that offers
-  them their own provider.
-- How the seven clients run several tool calls from one message, and how long each lets one call
+- How Grok treats a Claude Code plugin it loads by itself, and whether that offers it its own
+  provider.
+- How the six clients run several tool calls from one message, and how long each lets one call
   last. Three of them described their own CLI, two in vote 3 and one in vote 6, from source and
   documentation: one lets calls overlap only when a tool declares itself read-only or the
   registration opts in, one runs them in parallel, and the documentation of the third does not

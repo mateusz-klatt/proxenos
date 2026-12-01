@@ -179,13 +179,13 @@ fn overlay_replaces_whole_rows_and_defaults_only_new_starts_after_restart() {
 }
 
 #[test]
-fn invalid_overlay_warns_once_and_leaves_the_whole_embedded_snapshot_available() {
+fn an_overlay_with_cursor_warns_once_and_uses_the_embedded_snapshot() {
     let fleet = Fleet::new(&["codex"]);
     write_overlay(
         &fleet,
         json!({"schema_version":1,"providers":[
             {"id":"codex","default_model":"discard-this","models":[{"id":"discard-this"}]},
-            {"id":"not-a-provider"}
+            {"id":"cursor"}
         ]}),
     );
     fleet.script("codex", json!([codex_turn(1)]));
@@ -297,15 +297,7 @@ fn catalogue_read_is_lazy_shared_and_independent_of_waiter_cancellation_or_deadl
 
 #[test]
 fn a_full_overlay_truncates_whole_sorted_entries_and_keeps_listings_below_the_doctor_limit() {
-    let fleet = Fleet::new(&[
-        "agy",
-        "claude",
-        "codex",
-        "copilot",
-        "cursor-agent",
-        "grok",
-        "kimi",
-    ]);
+    let fleet = Fleet::new(&["agy", "claude", "codex", "copilot", "grok", "kimi"]);
     let seed: Value = serde_json::from_str(SEED).unwrap();
     let long_ids: Vec<_> = (0..32)
         .map(|i| format!("{i:02}-{}", "é".repeat(118)))
@@ -331,36 +323,16 @@ fn a_full_overlay_truncates_whole_sorted_entries_and_keeps_listings_below_the_do
     assert!(overlay.to_string().len() <= 64 * 1024);
     write_overlay(&fleet, overlay);
 
-    for client in [
-        "antigravity",
-        "claude",
-        "codex",
-        "copilot",
-        "cursor",
-        "grok",
-        "kimi",
-    ] {
+    for client in ["antigravity", "claude", "codex", "copilot", "grok", "kimi"] {
         let mut server = fleet.server(client);
         let list = listing(&mut server);
         assert!(list.to_string().len() < 1 << 20);
-        for provider in [
-            "antigravity",
-            "claude",
-            "codex",
-            "copilot",
-            "cursor",
-            "grok",
-            "kimi",
-        ] {
+        for provider in ["antigravity", "claude", "codex", "copilot", "grok", "kimi"] {
             if provider == client {
                 continue;
             }
             for name in [provider.to_owned(), format!("{provider}-reply")] {
                 let schema = properties(&list, &name);
-                if name == "cursor-reply" {
-                    assert!(schema.get("model").is_none());
-                    continue;
-                }
                 let description = schema["model"]["description"].as_str().unwrap();
                 let added = if provider == "antigravity" && name.ends_with("-reply") {
                     let without_note = description.split_once("Example model IDs").unwrap().1;

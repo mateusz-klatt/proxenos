@@ -31,7 +31,7 @@ fn expand(shim: &Path, search: &[PathBuf]) -> Result<Executable, Failure> {
         Failure::new(
             FailureKind::UnsupportedLauncher,
             format!(
-                "Cannot follow batch launcher {}. Proxenos checks only the batch wrapper's shape and rejects .cmd or .bat wrappers whose own lines use control flow or unrecognized syntax (such as vendor installers with staged-update hooks like cursor-agent.cmd); it does not inspect the body of a .ps1 script that a recognized wrapper forwards to. If a native .exe exists for that CLI, point PATH at its directory ahead of the shim.",
+                "Cannot follow batch launcher {}. Proxenos checks only the batch wrapper's shape and rejects .cmd or .bat wrappers whose own lines use control flow or unrecognized syntax. It does not inspect the body of a .ps1 script that a recognized wrapper forwards to. If a native .exe exists for that CLI, point PATH at its directory ahead of the shim.",
                 shim.display()
             ),
         )

@@ -8,8 +8,6 @@ use super::{CommandLine, Failure, Provider, Report, Turn, is_canonical_uuid};
 use crate::envelope::FailureKind;
 use crate::supervise::Finished;
 
-const SETTINGS: &[&str] = &["model", "cwd", "access", "mode", "instructions", "effort"];
-
 pub(crate) const SPEC: Provider = Provider {
     name: "codex",
     cli: "codex",
@@ -22,8 +20,6 @@ pub(crate) const SPEC: Provider = Provider {
     ],
     delegation_env: &[],
     efforts: &["low", "medium", "high", "xhigh", "max", "ultra"],
-    start_settings: SETTINGS,
-    reply_settings: SETTINGS,
     access: &[
         (
             "full",
@@ -36,7 +32,6 @@ pub(crate) const SPEC: Provider = Provider {
     ],
     fixed_instructions: true,
     reply_model: false,
-    missing_reply_session: None,
     not_claimed: &[],
     read_only_not_claimed: &[],
     empty_stdout_timeout_hint: None,

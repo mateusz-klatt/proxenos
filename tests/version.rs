@@ -54,6 +54,27 @@ fn anything_else_is_a_usage_error_and_leaves_stdout_empty() {
 }
 
 #[test]
+fn cursor_is_refused_as_an_unsupported_mcp_client() {
+    let _alone = alone();
+    let output = proxenos()
+        .args(["mcp", "--client", "cursor"])
+        .output()
+        .expect("the binary runs");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("proxenos: unsupported MCP client \"cursor\"\n"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("--client <claude|codex|antigravity|kimi|grok|copilot>"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_version_that_cannot_be_written_is_a_failure() {
     let _alone = alone();
     // Nobody reads this pipe, so the write to it fails.

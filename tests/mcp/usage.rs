@@ -17,6 +17,9 @@ mod grok;
 #[path = "usage_grok_report.rs"]
 mod grok_report;
 
+// Synthetic GitHub CLI account response with a plan and no quota snapshot.
+const COPILOT_PLAN: &str = "HTTP/2 200 OK\n\n{\"copilot_plan\":\"individual\"}";
+
 fn usage(server: &mut Server, args: Value) -> Value {
     let frame = server.call(7, "usage", args);
     assert_ne!(frame["result"]["isError"], true, "{frame}");
@@ -63,7 +66,7 @@ fn synthetic_rpc(result: Value) -> Value {
 
 #[test]
 fn shared_usage_reports_selected_windows_and_plan_without_private_fields() {
-    let fleet = Fleet::new(&["codex", "cursor-agent"]);
+    let fleet = Fleet::new(&["codex"]);
     // Synthetic Codex GetAccountRateLimitsResponse payload.
     let snapshot = json!({
         "rateLimits":{"limitId":"codex","planType":"plus","primary":{"usedPercent":99}},
@@ -79,12 +82,6 @@ fn shared_usage_reports_selected_windows_and_plan_without_private_fields() {
         "codex",
         json!([synthetic_rpc(result.clone()), synthetic_rpc(result)]),
     );
-    // Synthetic Cursor `about --format json` payload.
-    let about = json!({"subscriptionTier":"Pro Plus","userEmail":"private@example.invalid","lastRequestId":"private-request"});
-    fleet.script(
-        "cursor-agent",
-        json!([{"stdout":about.to_string()},{"stdout":about.to_string()}]),
-    );
     let mut server = fleet.server("codex");
     let listing = server.request(1, "tools/list", json!({}));
     let tool = listing["result"]["tools"]
@@ -95,25 +92,17 @@ fn shared_usage_reports_selected_windows_and_plan_without_private_fields() {
         .unwrap();
     assert_eq!(
         tool["inputSchema"]["properties"]["providers"]["items"]["enum"],
-        json!([
-            "codex",
-            "cursor",
-            "claude",
-            "antigravity",
-            "kimi",
-            "grok",
-            "copilot"
-        ])
+        json!(["codex", "claude", "antigravity", "kimi", "grok", "copilot"])
     );
     assert_eq!(
         tool["inputSchema"]["properties"]["providers"]["maxItems"],
-        7
+        6
     );
     let expected_windows = json!([
         {"bucket":"codex","period":"primary","used_percent":25,"duration_minutes":300,"resets_at_unix_seconds":1700000000},
         {"bucket":"codex_bengalfox","period":"secondary","used_percent":62,"duration_minutes":null,"resets_at_unix_seconds":null}
     ]);
-    let summary = usage(&mut server, json!({"providers":["codex","cursor"]}));
+    let summary = usage(&mut server, json!({"providers":["codex"]}));
     assert_eq!(
         summary,
         json!({
@@ -124,17 +113,12 @@ fn shared_usage_reports_selected_windows_and_plan_without_private_fields() {
                 "ordinary_usage_allowed":false,
                 "rate_limit_reached_type":null,
                 "spend_control_reached":null
-            },
-            "cursor":{"status":"plan_only","plan":"Pro Plus","windows":null}
+            }
         })
     );
-    let full = usage(
-        &mut server,
-        json!({"providers":["cursor","codex"],"full":true}),
-    );
+    let full = usage(&mut server, json!({"providers":["codex"],"full":true}));
     let mut expected = summary;
     expected["codex"]["model_prices"] = Value::Null;
-    expected["cursor"]["model_prices"] = Value::Null;
     assert_eq!(full, expected);
     let requests = std::fs::read_to_string(fleet.root.join("codex.rpc.jsonl")).unwrap();
     let frames: Vec<Value> = requests
@@ -160,23 +144,32 @@ fn shared_usage_reports_selected_windows_and_plan_without_private_fields() {
         args,
         [
             json!(["app-server", "--listen", "stdio://"]),
-            json!(["about", "--format", "json"]),
-            json!(["about", "--format", "json"]),
             json!(["app-server", "--listen", "stdio://"]),
         ]
     );
 }
 
 #[test]
-fn malformed_requests_do_not_launch_a_cli_and_missing_sources_stay_independent() {
+fn usage_refuses_cursor_as_an_invalid_request() {
     let fleet = Fleet::new(&["cursor-agent"]);
-    let mut server = fleet.server("cursor");
+    let mut server = fleet.server("codex");
+    let frame = server.call(1, "usage", json!({"providers":["cursor"]}));
+    assert_eq!(frame["result"]["isError"], true, "{frame}");
+    let error: Value = serde_json::from_str(text(&frame)).unwrap();
+    assert_eq!(error["failure"]["kind"], "invalid_request", "{frame}");
+    assert!(fleet.records().is_empty());
+}
+
+#[test]
+fn malformed_requests_do_not_launch_a_cli_and_missing_sources_stay_independent() {
+    let fleet = Fleet::new(&["gh"]);
+    let mut server = fleet.server("copilot");
     for args in [
         json!({}),
         json!({"providers":[]}),
-        json!({"providers":["cursor","cursor"]}),
+        json!({"providers":["copilot","copilot"]}),
         json!({"providers":["unknown"]}),
-        json!({"providers":["cursor"],"full":"yes"}),
+        json!({"providers":["copilot"],"full":"yes"}),
         json!({"providers":["codex"],"view":true}),
     ] {
         let frame = server.call(7, "usage", args);
@@ -185,30 +178,25 @@ fn malformed_requests_do_not_launch_a_cli_and_missing_sources_stay_independent()
         assert_eq!(err["failure"]["kind"], "invalid_request");
     }
     assert!(fleet.records().is_empty());
-    // Synthetic Cursor response with null subscriptionTier.
-    fleet.script(
-        "cursor-agent",
-        json!([{"stdout":"{\"subscriptionTier\":null}"}]),
-    );
+    fleet.script("gh", json!([{"stdout":COPILOT_PLAN}]));
     assert_eq!(
-        usage(&mut server, json!({"providers":["codex","cursor"]})),
+        usage(&mut server, json!({"providers":["codex","copilot"]})),
         json!({
             "codex":{"status":"unavailable","reason":"not_found"},
-            "cursor":{"status":"unavailable","reason":"plan_not_reported"}
+            "copilot":{
+                "status":"plan_only","source":"github_account_get","routable":false,
+                "plan":"individual","windows":null
+            }
         })
     );
 }
 
 #[test]
 fn all_providers_share_one_envelope_and_only_verified_commands_run() {
-    let fleet = measured_usage_fleet(&["cursor-agent", "claude", "agy", "gh", "grok", "kimi"]);
+    let fleet = measured_usage_fleet(&["claude", "agy", "gh", "grok", "kimi"]);
     for cli in ["claude", "agy", "gh"] {
         fleet.script(cli, json!([{"code":1,"stderr":"private@example.invalid"}]));
     }
-    fleet.script(
-        "cursor-agent",
-        json!([{"stdout":r#"{"subscriptionTier":"Pro"}"#}]),
-    );
     fleet.script(
         "grok",
         json!([grok::billing_step(include_str!(
@@ -224,13 +212,12 @@ fn all_providers_share_one_envelope_and_only_verified_commands_run() {
     server.initialize("2025-11-25");
     let reports = usage(
         &mut server,
-        json!({"providers":["codex","cursor","claude","antigravity","kimi","grok","copilot"],"full":true}),
+        json!({"providers":["codex","claude","antigravity","kimi","grok","copilot"],"full":true}),
     );
     assert_eq!(
         reports,
         json!({
             "codex":{"status":"unavailable","reason":"not_found"},
-            "cursor":{"status":"plan_only","plan":"Pro","windows":null,"model_prices":null},
             "claude":{"status":"unavailable","reason":"unavailable","routable":false},
             "antigravity":{"status":"unavailable","reason":"unavailable","routable":false},
             "kimi":{"status":"unavailable","reason":"no_headless_quota_command","routable":false},
@@ -243,11 +230,9 @@ fn all_providers_share_one_envelope_and_only_verified_commands_run() {
     );
 
     let records = fleet.records();
-    let [cursor, claude_probe, claude, agy_probe, agy, grok, gh] = records.as_slice() else {
-        panic!("Expected the five usage commands and two version probes: {records:?}");
+    let [claude_probe, claude, agy_probe, agy, grok, gh] = records.as_slice() else {
+        panic!("Expected the four usage commands and two version probes: {records:?}");
     };
-    assert_eq!(cursor["cli"], "cursor-agent");
-    assert_eq!(cursor["args"], json!(["about", "--format", "json"]));
     for (record, cli) in [(claude_probe, "claude"), (agy_probe, "agy")] {
         assert_eq!(record["cli"], cli);
         assert_eq!(record["args"], json!(["--version"]));
@@ -359,7 +344,7 @@ fn local_usage_checks_the_version_before_passing_the_slash_command() {
 #[test]
 fn an_unavailable_scratch_directory_prevents_the_local_slash_commands() {
     let fleet = Fleet::new(&["claude", "agy"]);
-    let mut command = fleet.command("cursor");
+    let mut command = fleet.command("codex");
     for key in ["TEMP", "TMPDIR", "TMP"] {
         command.env(key, fleet.root.join("missing"));
     }
@@ -376,55 +361,31 @@ fn an_unavailable_scratch_directory_prevents_the_local_slash_commands() {
 }
 
 #[test]
-fn cursor_refuses_incomplete_nonzero_and_malformed_account_output() {
-    let fleet = Fleet::new(&["cursor-agent"]);
-    // Synthetic Cursor responses exercising parse, empty-tier, capture-limit and exit-status errors.
-    let prefix = r#"{"subscriptionTier":"Pro"}"#;
+fn copilot_usage_refuses_oversized_and_nonzero_account_output() {
+    let fleet = Fleet::new(&["gh"]);
     fleet.script(
-        "cursor-agent",
+        "gh",
         json!([
-            {"stdout":"not JSON"},
-            {"stdout":"{}"},
-            {"stdout":r#"{"subscriptionTier":""}"#},
-            {"stdout":r#"{"subscriptionTier":123}"#},
-            {"stdout":format!("{prefix}{}\n{{}}"," ".repeat(256<<10))},
-            {"code":1,"stdout":prefix,"stderr":"private-account"}
+            {"stdout":format!("{COPILOT_PLAN}{}"," ".repeat(256<<10))},
+            {"code":1,"stdout":COPILOT_PLAN,"stderr":"private-account"}
         ]),
     );
     let mut server = fleet.server("codex");
-    for reason in [
-        "invalid_report",
-        "invalid_report",
-        "invalid_report",
-        "invalid_report",
-        "capture",
-        "unavailable",
-    ] {
+    for reason in ["capture", "unavailable"] {
         assert_eq!(
-            usage(&mut server, json!({"providers":["cursor"]})),
-            json!({"cursor":{"status":"unavailable","reason":reason}})
+            usage(&mut server, json!({"providers":["copilot"]})),
+            json!({"copilot":{"status":"unavailable","reason":reason,"routable":false}})
         );
     }
 }
 
 #[test]
 fn uuid_and_token_shaped_labels_never_reach_the_client() {
-    let fleet = Fleet::new(&["codex", "cursor-agent"]);
+    let fleet = Fleet::new(&["codex"]);
     let uuid_label = "550e8400-e29b-41d4-a716-446655440000";
     let token_label = "tok_live_secret_9f8e7d6c";
-    let email_label = "user@example.invalid";
     let single_token = "bearer-secret-single-bucket";
 
-    // Synthetic Cursor responses: documented aliases plus UUID, token and email strings.
-    fleet.script(
-        "cursor-agent",
-        json!([
-            {"stdout":json!({"subscriptionTier":"Pro+"}).to_string()},
-            {"stdout":json!({"subscriptionTier":uuid_label}).to_string()},
-            {"stdout":json!({"subscriptionTier":token_label}).to_string()},
-            {"stdout":json!({"subscriptionTier":email_label}).to_string()},
-        ]),
-    );
     // Synthetic Codex responses: documented names alongside single, empty and multiple unknown buckets/plans.
     fleet.script(
         "codex",
@@ -451,19 +412,6 @@ fn uuid_and_token_shaped_labels_never_reach_the_client() {
         ]),
     );
     let mut server = fleet.server("codex");
-    for expected_plan in ["Pro Plus", "other", "other", "other"] {
-        let frame = server.call(7, "usage", json!({"providers":["cursor"]}));
-        let raw = text(&frame);
-        for forbidden in [uuid_label, token_label, email_label] {
-            assert!(!raw.contains(forbidden), "leaked label {forbidden}: {raw}");
-        }
-        let body: Value = serde_json::from_str(raw).unwrap();
-        assert_eq!(
-            body["providers"]["cursor"],
-            json!({"status":"plan_only","plan":expected_plan,"windows":null})
-        );
-    }
-
     let first_frame = server.call(8, "usage", json!({"providers":["codex"]}));
     let first_raw = text(&first_frame);
     for forbidden in [uuid_label, token_label] {
@@ -553,7 +501,7 @@ fn colliding_near_duplicate_codex_buckets_get_distinct_labels_and_separate_limit
             }
         }}))]),
     );
-    let mut server = fleet.server("cursor");
+    let mut server = fleet.server("claude");
     let frame = server.call(7, "usage", json!({"providers":["codex"]}));
     let raw = text(&frame);
     for forbidden in [near_case, near_hyphen] {
@@ -615,7 +563,7 @@ fn codex_preserves_explicit_limit_and_permission_signals_without_windows() {
             }}))
         ]),
     );
-    let mut server = fleet.server("cursor");
+    let mut server = fleet.server("claude");
 
     let empty = usage(&mut server, json!({"providers":["codex"]}));
     assert_eq!(
@@ -788,7 +736,7 @@ fn codex_requires_a_matching_rpc_response_and_keeps_account_errors_private() {
             {"stderr":"x".repeat((256<<10)+1),"sleep_ms":1000}, nonzero, tail
         ]),
     );
-    let mut server = fleet.server("cursor");
+    let mut server = fleet.server("claude");
     for (i, reason) in [
         "authentication",
         "unavailable",
@@ -823,7 +771,7 @@ fn a_reported_account_error_allows_the_app_server_to_exit_normally() {
     step["hold_file"] = json!(lock);
     step["wait_for"] = json!(release);
     fleet.script("codex", json!([step]));
-    let mut server = fleet.server("cursor");
+    let mut server = fleet.server("claude");
     server.start_call(14, "usage", json!({"providers":["codex"]}));
     let until = Instant::now() + WAIT;
     while !lock.with_extension("ready").exists() {
@@ -855,8 +803,8 @@ fn a_reported_account_error_allows_the_app_server_to_exit_normally() {
 #[test]
 fn a_closed_connection_stops_each_running_account_read() {
     for (source, cli, next) in [
-        ("codex", "codex", "cursor"),
-        ("cursor", "cursor-agent", "codex"),
+        ("codex", "codex", "copilot"),
+        ("copilot", "gh", "codex"),
         ("antigravity", "agy", "codex"),
         ("grok", "grok", "codex"),
     ] {
@@ -899,11 +847,11 @@ fn a_closed_connection_stops_each_running_account_read() {
 fn a_timeout_releases_the_process_for_each_account_source() {
     let sources = [
         (20, "codex", "codex"),
-        (21, "cursor", "cursor-agent"),
+        (21, "copilot", "gh"),
         (22, "grok", "grok"),
     ];
     let fleet = Fleet::new(&sources.map(|(_, _, cli)| cli));
-    let mut server = fleet.server("cursor");
+    let mut server = fleet.server("claude");
     for (id, source, cli) in sources {
         let lock = fleet.root.join(format!("{source}.lock"));
         fleet.script(cli, json!([{"hold_file":lock,"sleep_ms":60_000}]));
@@ -939,7 +887,7 @@ fn a_timeout_releases_the_process_for_each_account_source() {
 
 #[test]
 fn an_exited_account_reader_cannot_leave_its_output_pipes_with_a_descendant() {
-    let fleet = Fleet::new(&["codex", "cursor-agent"]);
+    let fleet = Fleet::new(&["codex", "gh"]);
     let mut server = fleet.server("codex");
     for (id, source, cli, mut step) in [
         (
@@ -949,13 +897,7 @@ fn an_exited_account_reader_cannot_leave_its_output_pipes_with_a_descendant() {
             // Synthetic Codex payload while a descendant holds the output pipes.
             synthetic_rpc(json!({"id":2,"result":{"rateLimits":{}}})),
         ),
-        (
-            14,
-            "cursor",
-            "cursor-agent",
-            // Synthetic Cursor JSON payload printed before exiting 0 while a descendant holds stdout.
-            json!({"stdout":r#"{"subscriptionTier":"Pro"}"#}),
-        ),
+        (14, "copilot", "gh", json!({"stdout":COPILOT_PLAN})),
     ] {
         let lock = fleet.root.join(format!("{source}-descendant"));
         let release = fleet.root.join(format!("{source}-release-leader"));
@@ -979,10 +921,12 @@ fn an_exited_account_reader_cannot_leave_its_output_pipes_with_a_descendant() {
         std::fs::write(release, []).unwrap();
         let started = Instant::now();
         let report: Value = serde_json::from_str(text(&server.response(id))).unwrap();
-        assert_eq!(
-            report["providers"][source],
+        let expected = if source == "copilot" {
+            json!({"status":"unavailable","reason":"timeout","routable":false})
+        } else {
             json!({"status":"unavailable","reason":"timeout"})
-        );
+        };
+        assert_eq!(report["providers"][source], expected);
         assert!(started.elapsed() >= Duration::from_millis(1900));
         let until = Instant::now() + WAIT;
         loop {
@@ -1004,7 +948,7 @@ fn an_exited_account_reader_cannot_leave_its_output_pipes_with_a_descendant() {
 #[test]
 fn an_unlaunchable_account_cli_does_not_disclose_os_diagnostics() {
     let fleet = Fleet::new(&[]);
-    let mut server = fleet.server("cursor");
+    let mut server = fleet.server("claude");
     for (source, cli, step) in [
         (
             "codex",
@@ -1012,12 +956,7 @@ fn an_unlaunchable_account_cli_does_not_disclose_os_diagnostics() {
             // Synthetic Codex payload (never reached on an unlaunchable image).
             synthetic_rpc(json!({"id":2,"result":{"rateLimits":{}}})),
         ),
-        (
-            "cursor",
-            "cursor-agent",
-            // Synthetic Cursor payload (never reached on an unlaunchable image).
-            json!({"stdout":r#"{"subscriptionTier":"Pro"}"#}),
-        ),
+        ("copilot", "gh", json!({"stdout":COPILOT_PLAN})),
     ] {
         fleet.script(cli, json!([step]));
         let path = fleet
@@ -1041,10 +980,12 @@ fn an_unlaunchable_account_cli_does_not_disclose_os_diagnostics() {
         };
         assert!(path.is_file(), "CLI discovery should see the private copy");
         let reports = usage(&mut server, json!({"providers":[source]}));
-        assert_eq!(
-            reports[source],
+        let expected = if source == "copilot" {
+            json!({"status":"unavailable","reason":"unavailable","routable":false})
+        } else {
             json!({"status":"unavailable","reason":"unavailable"})
-        );
+        };
+        assert_eq!(reports[source], expected);
         assert!(
             fleet.records().is_empty(),
             "a locked or non-executable CLI started"
@@ -1055,21 +996,21 @@ fn an_unlaunchable_account_cli_does_not_disclose_os_diagnostics() {
 
 #[cfg(windows)]
 #[test]
-fn windows_unsupported_cursor_launcher_includes_path_free_hint() {
+fn windows_unsupported_github_cli_launcher_includes_path_free_hint() {
     let fleet = Fleet::new(&[]);
     let bin = fleet.root.join("bin");
     std::fs::write(
-        bin.join("cursor-agent.cmd"),
-        "@echo off\r\nif exist \"%~dp0versions\\promote-staged.cmd\" call \"%~dp0versions\\promote-staged.cmd\"\r\n",
+        bin.join("gh.cmd"),
+        "@echo off\r\nif exist \"%~dp0gh.exe\" \"%~dp0gh.exe\" %*\r\n",
     )
     .unwrap();
     let mut server = fleet.server("codex");
-    let report = usage(&mut server, json!({"providers":["cursor"]}));
-    let cursor = &report["cursor"];
-    assert_eq!(cursor["status"], "unavailable");
-    assert_eq!(cursor["reason"], "unsupported_launcher");
-    let hint = cursor["hint"].as_str().expect("fixed hint");
-    assert!(hint.contains("PATH"), "{cursor}");
+    let report = usage(&mut server, json!({"providers":["copilot"]}));
+    let copilot = &report["copilot"];
+    assert_eq!(copilot["status"], "unavailable");
+    assert_eq!(copilot["reason"], "unsupported_launcher");
+    let hint = copilot["hint"].as_str().expect("fixed hint");
+    assert!(hint.contains("PATH"), "{copilot}");
     let root = fleet.root.to_string_lossy();
     assert!(!hint.contains(root.as_ref()), "leaked root path: {hint}");
     assert!(

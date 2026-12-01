@@ -1,1 +1,0 @@
-{"type":"result","subtype":"success","is_error":false,"duration_ms":2009,"duration_api_ms":2009,"result":"37353ff6","session_id":"2353f1b4-dfcc-4024-b4f4-c36176d459c6","request_id":"69fd7719-e199-4034-b3fa-d5c068c7c001","usage":{"inputTokens":137,"outputTokens":31,"cacheReadTokens":14976,"cacheWriteTokens":0,"reasoningTokens":27}}

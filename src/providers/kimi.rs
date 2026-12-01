@@ -8,7 +8,6 @@ use super::{CommandLine, Failure, Provider, Report, Turn};
 use crate::envelope::FailureKind;
 use crate::supervise::Finished;
 
-const SETTINGS: &[&str] = &["model", "cwd", "access", "mode", "instructions"];
 const MAX_SESSION_ID_LEN: usize = 128;
 
 pub(super) const SPEC: Provider = Provider {
@@ -20,8 +19,6 @@ pub(super) const SPEC: Provider = Provider {
     install_dirs: &[("USERPROFILE", ".kimi-code/bin")],
     delegation_env: &[],
     efforts: &[],
-    start_settings: SETTINGS,
-    reply_settings: SETTINGS,
     access: &[(
         "full",
         "Kimi print mode has no permission tier (it rejects --plan, --yolo and --auto with -p) and runs tools unattended; read-only is unsupported. Kimi auto-loads AGENTS.md from the working directory with no disable switch.",
@@ -32,7 +29,6 @@ pub(super) const SPEC: Provider = Provider {
     read_only_not_claimed: &[],
     fixed_instructions: false,
     reply_model: false,
-    missing_reply_session: None,
     empty_stdout_timeout_hint: None,
     interrupted_start_notes: None,
     interrupted_reply_notes: None,

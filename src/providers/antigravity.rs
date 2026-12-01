@@ -9,8 +9,6 @@ use super::{CommandLine, Failure, Provider, Report, Turn, is_valid_model};
 use crate::envelope::FailureKind;
 use crate::supervise::Finished;
 
-const SETTINGS: &[&str] = &["model", "cwd", "access", "mode", "instructions"];
-
 pub(super) const SPEC: Provider = Provider {
     name: "antigravity",
     cli: "agy",
@@ -20,8 +18,6 @@ pub(super) const SPEC: Provider = Provider {
     install_dirs: &[("LOCALAPPDATA", "agy/bin")],
     delegation_env: &[],
     efforts: &[],
-    start_settings: SETTINGS,
-    reply_settings: SETTINGS,
     access: &[
         (
             "full",
@@ -34,7 +30,6 @@ pub(super) const SPEC: Provider = Provider {
     ],
     fixed_instructions: false,
     reply_model: true,
-    missing_reply_session: None,
     not_claimed: &[],
     read_only_not_claimed: &[],
     empty_stdout_timeout_hint: None,
