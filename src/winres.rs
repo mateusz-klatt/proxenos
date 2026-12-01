@@ -910,7 +910,7 @@ mod tests {
 
     #[test]
     fn build_version_info_encodes_fixed_info_and_utf16_strings() {
-        let release = build_version_info(&sample_version_info("0.1.0")).expect("release version");
+        let release = build_version_info(&sample_version_info("1.2.3")).expect("release version");
         assert_eq!(read_u16(&release, 0) as usize, release.len());
         assert_eq!(read_u16(&release, 2), 52);
         let pre = build_version_info(&sample_version_info("0.2.0-rc.1")).expect("prerelease");
@@ -925,6 +925,16 @@ mod tests {
             .windows(4)
             .position(|w| w == VS_FFI_SIGNATURE.to_le_bytes())
             .expect("VS_FIXEDFILEINFO signature");
+        for (name, offset) in [("FileVersion", 8), ("ProductVersion", 16)] {
+            assert_eq!(
+                [
+                    read_u32(&release, rel_sig + offset),
+                    read_u32(&release, rel_sig + offset + 4),
+                ],
+                [0x0001_0002, 0x0003_0000],
+                "{name} encodes 1.2.3.0"
+            );
+        }
         assert_eq!(read_u32(&release, rel_sig + 28), 0);
 
         let mut needle = Vec::new();
@@ -1022,7 +1032,14 @@ mod tests {
             );
             for (type_id, type_next) in types {
                 assert_ne!(type_next & DIR_FLAG, 0);
-                for (item_id, item_next) in dir_entries((type_next & !DIR_FLAG) as usize) {
+                let items = dir_entries((type_next & !DIR_FLAG) as usize);
+                if type_id == u32::from(RT_ICON) {
+                    assert!(
+                        items.iter().map(|&(id, _)| id).eq(1..=entries.len() as u32),
+                        "RT_ICON IDs must be in ascending order from 1"
+                    );
+                }
+                for (item_id, item_next) in items {
                     assert_ne!(item_next & DIR_FLAG, 0);
                     for (lang_id, data_off) in dir_entries((item_next & !DIR_FLAG) as usize) {
                         assert_eq!(data_off & DIR_FLAG, 0);

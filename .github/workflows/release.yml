@@ -20,6 +20,7 @@ on:
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
       - 'build.rs'
+      - 'src/main.rs'
       - 'src/winres.rs'
       - 'src/embed_icons.rs'
       - 'assets/**'
@@ -1811,6 +1812,7 @@ jobs:
               }
             }
           }
+          $expectedFixedVersion = [version](($env:RELEASE_VERSION -split '-', 2)[0] + '.0')
           foreach ($arch in 'amd64', 'arm64') {
             $file = Join-Path $env:RUNNER_TEMP "windows-verified/$arch/proxenos.exe"
             & $signtool verify /pa /all /v /tw $file
@@ -1828,6 +1830,13 @@ jobs:
                 $verInfo.ProductVersion -cne $env:RELEASE_VERSION -or
                 $verInfo.FileVersion -cne $env:RELEASE_VERSION) {
               throw "Unexpected PE version metadata for ${arch}: CompanyName=$($verInfo.CompanyName), ProductName=$($verInfo.ProductName), OriginalFilename=$($verInfo.OriginalFilename), ProductVersion=$($verInfo.ProductVersion), FileVersion=$($verInfo.FileVersion)."
+            }
+            $fileFixedVersion = [version]::new(
+              $verInfo.FileMajorPart, $verInfo.FileMinorPart, $verInfo.FileBuildPart, $verInfo.FilePrivatePart)
+            $productFixedVersion = [version]::new(
+              $verInfo.ProductMajorPart, $verInfo.ProductMinorPart, $verInfo.ProductBuildPart, $verInfo.ProductPrivatePart)
+            if ($fileFixedVersion -ne $expectedFixedVersion -or $productFixedVersion -ne $expectedFixedVersion) {
+              throw "Unexpected VS_FIXEDFILEINFO versions for ${arch}: file $fileFixedVersion, product $productFixedVersion, expected $expectedFixedVersion."
             }
             Assert-ProxenosIconGroup ([IO.File]::ReadAllBytes($file)) $proxenosIcoBytes $arch
             "${arch}: valid timestamped signature; signer $($signature.SignerCertificate.Thumbprint); timestamp signer $($signature.TimeStamperCertificate.Subject); ProductName=$($verInfo.ProductName) $($verInfo.ProductVersion); icon group matches assets/proxenos.ico" >> $env:GITHUB_STEP_SUMMARY

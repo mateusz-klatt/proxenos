@@ -341,10 +341,12 @@ What the `mcp` module has to do itself, because the library does not:
 - **Panics.** A handler that panics is never answered. Proxenos catches the panic and answers
   with an error.
 - **Identity.** The server name, version and `icons` are set; the default is the library's own.
-  `serverInfo.icons` embeds two compact offline base64 data URIs (~1.2 KiB combined, generated at
-  build time from `assets/proxenos.svg` and the 64×64 PNG frame inside `assets/proxenos.ico`):
-  `image/svg+xml` (`sizes: ["any"]`) and `image/png` (`sizes: ["64x64"]`). Whether any of the
-  seven clients renders `serverInfo.icons` has not been measured.
+  The `initialize` result carries icons in `serverInfo.icons`. The `server/discover` result
+  carries the same icons in `_meta["io.modelcontextprotocol/serverInfo"].icons`. Both embed
+  two compact offline base64 data URIs (~1.2 KiB combined, generated at build time from
+  `assets/proxenos.svg` and the 64×64 PNG frame inside `assets/proxenos.ico`): `image/svg+xml`
+  (`sizes: ["any"]`) and `image/png` (`sizes: ["64x64"]`). Whether any of the seven clients renders
+  these icons has not been measured.
 - **Batches.** The revision of 2025-03-26 requires a server to accept JSON-RPC batches, and the
   library refuses them. Proxenos does not offer that revision: a client that asks for it is
   offered 2025-11-25, which it may accept or not.
