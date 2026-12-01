@@ -4,7 +4,7 @@ mod git;
 
 use std::ffi::OsString;
 use std::future::Future;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -467,20 +467,6 @@ impl Registry {
             }
             break Ok(());
         };
-        // Take the post-run workspace snapshot while still holding the per-host lock so the
-        // next queued turn cannot modify the worktree underneath `observed.git.after`.
-        if let Some(snapshot) = git::snapshot(
-            git.as_deref(),
-            &turn.settings.cwd,
-            cancel,
-            None,
-            activity.clone(),
-        )
-        .await
-        {
-            result.snapshot("after", snapshot);
-        }
-        drop(host_lock);
         if outcome.is_ok()
             && !reply
             && result.report.completed
@@ -568,19 +554,35 @@ impl Registry {
             match saved {
                 Err(failure) => {
                     let message = result.session_save_failure(failure);
-                    write_diagnostic(format!("could not save session settings: {message}")).await;
+                    self.diagnostics
+                        .write(format!("could not save session settings: {message}"));
                 }
                 #[cfg(unix)]
                 Ok(Some(message)) => {
                     let message = result.session_durability_warning(message);
-                    write_diagnostic(format!(
+                    self.diagnostics.write(format!(
                         "could not confirm session settings durability: {message}"
-                    ))
-                    .await;
+                    ));
                 }
                 Ok(_) => (),
             }
         }
+        // Take the post-run workspace snapshot while still holding the per-host lock so the
+        // next queued turn cannot modify the worktree underneath `observed.git.after`.
+        #[cfg(feature = "test-tools")]
+        wait_for_test_gate("PROXENOS_TEST_GIT_AFTER_GATE").await;
+        if let Some(snapshot) = git::snapshot(
+            git.as_deref(),
+            &turn.settings.cwd,
+            cancel,
+            None,
+            activity.clone(),
+        )
+        .await
+        {
+            result.snapshot("after", snapshot);
+        }
+        drop(host_lock);
         result.excerpt(&self.answers).await;
         drop(activity);
         outcome
@@ -615,10 +617,8 @@ impl Registry {
                     match lock_host_file(lock_key, in_process, &mut contended).await {
                         Ok(acquired) => acquired,
                         Err(error) => {
-                            write_diagnostic(format!(
-                                "could not acquire {lock_key} host lock: {error}"
-                            ))
-                            .await;
+                            self.diagnostics
+                                .write(format!("could not acquire {lock_key} host lock: {error}"));
                             return Err(Failure::new(
                                 FailureKind::Launch,
                                 format!(
@@ -628,10 +628,9 @@ impl Registry {
                         }
                     };
                 if file.is_none() {
-                    write_diagnostic(format!(
+                    self.diagnostics.write(format!(
                         "{lock_key} host lock unavailable because no durable state directory is configured; serializing within this process only."
-                    ))
-                    .await;
+                    ));
                 }
                 Ok((
                     Some(Arc::new(HostLockGuard {
@@ -656,19 +655,30 @@ async fn lock_host_file(
     in_process: tokio::sync::OwnedMutexGuard<()>,
     contended: &mut bool,
 ) -> io::Result<(tokio::sync::OwnedMutexGuard<()>, Option<std::fs::File>)> {
-    // Keep the in-process mutex inside the opener so even a stalled filesystem open cannot
-    // spawn more than one blocking worker per host-locked provider.
-    let (in_process, opened) = tokio::task::spawn_blocking(move || {
+    // Keep the in-process mutex inside each blocking filesystem call so even a stalled mount
+    // cannot spawn more than one blocking worker per host-locked provider.
+    let (mut in_process, opened) = tokio::task::spawn_blocking(move || {
         let opened = crate::state::open_provider_host_lock(lock_key);
         (in_process, opened)
     })
     .await
     .expect("provider host lock opener finished");
-    let Some(file) = opened? else {
+    let Some(mut file) = opened? else {
         return Ok((in_process, None));
     };
     let mut marked = false;
-    while !crate::state::try_lock_host_file(&file)? {
+    loop {
+        let (guard, handle, locked) = tokio::task::spawn_blocking(move || {
+            let locked = crate::state::try_lock_host_file(&file);
+            (in_process, file, locked)
+        })
+        .await
+        .expect("provider host lock probe finished");
+        in_process = guard;
+        file = handle;
+        if locked? {
+            return Ok((in_process, Some(file)));
+        }
         *contended = true;
         if !marked {
             marked = true;
@@ -677,7 +687,6 @@ async fn lock_host_file(
         }
         tokio::time::sleep(HOST_LOCK_POLL).await;
     }
-    Ok((in_process, Some(file)))
 }
 
 pub type HostLockHold = Arc<HostLockGuard>;
@@ -714,13 +723,6 @@ fn after_start_timeout(provider: &Provider, finished: &Finished, mut failure: Fa
     failure
 }
 
-async fn write_diagnostic(message: String) {
-    let write = tokio::task::spawn_blocking(move || {
-        let _ = writeln!(std::io::stderr().lock(), "proxenos: {message}");
-    });
-    let _ = tokio::time::timeout(Duration::from_millis(500), write).await;
-}
-
 #[cfg(feature = "test-tools")]
 fn save_lock_markers_enabled() -> bool {
     std::env::var_os("PROXENOS_TEST_SAVE_LOCK_MARKERS").is_some()
@@ -728,7 +730,22 @@ fn save_lock_markers_enabled() -> bool {
 
 #[cfg(feature = "test-tools")]
 fn write_test_marker(marker: &str) {
+    use std::io::Write;
     let _ = writeln!(std::io::stderr().lock(), "{marker}");
+}
+
+#[cfg(feature = "test-tools")]
+async fn wait_for_test_gate(env_var: &str) {
+    let Some(dir) = std::env::var_os(env_var) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let _ = tokio::fs::write(dir.join("entered"), []).await;
+    let go = dir.join("go");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !go.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[cfg(feature = "test-tools")]

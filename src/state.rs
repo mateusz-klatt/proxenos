@@ -342,7 +342,7 @@ pub fn try_lock_host_file(file: &fs::File) -> io::Result<bool> {
 
 /// Opens `path` without following leaf links and verifies it is a regular file (not a
 /// reparse point on Windows). On Windows, delete sharing is denied while the handle is open.
-pub(crate) fn open_regular_lock_file(path: &Path, label: &str) -> io::Result<fs::File> {
+fn open_regular_lock_file(path: &Path, label: &str) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -362,6 +362,13 @@ pub(crate) fn open_regular_lock_file(path: &Path, label: &str) -> io::Result<fs:
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
+    verify_regular_lock_file(&file, label)?;
+    Ok(file)
+}
+
+/// Verifies that an already-opened lock handle refers to a regular file (and not a reparse point
+/// on Windows).
+pub(crate) fn verify_regular_lock_file(file: &fs::File, label: &str) -> io::Result<()> {
     let metadata = file.metadata()?;
     let regular = metadata.is_file();
     #[cfg(windows)]
@@ -376,7 +383,7 @@ pub(crate) fn open_regular_lock_file(path: &Path, label: &str) -> io::Result<fs:
             format!("{label} is not a regular file or is a reparse point"),
         ));
     }
-    Ok(file)
+    Ok(())
 }
 
 /// Records every directory from `root` downward to `target` that does not currently exist, in

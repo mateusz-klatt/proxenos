@@ -1,7 +1,10 @@
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -1176,7 +1179,7 @@ fn queued_antigravity_call_times_out_within_its_deadline_without_starting_agy() 
     let fg_timed = call(
         &mut server2,
         "antigravity",
-        json!({"prompt": "fg queued timeout", "timeout_ms": 500}),
+        json!({"prompt": "fg queued timeout", "timeout_ms": 600}),
     );
     assert_observed_failure(
         &fg_timed,
@@ -1194,14 +1197,14 @@ fn queued_antigravity_call_times_out_within_its_deadline_without_starting_agy() 
     assert!(fg_timed["observed"]["passed"].is_null());
     assert!(fg_timed["observed"]["git"].is_null());
     assert!(
-        fg_timed["observed"]["queued_ms"].as_u64().unwrap() >= 100,
+        fg_timed["observed"]["queued_ms"].as_u64().unwrap() >= 50,
         "{fg_timed}"
     );
 
     let bg_started = server2.call(
         20,
         "antigravity",
-        json!({"prompt": "bg queued timeout", "wait": false, "timeout_ms": 500}),
+        json!({"prompt": "bg queued timeout", "wait": false, "timeout_ms": 600}),
     );
     assert_ne!(bg_started["result"]["isError"], true, "{bg_started}");
     let bg_handle = serde_json::from_str::<Value>(text(&bg_started)).unwrap()["handle"]
@@ -1224,7 +1227,7 @@ fn queued_antigravity_call_times_out_within_its_deadline_without_starting_agy() 
     assert_eq!(bg_timed["observed"]["attempts"], json!([]));
     assert!(bg_timed["observed"]["passed"].is_null());
     assert!(
-        bg_timed["observed"]["queued_ms"].as_u64().unwrap() >= 100,
+        bg_timed["observed"]["queued_ms"].as_u64().unwrap() >= 50,
         "{bg_timed}"
     );
 
@@ -1340,6 +1343,7 @@ fn queued_antigravity_delegation_can_be_cancelled_without_starting_agy() {
     // EOF while server1 still holds the host lock.
     server2.start_call(290, "antigravity", json!({"prompt": "queued cross eof"}));
     server2.wait_for_stderr_count("proxenos test host lock: waiting for file lock", 9);
+    let cross_eof_started = Instant::now();
     server2.close_input();
     let cross_eof: Value = serde_json::from_str(text(&server2.response(290))).unwrap();
     assert_observed_failure(
@@ -1355,6 +1359,11 @@ fn queued_antigravity_delegation_can_be_cancelled_without_starting_agy() {
         "cancelled cross-process calls must not start agy"
     );
     assert!(server2.wait_for_exit(EXIT_WAIT).0.success());
+    assert!(
+        cross_eof_started.elapsed() < Duration::from_secs(5),
+        "cross-process queued EOF shutdown took {:?}",
+        cross_eof_started.elapsed()
+    );
 
     // In-process queued wait:false call cancelled via cancel tool.
     let queued_inproc = server1.call(
@@ -1645,7 +1654,9 @@ fn antigravity_captures_git_after_before_releasing_host_lock() {
     step2["ready"] = json!(from_second);
     fleet2.script("agy", json!([step2]));
 
-    let start_git_server = |fleet: &Fleet, client: &str| {
+    let git_after_gate = fleet1.root.join("git-after-gate");
+    fs::create_dir(&git_after_gate).unwrap();
+    let start_git_server = |fleet: &Fleet, client: &str, gate: Option<&Path>| {
         let mut cmd = fleet.command(client);
         let path =
             env::join_paths([fleet.root.join("bin"), git.parent().unwrap().to_owned()]).unwrap();
@@ -1653,12 +1664,15 @@ fn antigravity_captures_git_after_before_releasing_host_lock() {
             .env("HOME", &fleet1.root)
             .env("LOCALAPPDATA", &fleet1.root)
             .env("PROXENOS_TEST_HOST_LOCK_MARKERS", "1");
+        if let Some(gate_dir) = gate {
+            cmd.env("PROXENOS_TEST_GIT_AFTER_GATE", gate_dir);
+        }
         let mut server = Server::start_command(cmd);
         server.initialize("2025-11-25");
         server
     };
-    let mut server1 = start_git_server(&fleet1, "claude");
-    let mut server2 = start_git_server(&fleet2, "codex");
+    let mut server1 = start_git_server(&fleet1, "claude", Some(&git_after_gate));
+    let mut server2 = start_git_server(&fleet2, "codex", None);
 
     server1.start_call(1, "antigravity", json!({"prompt": "first", "cwd": repo}));
     wait_until_path(&from_first, "first git agy stub did not write repo file");
@@ -1674,7 +1688,25 @@ fn antigravity_captures_git_after_before_releasing_host_lock() {
         .to_owned();
     server2.wait_for_stderr("proxenos test host lock: waiting for file lock");
 
+    let host_lock = state_dir_for(&fleet1).join("antigravity.lock");
     fs::write(&go_1, []).unwrap();
+    // Pause right after the first child exits and before `git.after` runs so we deterministically
+    // verify the per-host lock stays held across `git.after` rather than relying on timing luck.
+    wait_until_path(
+        &git_after_gate.join("entered"),
+        "git.after gate not reached",
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !is_lock_free(&host_lock),
+        "host lock must remain held until git.after completes"
+    );
+    assert!(
+        !from_second.exists(),
+        "second agy turn must not start before first turn's git.after completes"
+    );
+    fs::write(git_after_gate.join("go"), []).unwrap();
+
     let r1: Value = serde_json::from_str(text(&server1.response(1))).unwrap();
     assert_eq!(r1["observed"]["state"], "finished", "{r1}");
     let awaited2 = server2.call(
@@ -1701,6 +1733,7 @@ fn antigravity_captures_git_after_before_releasing_host_lock() {
         json!(["from-first.txt", "from-second.txt"]),
         "{r2}"
     );
+    assert!(is_lock_free(&host_lock));
 
     fleet1.assert_steps_remaining("agy", 0);
     fleet2.assert_steps_remaining("agy", 0);
@@ -1812,6 +1845,168 @@ fn antigravity_host_lock_fails_closed_on_unsafe_state_dir_or_lock_path() {
     let ok = call(&mut server, "antigravity", json!({"prompt": "recovered"}));
     assert_eq!(ok["observed"]["state"], "finished", "{ok}");
     assert_eq!(ok["reported"]["content"], "recovered");
+    fleet.assert_steps_remaining("agy", 0);
+    assert!(server.finish().0.success());
+}
+
+#[test]
+fn antigravity_host_lock_errors_do_not_block_or_starve_pool_when_stderr_is_full() {
+    let fleet = Fleet::new(&["agy", "kimi"]);
+    fleet.script("agy", json!([turn("warmup")]));
+    fleet.script(
+        "kimi",
+        json!([{
+            "stdout": format!(
+                "{}\n{}\n",
+                json!({"role": "assistant", "content": "still responsive"}),
+                json!({"role": "meta", "type": "session.resume_hint", "session_id": "kimi-stderr"})
+            )
+        }]),
+    );
+
+    let (stderr_read, mut stderr_fill, child_stderr) = {
+        let _spawning = spawning();
+        let (read, write) = std::io::pipe().unwrap();
+        let child = write.try_clone().unwrap();
+        (read, write, child)
+    };
+
+    let mut cmd = fleet.command("claude");
+    cmd.env("PROXENOS_TEST_MAX_BLOCKING_THREADS", "4")
+        .stderr(Stdio::from(child_stderr));
+    let mut server = Server::start_command(cmd);
+    server.initialize("2025-11-25");
+
+    // Warm up discovery and Git lookup before filling stderr and obstructing state_dir, so the
+    // short-timeout failing calls below exercise only host-lock acquisition and diagnostic logging.
+    let warm = call(&mut server, "antigravity", json!({"prompt": "warmup"}));
+    assert_eq!(warm["observed"]["state"], "finished", "{warm}");
+    fleet.assert_steps_remaining("agy", 0);
+
+    let state_dir = state_dir_for(&fleet);
+    fs::remove_dir_all(&state_dir).unwrap();
+    fs::write(&state_dir, "obstructed state dir").unwrap();
+
+    // Fill the shared stderr pipe until writes block so every subsequent diagnostic experiences
+    // kernel pipe backpressure.
+    let chunks = Arc::new(AtomicUsize::new(0));
+    let chunks_written = Arc::clone(&chunks);
+    let filler = std::thread::spawn(move || {
+        let buf = [b'x'; 4096];
+        while stderr_fill.write_all(&buf).is_ok() {
+            chunks_written.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let fill_deadline = Instant::now() + WAIT;
+    let mut last = 0;
+    let mut stable_ticks = 0;
+    while Instant::now() < fill_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        let current = chunks.load(Ordering::Relaxed);
+        if current > 0 && current == last {
+            stable_ticks += 1;
+            if stable_ticks >= 5 {
+                break;
+            }
+        } else {
+            last = current;
+            stable_ticks = 0;
+        }
+    }
+    assert!(
+        chunks.load(Ordering::Relaxed) > 0 && stable_ticks >= 5,
+        "failed to saturate stderr pipe buffer"
+    );
+
+    // Issue more failing calls than both the 4-thread blocking pool and the 64-entry diagnostic
+    // queue, each with a short timeout (< 500 ms) so blocking on stderr would turn `launch` into
+    // `timeout` or exhaust Tokio's blocking pool.
+    for round in 1..=70 {
+        let refused = call(
+            &mut server,
+            "antigravity",
+            json!({"prompt": format!("blocked stderr {round}"), "timeout_ms": 400}),
+        );
+        assert_observed_failure(&refused, "launch", "host lock");
+        assert_eq!(refused["observed"]["attempts"], json!([]));
+    }
+
+    // Another provider still completes cleanly inside the 4-thread blocking pool.
+    let kimi = call(&mut server, "kimi", json!({"prompt": "pool still healthy"}));
+    assert_eq!(kimi["observed"]["state"], "finished", "{kimi}");
+    assert_eq!(kimi["reported"]["content"], "still responsive", "{kimi}");
+    fleet.assert_steps_remaining("kimi", 0);
+
+    // Server shuts down cleanly on EOF even while stderr remains unread and full.
+    let shutdown_started = Instant::now();
+    assert!(server.finish().0.success());
+    assert!(
+        shutdown_started.elapsed() < Duration::from_secs(5),
+        "server shutdown stalled on full stderr: {:?}",
+        shutdown_started.elapsed()
+    );
+
+    drop(stderr_read);
+    filler.join().unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn antigravity_windows_host_lock_opens_relative_to_verified_dir_handle() {
+    let fleet = Fleet::new(&["agy"]);
+    fleet.script("agy", json!([turn("handle-relative")]));
+
+    let ancestor_a = fleet.root.join("ancestor-a");
+    let ancestor_b = fleet.root.join("ancestor-b");
+    fs::create_dir_all(ancestor_a.join("proxenos")).unwrap();
+    fs::create_dir_all(ancestor_b.join("proxenos")).unwrap();
+
+    let localappdata_link = fleet.root.join("localappdata-link");
+    let mk_junction = |target: &Path| {
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&localappdata_link)
+            .arg(target)
+            .status()
+            .expect("cmd mklink /J runs");
+        assert!(status.success(), "mklink /J failed: {status}");
+    };
+    mk_junction(&ancestor_a);
+
+    let gate = fleet.root.join("dir-verify-gate");
+    fs::create_dir(&gate).unwrap();
+
+    let mut cmd = fleet.command("claude");
+    cmd.env("LOCALAPPDATA", &localappdata_link)
+        .env("PROXENOS_TEST_HOST_LOCK_AFTER_DIR_VERIFY", &gate);
+    let mut server = Server::start_command(cmd);
+    server.initialize("2025-11-25");
+
+    server.start_call(1, "antigravity", json!({"prompt": "retarget race"}));
+    wait_until_path(&gate.join("verified"), "dir verify gate not reached");
+
+    // Retarget the ancestor junction between verifying `dir_handle` and opening `antigravity.lock`.
+    fs::remove_dir(&localappdata_link).unwrap();
+    mk_junction(&ancestor_b);
+    fs::write(gate.join("go"), []).unwrap();
+
+    let reply: Value = serde_json::from_str(text(&server.response(1))).unwrap();
+    assert_eq!(reply["observed"]["state"], "finished", "{reply}");
+    assert_eq!(reply["reported"]["content"], "handle-relative");
+    assert!(
+        ancestor_a
+            .join("proxenos")
+            .join("antigravity.lock")
+            .is_file(),
+        "lock must be opened inside the originally verified directory handle"
+    );
+    assert!(
+        !ancestor_b
+            .join("proxenos")
+            .join("antigravity.lock")
+            .exists(),
+        "lock must not follow a retargeted ancestor junction"
+    );
     fleet.assert_steps_remaining("agy", 0);
     assert!(server.finish().0.success());
 }

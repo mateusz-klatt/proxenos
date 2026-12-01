@@ -1,7 +1,10 @@
 //! Routes the client's installed providers and the optional protocol test tools.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::io::Write;
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::time::Duration;
 
 use serde_json::{Map, Value};
 use tokio::sync::watch;
@@ -155,6 +158,48 @@ impl HostLocks {
     }
 }
 
+const DIAGNOSTIC_QUEUE_CAPACITY: usize = 64;
+const DIAGNOSTIC_FLUSH_LIMIT: Duration = Duration::from_millis(50);
+
+/// Non-blocking stderr diagnostic sink backed by a single dedicated thread outside Tokio's
+/// blocking pool. When stderr is backpressured, excess messages past the bounded queue are
+/// dropped rather than stalling requests or exhausting the blocking pool.
+#[derive(Default)]
+pub struct DiagnosticSink {
+    worker: OnceLock<(SyncSender<String>, Mutex<mpsc::Receiver<()>>)>,
+}
+
+impl DiagnosticSink {
+    pub fn write(&self, message: String) {
+        let (sender, _) = self.worker.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<String>(DIAGNOSTIC_QUEUE_CAPACITY);
+            let (done_tx, done_rx) = mpsc::sync_channel(1);
+            let _ = std::thread::Builder::new()
+                .name("proxenos-diag".into())
+                .spawn(move || {
+                    for line in rx {
+                        let _ = writeln!(std::io::stderr().lock(), "proxenos: {line}");
+                    }
+                    let _ = done_tx.send(());
+                });
+            (tx, Mutex::new(done_rx))
+        });
+        let _ = sender.try_send(message);
+    }
+}
+
+impl Drop for DiagnosticSink {
+    fn drop(&mut self) {
+        if let Some((tx, done_rx)) = self.worker.take() {
+            drop(tx);
+            let _ = done_rx
+                .into_inner()
+                .expect("diagnostic shutdown receiver is never locked")
+                .recv_timeout(DIAGNOSTIC_FLUSH_LIMIT);
+        }
+    }
+}
+
 type CatalogWatch = watch::Receiver<Option<Arc<Catalog>>>;
 
 pub struct Registry {
@@ -164,6 +209,7 @@ pub struct Registry {
     pub starts: Arc<Mutex<StartStore>>,
     pub session_locks: SessionLocks,
     pub host_locks: HostLocks,
+    pub diagnostics: DiagnosticSink,
     pub background: Arc<Background>,
     catalogue: Mutex<Option<CatalogWatch>>,
 }
@@ -177,6 +223,7 @@ impl Registry {
             starts: Arc::new(Mutex::new(StartStore::new())),
             session_locks: SessionLocks::default(),
             host_locks: HostLocks::default(),
+            diagnostics: DiagnosticSink::default(),
             background: Background::new(),
             catalogue: Mutex::new(None),
         }

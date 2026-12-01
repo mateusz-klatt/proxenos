@@ -446,24 +446,27 @@ These checks cannot make the store lookup atomic with Antigravity's own lookup.
 Until concurrent `agy` token-store behaviour is measured across platforms, Proxenos serialises
 Antigravity provider turns per user per host via an in-process async mutex and non-blocking
 exclusive OS advisory lock polling (`std::fs::File::try_lock`: `flock` on Unix, `LockFileEx` on
-Windows, with 25 ms cancellable async backoff so timed-out or cancelled waits never strand
-blocking pool threads) on `<state_dir>/antigravity.lock`. On Unix, Proxenos opens `<state_dir>`
-with `O_DIRECTORY | O_NOFOLLOW`, verifies via `fstat` that it is owned by the current effective
-UID with mode `0700`, opens `antigravity.lock` relative to that directory handle via `openat`
-(`O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, mode `0600`), and verifies via `fstat`
-that it is a regular file owned by the current effective UID with no group or other permission
-bits (`mode & 0o077 == 0`). On Windows, Proxenos opens `<state_dir>` without following reparse
-points and without `FILE_SHARE_DELETE`, verifies it is a real non-reparse directory, and opens
-`antigravity.lock` with `FILE_FLAG_OPEN_REPARSE_POINT` and without `FILE_SHARE_DELETE` (denying
-rename or deletion while open), verifying it is a regular non-reparse file. Placing the lock in
-`<state_dir>` keeps Proxenos's own lock inside a directory it owns and verifies rather than
-creating files inside Antigravity's `~/.gemini/antigravity-cli/` configuration and credential
-directory. After discovery (`--version`) and Git lookup, both foreground (`wait: true`) and
-background (`wait: false`, after returning its handle) Antigravity delegations acquire the lock
-before taking the initial workspace snapshot and hold it through the provider turn (shared with
-the launch worker and D6 reaper until the child leader's exit is confirmed, even if a reap times
-out, a stop fails, or the call unwinds) and the post-run workspace snapshot, releasing it before
-D19 session-settings persistence. The lock guard drops the OS file lock before releasing the
+Windows, executed via `spawn_blocking` while holding the in-process mutex so async workers never
+block and stalled mounts cannot accumulate blocking workers, with 25 ms cancellable async backoff
+so timed-out or cancelled waits never strand blocking pool threads) on `<state_dir>/antigravity.lock`.
+On Unix, Proxenos opens `<state_dir>` with `O_DIRECTORY | O_NOFOLLOW`, verifies via `fstat` that
+it is owned by the current effective UID with mode `0700`, opens `antigravity.lock` relative to
+that directory handle via `openat` (`O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, mode
+`0600`), and verifies via `fstat` that it is a regular file owned by the current effective UID with
+no group or other permission bits (`mode & 0o077 == 0`). On Windows, Proxenos opens `<state_dir>`
+without following reparse points and without `FILE_SHARE_DELETE`, verifies it is a real
+non-reparse directory, and opens `antigravity.lock` relative to that verified directory handle via
+`NtCreateFile` (`FILE_OPEN_IF`, `FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT |
+FILE_NON_DIRECTORY_FILE`, without `FILE_SHARE_DELETE`, denying rename or deletion while open),
+verifying it is a regular non-reparse file. Placing the lock in `<state_dir>` keeps Proxenos's own
+lock inside a directory it owns and verifies rather than creating files inside Antigravity's
+`~/.gemini/antigravity-cli/` configuration and credential directory. After discovery (`--version`)
+and Git lookup, both foreground (`wait: true`) and background (`wait: false`, after returning its
+handle) Antigravity delegations acquire the lock before taking the initial workspace snapshot and
+hold it through the provider turn (shared with the launch worker and D6 reaper until the child
+leader's exit is confirmed, even if a reap times out, a stop fails, or the call unwinds), D19
+session-settings persistence, and the post-run workspace snapshot, releasing it immediately after
+the post-run snapshot. The lock guard drops the OS file lock before releasing the
 in-process mutex. A queued call waits within its own `timeout_ms` deadline and obeys cancellation
 (`cancel`, request cancellation, or connection close): if the deadline expires or cancellation
 arrives while queued, Proxenos records `observed.queued_ms` and fails with observed `timeout` or
@@ -480,7 +483,9 @@ caller's environment including `SSH_*` unchanged and never rewrites `SSH_*` with
 reason and an ADR.
 
 What this cannot do: this advisory lock coordinates only `agy` turns started by Proxenos
-processes sharing the same `<state_dir>`. Cold `agy --version` discovery probes run before lock
+processes sharing the same `<state_dir>`. Cross-process `try_lock` polling with 25 ms backoff is
+not FIFO: a newly arriving Proxenos process can acquire the lock ahead of an older waiting
+process. Cold `agy --version` discovery probes run before lock
 acquisition and can overlap a running turn. The lock has no effect on `agy` processes that
 Proxenos did not start (such as an interactive `agy` session or another tool), so the per-host
 rule (at most one delegated `agy` run per host) still applies to external `agy` runs. Processes
@@ -1933,11 +1938,12 @@ scope of Iris claims.
   turns without `reported.failure`, including `observed.content_file`) is not inspected, and files
   written on disk by provider CLIs remain unchanged.
 - The Antigravity per-host lock (`<state_dir>/antigravity.lock`, D5) serialises only `agy` turns
-  (not cold `--version` discovery probes) across Proxenos processes sharing the same `<state_dir>`;
-  it has no effect on `agy` processes that Proxenos did not start (such as an interactive `agy`
-  session), surviving `agy` children if the holding Proxenos process dies or exits at D4's shutdown
-  bound, or same-user renames/unlinks on Unix, and Proxenos forwards `SSH_*` unchanged without
-  reconciling Antigravity's file vs keyring token stores.
+  (not cold `--version` discovery probes) across Proxenos processes sharing the same `<state_dir>`,
+  with non-FIFO 25 ms polling across processes; it has no effect on `agy` processes that Proxenos
+  did not start (such as an interactive `agy` session), surviving `agy` children if the holding
+  Proxenos process dies or exits at D4's shutdown bound, or same-user renames/unlinks on Unix, and
+  Proxenos forwards `SSH_*` unchanged without reconciling Antigravity's file vs keyring token
+  stores.
 
 ## 5. Not yet known
 
