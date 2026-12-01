@@ -17,13 +17,16 @@ struct Repository {
 
 impl Repository {
     fn new() -> Self {
+        Self::in_dir("checkout")
+    }
+    fn in_dir(name: &str) -> Self {
         let fleet = Fleet::new(&["codex", "agy"]);
         let git = env::split_paths(&env::var_os("PATH").unwrap())
             .filter(|p| p.is_absolute())
             .map(|p| p.join(format!("git{}", env::consts::EXE_SUFFIX)))
             .find(|p| p.is_file())
             .expect("Git is required for its repository fixture");
-        let repo = fleet.root.join("checkout");
+        let repo = fleet.root.join(name);
         fs::create_dir(&repo).unwrap();
         let result = Self { fleet, repo, git };
         result.git(&["init", "-q", "--template="]);
@@ -297,8 +300,9 @@ fn stalled_git_lookup_can_be_cancelled_or_timed_out_and_is_reused_after_release(
     let missing_exclude = gated.fleet.root.join("missing-exclude");
     let metadata =
         json!({"stdout": format!("{root}\nobjects\nindex\n{}\nsha1\n", missing_exclude.display())});
+    let ignore_case = json!({"stdout": "false\n"});
     let status = json!({"stdout": "?? recovered.txt\u{0}"});
-    let git_steps = json!([metadata, status, metadata, status]);
+    let git_steps = json!([metadata, ignore_case, status, metadata, ignore_case, status]);
     let agy_steps = json!([turn("without Git"), turn("with Git")]);
     gated.fleet.script("git", git_steps);
     gated.fleet.script("agy", agy_steps);
@@ -322,7 +326,7 @@ fn stalled_git_lookup_can_be_cancelled_or_timed_out_and_is_reused_after_release(
     gated.server.wait_for_stderr(GATE_WAIT);
     assert_eq!(skipped["reported"]["content"], "without Git", "{skipped}");
     assert!(skipped["observed"]["git"].is_null(), "{skipped}");
-    gated.fleet.assert_steps_remaining("git", 4);
+    gated.fleet.assert_steps_remaining("git", 6);
     gated.fleet.assert_steps_remaining("agy", 1);
     let records_before_interruptions = gated.fleet.records();
 
@@ -367,7 +371,7 @@ fn stalled_git_lookup_can_be_cancelled_or_timed_out_and_is_reused_after_release(
     assert_observed_failure(&timed, "timeout", "deadline");
     assert_no_dispatch_or_git(&timed);
     assert_eq!(gated.fleet.records(), records_before_interruptions);
-    gated.fleet.assert_steps_remaining("git", 4);
+    gated.fleet.assert_steps_remaining("git", 6);
     gated.fleet.assert_steps_remaining("agy", 1);
 
     gated.gate.release();
@@ -621,4 +625,134 @@ fn git_omits_snapshot_when_info_exclude_is_a_directory() {
     assert_eq!(result["observed"]["state"], "finished", "{result}");
     assert!(result["observed"]["git"].is_null(), "{result}");
     repo.fleet.assert_steps_remaining("agy", 0);
+}
+
+#[test]
+fn git_propagates_core_ignore_case_to_info_exclude_and_omits_invalid_boolean() {
+    let repo = Repository::new();
+    let oid = repo.commit_file("tracked.txt", "first\n");
+    repo.git(&["config", "core.ignoreCase", "true"]);
+
+    let info_dir = repo.repo.join(".git").join("info");
+    fs::create_dir_all(&info_dir).unwrap();
+    fs::write(info_dir.join("exclude"), "private.txt\n").unwrap();
+
+    fs::write(repo.repo.join("Private.txt"), "secret\n").unwrap();
+    fs::write(repo.repo.join("visible.txt"), "public\n").unwrap();
+
+    repo.fleet
+        .script("agy", json!([turn("case-folded"), turn("invalid-bool")]));
+    let mut server = repo.server(&repo.fleet.root);
+    let folded = call(
+        &mut server,
+        "antigravity",
+        json!({"cwd": repo.repo, "prompt": "check case folding"}),
+    );
+    assert_eq!(folded["observed"]["state"], "finished", "{folded}");
+    for when in ["before", "after"] {
+        assert_eq!(
+            folded["observed"]["git"][when],
+            json!({
+                "commit": oid.trim(),
+                "changed": [],
+                "untracked": ["visible.txt"],
+            }),
+            "{folded}"
+        );
+    }
+
+    // An invalid core.ignoreCase boolean fails closed by omitting the Git snapshot.
+    repo.git(&["config", "core.ignoreCase", "not-a-bool"]);
+    let invalid = call(
+        &mut server,
+        "antigravity",
+        json!({"cwd": repo.repo, "prompt": "check invalid bool"}),
+    );
+    assert_eq!(invalid["observed"]["state"], "finished", "{invalid}");
+    assert!(invalid["observed"]["git"].is_null(), "{invalid}");
+    repo.fleet.assert_steps_remaining("agy", 0);
+    assert!(server.finish().0.success());
+}
+
+#[test]
+fn git_omits_snapshot_when_info_exclude_exceeds_size_limit_or_is_fifo() {
+    let repo = Repository::new();
+    repo.commit_file("tracked.txt", "first\n");
+    fs::write(repo.repo.join("visible.txt"), "public\n").unwrap();
+
+    let exclude = repo.repo.join(".git").join("info").join("exclude");
+    fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    fs::write(&exclude, vec![b'a'; 256 * 1024 + 1]).unwrap();
+
+    let steps = if cfg!(unix) {
+        json!([turn("oversized"), turn("fifo")])
+    } else {
+        json!([turn("oversized")])
+    };
+    repo.fleet.script("agy", steps);
+    let mut server = repo.server(&repo.fleet.root);
+
+    let oversized = call(
+        &mut server,
+        "antigravity",
+        json!({"cwd": repo.repo, "prompt": "check oversized exclude"}),
+    );
+    assert_eq!(oversized["observed"]["state"], "finished", "{oversized}");
+    assert!(oversized["observed"]["git"].is_null(), "{oversized}");
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(&exclude).unwrap();
+        let status = Command::new("mkfifo")
+            .arg(&exclude)
+            .status()
+            .expect("mkfifo runs");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let fifo = call(
+            &mut server,
+            "antigravity",
+            json!({"cwd": repo.repo, "prompt": "check fifo exclude", "timeout_ms": 5_000}),
+        );
+        assert_eq!(fifo["observed"]["state"], "finished", "{fifo}");
+        assert!(fifo["observed"]["git"].is_null(), "{fifo}");
+    }
+
+    repo.fleet.assert_steps_remaining("agy", 0);
+    assert!(server.finish().0.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn git_preserves_trailing_carriage_return_in_worktree_path() {
+    let repo = Repository::in_dir("checkout\r");
+    let oid = repo.commit_file("tracked.txt", "first\n");
+
+    let info_dir = repo.repo.join(".git").join("info");
+    fs::create_dir_all(&info_dir).unwrap();
+    fs::write(info_dir.join("exclude"), "secret.txt\n").unwrap();
+    fs::write(repo.repo.join("secret.txt"), "private\n").unwrap();
+    fs::write(repo.repo.join("visible.txt"), "public\n").unwrap();
+
+    repo.fleet.script("agy", json!([turn("cr-path")]));
+    let mut server = repo.server(&repo.fleet.root);
+    let result = call(
+        &mut server,
+        "antigravity",
+        json!({"cwd": repo.repo, "prompt": "check trailing CR"}),
+    );
+    assert_eq!(result["observed"]["state"], "finished", "{result}");
+    for when in ["before", "after"] {
+        assert_eq!(
+            result["observed"]["git"][when],
+            json!({
+                "commit": oid.trim(),
+                "changed": [],
+                "untracked": ["visible.txt"],
+            }),
+            "{result}"
+        );
+    }
+    repo.fleet.assert_steps_remaining("agy", 0);
+    assert!(server.finish().0.success());
 }

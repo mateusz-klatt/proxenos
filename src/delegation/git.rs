@@ -1,7 +1,7 @@
 //! Best-effort observations from Git, with private configuration for the worktree scan.
 use std::ffi::OsString;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -158,7 +158,7 @@ pub(super) async fn snapshot(
     let metadata = supervise::run(query, cancel, activity.clone()).await.ok()?;
     // --verify --quiet exits 1 with the preceding path fields when HEAD is unborn.
     let metadata = output(&metadata, &[0, 1])?;
-    let mut fields = metadata.lines();
+    let mut fields = metadata.split_terminator('\n');
     let root = Path::new(fields.next()?);
     let objects = fields.next()?;
     let index = fields.next()?;
@@ -173,11 +173,33 @@ pub(super) async fn snapshot(
     {
         return None;
     }
+    let ignore_case_query = launch(
+        root,
+        &[
+            "--no-pager",
+            "--no-optional-locks",
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+            "config",
+            "--type=bool",
+            "--default=false",
+            "--get",
+            "core.ignoreCase",
+        ],
+    );
+    let ignore_case_run = supervise::run(ignore_case_query, cancel, activity.clone())
+        .await
+        .ok()?;
+    let ignore_case = output(&ignore_case_run, &[0])?
+        .strip_suffix('\n')
+        .filter(|value| matches!(*value, "true" | "false"))?;
     // git status can invoke arbitrary clean filters from repository config. Give it the real
-    // objects, index, worktree and (when present) info/exclude in our own Git directory with
-    // no hooks, filters or remotes.
-    let config =
-        format!("[core]\nrepositoryformatversion=1\n[extensions]\nobjectformat={format}\n");
+    // objects, index, worktree, effective core.ignoreCase and (when present) info/exclude in our
+    // own Git directory with no hooks, filters or remotes.
+    let config = format!(
+        "[core]\nrepositoryformatversion=1\nignorecase={ignore_case}\n[extensions]\nobjectformat={format}\n"
+    );
     let head = format!("{}\n", commit.unwrap_or("ref: refs/heads/unborn"));
     let root_owned = root.to_path_buf();
     let exclude_owned = exclude.to_path_buf();
@@ -187,13 +209,9 @@ pub(super) async fn snapshot(
         fs::create_dir(view.path().join("refs")).ok()?;
         fs::write(view.path().join("config"), config).ok()?;
         fs::write(view.path().join("HEAD"), head).ok()?;
-        match fs::read(&exclude_owned) {
-            Ok(bytes) => {
-                fs::create_dir(view.path().join("info")).ok()?;
-                fs::write(view.path().join("info").join("exclude"), bytes).ok()?;
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => (),
-            Err(_) => return None,
+        if let Some(bytes) = read_exclude_bounded(&exclude_owned).ok()? {
+            fs::create_dir(view.path().join("info")).ok()?;
+            fs::write(view.path().join("info").join("exclude"), bytes).ok()?;
         }
         let physical = view.path().canonicalize().ok()?;
         let relative = physical
@@ -243,6 +261,43 @@ pub(super) async fn snapshot(
         }
     }
     Some(json!({"commit":commit,"changed":changed,"untracked":untracked}))
+}
+
+fn require_regular_exclude(meta: &fs::Metadata) -> io::Result<()> {
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "info/exclude is not a regular file",
+        ));
+    }
+    Ok(())
+}
+
+fn read_exclude_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return (error.kind() == ErrorKind::NotFound)
+                .then_some(None)
+                .ok_or(error);
+        }
+    };
+    require_regular_exclude(&meta)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    require_regular_exclude(&file.metadata()?)?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "info/exclude exceeds size limit",
+        ));
+    }
+    Ok(Some(bytes))
 }
 
 fn output<'a>(run: &'a Finished, codes: &[i32]) -> Option<&'a str> {
