@@ -67,6 +67,16 @@ impl Fleet {
         server
     }
 
+    pub fn supervision_test_command(&self, client: &str) -> (Command, PathBuf) {
+        let path = self.root.join("supervision-failure");
+        let mut command = self.command(client);
+        command
+            .env("PROXENOS_TEST_SUPERVISION_FAILURE_FILE", &path)
+            // Keep the real probe cap outside the test watchdog, even during warmup.
+            .env("PROXENOS_TEST_PROBE_LIMIT_MS", "7200000");
+        (command, path)
+    }
+
     pub fn records(&self) -> Vec<Value> {
         let Ok(mut file) = fs::File::open(self.root.join("invocations")) else {
             return Vec::new();

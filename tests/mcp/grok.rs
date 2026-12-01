@@ -221,6 +221,45 @@ fn timeout_with_one_stdout_byte_omits_the_mcp_startup_hint() {
 }
 
 #[test]
+fn timeout_reading_output_after_exit_keeps_the_grok_session() {
+    let fleet = Fleet::new(&["grok"]);
+    fleet.script(
+        "grok",
+        json!([
+            echo_session(serde_json::from_str(START).unwrap(), "--session-id"),
+            {"stdout": "exited"}
+        ]),
+    );
+    let (command, failure_file) = fleet.supervision_test_command("codex");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    let warm = call(&mut server, "grok", json!({"prompt": "warm the probe"}));
+    assert!(warm["failure"].is_null(), "{warm}");
+    std::fs::write(failure_file, "turn-exit").unwrap();
+
+    let timed = call(
+        &mut server,
+        "grok",
+        json!({"prompt": "exit before reading output"}),
+    );
+    assert_observed_failure(
+        &timed,
+        "timeout",
+        "Reading the provider output file exceeded the call's deadline.",
+    );
+    assert_eq!(timed["observed"]["attempts"][0]["exit_code"], 0, "{timed}");
+    assert!(
+        timed["observed"]["attempts"][0]["signal"].is_null(),
+        "{timed}"
+    );
+    assert_interrupted_start(&fleet, &timed, 6);
+    assert_ne!(
+        timed["reported"]["thread_id"],
+        warm["reported"]["thread_id"]
+    );
+}
+
+#[test]
 fn silent_reply_timeout_returns_the_requested_id_and_the_mcp_startup_hint() {
     let fleet = Fleet::new(&["grok"]);
     fleet.script("grok", json!([{"sleep_ms": 60_000}]));
@@ -359,6 +398,7 @@ fn recorded_session_arg(fleet: &Fleet, flag: &str) -> String {
     let records = fleet.records();
     let turn = records
         .iter()
+        .rev()
         .find(|record| record["args"][0] == "--output-format")
         .expect("Grok stub was not invoked for the turn");
     turn["args"]

@@ -51,8 +51,11 @@ refresh are future work.
   tool list or a call first needs discovery. The tool list waits only until each CLI has been
   found or ruled out, and it does not start a version check. A found CLI is listed before it
   has been version-checked. A call runs that provider's check when no successful check is
-  remembered, bounded by the call's deadline and by a ten-second cap. That deadline, and
-  cancellation, are checked after native spawn returns (D6). A check that succeeds is
+  remembered, bounded by the call's deadline and by a ten-second cap. If the call deadline
+  bounds the check and expires, the result is an observed `timeout`. If the ten-second cap
+  bounds the check and expires first, the result is an observed `launch` failure that names
+  the probe limit. The earlier deadline keeps its meaning during D6 cleanup. The probe checks
+  for deadline expiry and cancellation after native spawn returns (D6). A check that succeeds is
   remembered for the life of the process. A check that fails, times out, or is cancelled is not
   remembered, so the next call runs it again. Concurrent calls that find no remembered success
   may each run the check. On Windows an npm shim's check starts Node, which can take hundreds
@@ -67,6 +70,11 @@ to that provider pays for the check and can still learn that it failed. A failed
 remembered, so later calls run it again until one succeeds. A call's deadline and cancellation
 are checked after native spawn returns, so if the operating system does not return from spawn
 the call can stay pending past its deadline. Main has the same behaviour. Tracked in #76.
+
+When no stop reason has been recorded, supervision attributes a probe error to the effective
+launch deadline if `Instant::now() >= launch.deadline` when it observes the error. A pipe or reap
+error observed after a normal probe exit uses the deadline's classification if cleanup has
+crossed that deadline. An error observed just before the deadline is a `launch` failure.
 
 Why: one registration for each client instead of seven or eight, and nothing to repair when a CLI
 is installed or removed. A crash now takes every provider's tools with it for that session, which
@@ -254,9 +262,10 @@ tool of Proxenos can read it back.
 In step 3 the server sends schema version 1. Each attempt records its process status, elapsed
 time, deadline, last output, total and captured byte counts, including the private CLI output
 file. The request's timeout covers discovery, workspace inspection and both attempts of a retry.
-Version probes have a ten-second deadline and git commands two seconds each. Their cleanup
-budgets also apply, so the response can arrive later. A cancelled MCP request has no response. A connection whose input ends can still
-receive the cancellation result during the drain described in D4.
+Version probes have a ten-second cap (D1) and git commands two seconds each. Their cleanup
+budgets also apply, so the response can arrive later. A cancelled MCP request has no response.
+A connection whose input ends can still receive the cancellation result during the drain
+described in D4.
 
 The supervisor keeps the first 4 MiB from each stream and reads up to 4 MiB of the Codex
 final-message file. Output beyond the limit can include a terminal record that the parser cannot
@@ -693,6 +702,11 @@ Across the seven providers, `reported.model`, `reported.usage`, and `reported.se
   After the final group signal or job close, the caller waits up to two seconds for the leader's
   status and file cleanup together. Once reaped, the status can be returned while a worker
   finishes cleanup. Failed and skipped launches also report their outcome before cleanup.
+  A deadline stop keeps its timeout classification if stopping, reaping, or reading the pipes
+  also fails. With no earlier stop reason, a supervision error observed at or after the launch
+  deadline is attributed to that deadline. A native spawn error still counts as a launch error.
+  When an exit and the deadline are ready on the same watch poll, the supervisor uses the exit
+  status because the wait does not tell it when the CLI exited.
   D4 counts these workers toward its shutdown deadline. A temporary input's pathname stays
   reserved until cleanup ends, even if the CLI unlinks it. A sibling directory reserves the
   name for cooperating launches that use a stable parent directory. Both names must fit the
@@ -726,6 +740,17 @@ the temporary input and its reservation directory behind.
 On Windows a CLI that opens `CONIN$` directly can wait on the hidden console until its deadline.
 If Proxenos dies between creating the suspended process and assigning it to the job, the process
 can remain suspended before it runs any CLI code. Stopping a child does not undo what it wrote.
+
+When no stop reason has been recorded, supervision decides deadline attribution using
+`Instant::now() >= launch.deadline` when it observes the error. A pipe or reap error can be
+observed after a normal exit and after cleanup has crossed the deadline. The turn then reports
+`timeout`. The same error observed before the deadline is `unknown` for a turn or `launch` for a
+version probe. A version probe whose own cap controls uses the classification in D1.
+
+After a normal exit, delegation checks the call deadline again when reading the provider output
+file. The turn can still report `timeout` if its exit won the same supervisor poll as the deadline.
+When that output read times out or is cancelled, Grok keeps the dispatched session UUID and the
+interrupted-session notes described in D5.
 
 ### D7. A CLI is found by reading `PATH`, and a batch file is never run
 

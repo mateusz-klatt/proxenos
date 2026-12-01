@@ -356,6 +356,102 @@ fn timeout_and_disconnect_reap_the_turn_and_return_its_observations() {
     assert_eq!(turns, 2);
 }
 
+fn supervision_failure(fault: &str, mut step: Value, disconnect: bool) -> Value {
+    let fleet = Fleet::new(&["agy"]);
+    let stdout_bytes = step["stdout"].as_str().unwrap().len();
+    let ready = fleet.root.join("turn.ready");
+    if matches!(fault, "turn-stop" | "turn-stop-on-disconnect") {
+        step["wait_for"] = json!(fleet.root.join("hold-turn-open"));
+    }
+    if disconnect {
+        step["ready"] = json!(ready);
+    }
+    fleet.script("agy", json!([provider_support::turn("warm"), step]));
+    let (command, failure_file) = fleet.supervision_test_command("claude");
+    let mut server = common::Server::start_command(command);
+    server.initialize("2025-11-25");
+    let warm = call(
+        &mut server,
+        "antigravity",
+        json!({"prompt": "warm the probe"}),
+    );
+    assert_eq!(warm["reported"]["content"], "warm", "{warm}");
+    std::fs::write(failure_file, fault).unwrap();
+    server.start_call(1, "antigravity", json!({"prompt": "run the stub"}));
+    if disconnect {
+        let until = Instant::now() + common::EXIT_WAIT;
+        while !ready.exists() {
+            assert!(Instant::now() < until, "stub did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        server.close_input();
+    }
+    let response = server
+        .next_frame(Instant::now() + common::EXIT_WAIT)
+        .unwrap();
+    assert_eq!(response["id"], 1);
+    let failed: Value = serde_json::from_str(common::text(&response)).unwrap();
+    assert!(failed["observed"]["passed"].is_object(), "{failed}");
+    assert_eq!(
+        failed["observed"]["attempts"][0]["stdout_bytes"], stdout_bytes,
+        "{failed}"
+    );
+    fleet.assert_steps_remaining("agy", 0);
+    let mut records = fleet.records();
+    assert_eq!(records.len(), 3, "{records:?}");
+    assert_eq!(records[0]["args"], json!(["--version"]));
+    let record = records.pop().unwrap();
+    let args = record["args"].as_array().unwrap();
+    let log = args
+        .windows(2)
+        .find(|pair| pair[0] == "--log-file")
+        .unwrap()[1]
+        .as_str()
+        .unwrap();
+    assert!(server.finish().0.success());
+    assert!(!std::path::Path::new(log).exists(), "{log} survived");
+    failed
+}
+
+#[test]
+fn failed_stop_keeps_the_turn_deadline_and_dispatch_evidence() {
+    let failed = supervision_failure("turn-stop", json!({"stdout": "still working"}), false);
+    assert_observed_failure(&failed, "timeout", "injected stop failure");
+    assert_observed_failure(&failed, "timeout", "Edits on disk are not rolled back");
+}
+
+#[test]
+fn failed_stop_on_disconnect_remains_a_supervision_error() {
+    let failed = supervision_failure(
+        "turn-stop-on-disconnect",
+        json!({"stdout": "still working"}),
+        true,
+    );
+    assert_observed_failure(
+        &failed,
+        "unknown",
+        "Supervision failed after starting the provider: injected stop failure",
+    );
+}
+
+#[test]
+fn failed_reap_is_a_timeout_only_after_the_call_deadline() {
+    let step = json!({"stdout": "before reaping"});
+    let early = supervision_failure("turn-reap-early", step.clone(), false);
+    assert_observed_failure(
+        &early,
+        "unknown",
+        "Supervision failed after starting the provider: timed out",
+    );
+    let late = supervision_failure("turn-reap", step, false);
+    assert_observed_failure(
+        &late,
+        "timeout",
+        "Supervision exceeded the call's deadline: timed out",
+    );
+    assert_observed_failure(&late, "timeout", "Edits on disk are not rolled back");
+}
+
 #[test]
 fn time_spent_in_discovery_can_exhaust_the_deadline_before_a_turn_launches() {
     let fleet = Fleet::new(&["agy"]);

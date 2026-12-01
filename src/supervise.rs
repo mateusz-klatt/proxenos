@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
+#[cfg(feature = "test-tools")]
+use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -103,6 +105,7 @@ impl Captured {
         mut pipe: impl AsyncRead + Unpin,
         limit: usize,
         started: Instant,
+        #[cfg(feature = "test-tools")] ready: Option<&Notify>,
     ) -> io::Result<()> {
         let mut chunk = [0; 8192];
         loop {
@@ -115,6 +118,10 @@ impl Captured {
             self.total += count as u64;
             let keep = count.min(limit - self.bytes.len());
             self.bytes.extend_from_slice(&chunk[..keep]);
+            #[cfg(feature = "test-tools")]
+            if let Some(ready) = ready {
+                ready.notify_one();
+            }
         }
     }
 }
@@ -131,6 +138,9 @@ pub struct Finished {
     pub last_output: Option<Duration>,
     /// Error raised while supervising a child that had already started.
     pub error: Option<io::Error>,
+    /// Deadline to pass to the output reader, which a test can expire after observing exit.
+    #[cfg(feature = "test-tools")]
+    pub test_deadline: Instant,
     /// Resource usage and optional limit observations (D18).
     pub accounting: Accounting,
 }
@@ -221,6 +231,15 @@ async fn run_inner(
     accepted: Option<oneshot::Sender<()>>,
 ) -> io::Result<Finished> {
     let started = Instant::now();
+    #[cfg(feature = "test-tools")]
+    let test_failure = match std::env::var_os("PROXENOS_TEST_SUPERVISION_FAILURE_FILE") {
+        Some(path) => tokio::fs::read_to_string(path).await.ok(),
+        None => None,
+    };
+    #[cfg(feature = "test-tools")]
+    let test_failure = test_failure.as_deref().filter(|mode| {
+        mode.starts_with("version-") == launch.args.last().is_some_and(|arg| arg == "--version")
+    });
     let mut command = Command::new(&launch.program);
     command
         .args(&launch.args)
@@ -269,6 +288,8 @@ async fn run_inner(
                     elapsed: started.elapsed(),
                     last_output: None,
                     error: None,
+                    #[cfg(feature = "test-tools")]
+                    test_deadline: launch.deadline,
                     accounting: platform::empty_accounting(memory_limit_bytes),
                 }),
             };
@@ -281,63 +302,150 @@ async fn run_inner(
     let err = child.stderr.take().expect("stderr was piped");
     let mut stdout = Captured::default();
     let mut stderr = Captured::default();
-    let (ending, read_result) = {
+    let note_error = |error| (Instant::now(), error);
+    #[cfg(feature = "test-tools")]
+    let expire_after_stdout = matches!(
+        test_failure,
+        Some("version-cap" | "version-stop" | "turn-stop")
+    );
+    #[cfg(feature = "test-tools")]
+    let deadline_ready = Notify::new();
+    let ((ending, watch_error), read_error) = {
         let read = async {
             let (out, err) = tokio::join!(
-                stdout.read(out, launch.capture_limit, started),
-                stderr.read(err, launch.capture_limit, started)
+                stdout.read(
+                    out,
+                    launch.capture_limit,
+                    started,
+                    #[cfg(feature = "test-tools")]
+                    expire_after_stdout.then_some(&deadline_ready),
+                ),
+                stderr.read(
+                    err,
+                    launch.capture_limit,
+                    started,
+                    #[cfg(feature = "test-tools")]
+                    None,
+                )
             );
-            out.and(err)
+            out.and(err).err().map(note_error)
+        };
+        let expires = async {
+            #[cfg(feature = "test-tools")]
+            if expire_after_stdout || test_failure == Some("turn-exit") {
+                deadline_ready.notified().await;
+                return;
+            }
+            tokio::time::sleep_until(launch.deadline.into()).await;
         };
         let watch = async {
-            let remaining = launch.deadline.saturating_duration_since(Instant::now());
-            #[cfg(unix)]
-            let ending = tokio::select! {
-                biased;
-                result = child.wait_for_exit() => match result? {
-                    Ending::Exited => return Ok(Ending::Exited),
-                    ending => ending,
-                },
-                () = cancel.cancelled() => Ending::Cancelled,
-                () = tokio::time::sleep(remaining) => Ending::TimedOut,
+            let outcome = {
+                let exit = child.wait_for_exit();
+                #[cfg(feature = "test-tools")]
+                let mut exit = pin!(exit);
+                #[cfg(feature = "test-tools")]
+                let exit = {
+                    // Enter the biased select with both exit and expiry ready.
+                    let completed = if test_failure == Some("turn-exit") {
+                        let result = exit.as_mut().await;
+                        deadline_ready.notify_one();
+                        Some(result)
+                    } else {
+                        None
+                    };
+                    async move {
+                        match completed {
+                            Some(result) => result,
+                            None => exit.await,
+                        }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    result = exit => {
+                        #[cfg(windows)]
+                        let result = result.map(|()| Ending::Exited);
+                        result
+                    },
+                    () = cancel.cancelled() => Ok(Ending::Cancelled),
+                    () = expires => Ok(Ending::TimedOut),
+                }
             };
-            #[cfg(windows)]
-            let ending = tokio::select! {
-                biased;
-                result = child.wait_for_exit() => return result.map(|()| Ending::Exited),
-                () = cancel.cancelled() => Ending::Cancelled,
-                () = tokio::time::sleep(remaining) => Ending::TimedOut,
-            };
-            // Tests time this line, which is before D6's grace. A release build prints nothing.
-            #[cfg(feature = "test-tools")]
-            eprintln!("proxenos: supervisor stopping child");
-            child.stop().await?;
-            Ok(ending)
+            if let Ok(ending) = outcome
+                && !matches!(ending, Ending::Exited)
+            {
+                // Tests time this line, which is before D6's grace.
+                #[cfg(feature = "test-tools")]
+                eprintln!("proxenos: supervisor stopping child");
+                let stopped = child.stop().await;
+                #[cfg(feature = "test-tools")]
+                let stopped = if matches!(
+                    test_failure,
+                    Some("version-stop" | "turn-stop" | "turn-stop-on-disconnect")
+                ) {
+                    stopped.and(Err(io::Error::other("injected stop failure")))
+                } else {
+                    stopped
+                };
+                (ending, stopped.err().map(note_error))
+            } else {
+                (Ending::Exited, outcome.err().map(note_error))
+            }
         };
         let mut read = pin!(read);
         let mut watch = pin!(watch);
         tokio::select! {
             result = &mut read => (watch.await, result),
-            ending = &mut watch => (ending, tokio::time::timeout(DRAIN, read).await.unwrap_or(Ok(()))),
+            ending = &mut watch => (ending, tokio::time::timeout(DRAIN, read).await.unwrap_or_default()),
         }
     };
     // Close the group or job even when a reader or the stop failed. Preserve the first error
     // alongside the dispatch evidence and accounting that were already observed.
     let (status, accounting) = child.finish().await;
+    let deadline = launch.deadline;
+    #[cfg(feature = "test-tools")]
+    let (deadline, status) = match (test_failure, ending) {
+        // Make the cleanup or output read observe expiry only after the exit has won.
+        // Leave the watch's selected ending and the actual process cleanup intact.
+        (Some("turn-reap"), Ending::Exited) => (
+            started - Duration::from_secs(1),
+            status.and(Err(io::ErrorKind::TimedOut.into())),
+        ),
+        (Some("turn-reap-early"), Ending::Exited) => {
+            (deadline, status.and(Err(io::ErrorKind::TimedOut.into())))
+        }
+        (Some("turn-exit"), Ending::Exited) => (started - Duration::from_secs(1), status),
+        _ => (deadline, status),
+    };
     let code = status.as_ref().ok().and_then(ExitStatus::code);
     let signal = status.as_ref().ok().and_then(platform::exit_signal);
-    let ending_kind = ending.as_ref().copied().unwrap_or(Ending::Exited);
-    let error = ending.err().or(status.err()).or(read_result.err());
+    let stop_failed = watch_error.is_some() && !matches!(ending, Ending::Exited);
+    let error = watch_error
+        .or_else(|| status.err().map(note_error))
+        .or(read_error);
+    // Keep a selected deadline stop even when it fails. For an ordinary exit or a
+    // failed exit wait, distinguish errors observed past the launch deadline from
+    // ones under the supervisor's own budgets.
+    let ending = match ending {
+        Ending::Exited if matches!(error, Some((observed, _)) if observed >= deadline) => {
+            Ending::TimedOut
+        }
+        Ending::TimedOut => Ending::TimedOut,
+        _ if stop_failed => Ending::Exited,
+        ending => ending,
+    };
     Ok(Finished {
         spawned: true,
-        ending: ending_kind,
+        ending,
         code,
         signal,
         elapsed: started.elapsed(),
         last_output: stdout.last_output.max(stderr.last_output),
         stdout,
         stderr,
-        error,
+        error: error.map(|(_, error)| error),
+        #[cfg(feature = "test-tools")]
+        test_deadline: deadline,
         accounting,
     })
 }

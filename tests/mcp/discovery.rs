@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::common::{Server, WAIT, text};
+use crate::common::{EXIT_WAIT, Server, WAIT, text};
 use crate::provider_support::{Fleet, assert_observed_failure, call, turn};
 
 fn install(file: &Path) {
@@ -196,18 +196,32 @@ fn failed_version_check_stays_listed_and_recovers_on_call() {
 }
 
 #[test]
-fn version_probe_timeout_reaches_the_call_as_a_typed_failure() {
+fn version_probe_cap_is_a_launch_failure_and_is_not_cached() {
     let fleet = Fleet::new(&["codex"]);
-    version(&fleet, "codex", json!({"sleep_ms":60000}));
-    let mut server = fleet.server("claude");
-    server.start_call(17, "codex", json!({"prompt":"deadline"}));
-    let frame = server
-        .next_frame(Instant::now() + Duration::from_secs(30))
-        .unwrap();
+    version(
+        &fleet,
+        "codex",
+        json!({"stdout": "ready", "wait_for": fleet.root.join("hold-probe-open")}),
+    );
+    let (command, failure_file) = fleet.supervision_test_command("claude");
+    fs::write(&failure_file, "version-cap").unwrap();
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    server.start_call(
+        17,
+        "codex",
+        json!({"prompt": "probe cap", "timeout_ms": 14_400_000}),
+    );
+    let frame = server.next_frame(Instant::now() + EXIT_WAIT).unwrap();
     assert_eq!(frame["id"], 17);
     let failed: Value = serde_json::from_str(text(&frame)).unwrap();
-    assert_observed_failure(&failed, "timeout", "Version check exceeded its deadline");
-    assert_eq!(fleet.records().len(), 1);
+    assert_observed_failure(
+        &failed,
+        "launch",
+        "Version check exceeded the ten-second probe limit",
+    );
+    assert_eq!(version_probes(&fleet), 1);
+    fs::remove_file(failure_file).unwrap();
     version(
         &fleet,
         "codex",
@@ -216,6 +230,42 @@ fn version_probe_timeout_reaches_the_call_as_a_typed_failure() {
     let again = call(&mut server, "codex", json!({"prompt": "after timeout"}));
     assert_observed_failure(&again, "launch", "exit code 1");
     assert_eq!(fleet.records().len(), 2, "a timed-out probe was cached");
+}
+
+#[test]
+fn call_deadline_survives_a_version_probe_stop_error() {
+    let fleet = Fleet::new(&["agy"]);
+    version(
+        &fleet,
+        "agy",
+        json!({"stdout": "ready", "wait_for": fleet.root.join("hold-probe-open")}),
+    );
+    let (command, failure_file) = fleet.supervision_test_command("claude");
+    fs::write(failure_file, "version-stop").unwrap();
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    assert_eq!(listed(&mut server), ["antigravity", "antigravity-reply"]);
+
+    server.start_call(
+        17,
+        "antigravity",
+        json!({"prompt": "deadline during probe", "timeout_ms": 3_600_000}),
+    );
+    let frame = server.next_frame(Instant::now() + EXIT_WAIT).unwrap();
+    assert_eq!(frame["id"], 17);
+    let failed: Value = serde_json::from_str(text(&frame)).unwrap();
+    assert_observed_failure(&failed, "timeout", "Version check exceeded its deadline");
+    assert!(
+        failed["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("injected stop failure"),
+        "{failed}"
+    );
+    assert!(failed["observed"]["passed"].is_null(), "{failed}");
+    let records = fleet.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["args"], json!(["--version"]));
 }
 
 #[test]

@@ -329,6 +329,9 @@ impl Registry {
             if let Some((id, notes)) = recovery
                 && finished.spawned
                 && (matches!(finished.ending, Ending::TimedOut | Ending::Cancelled)
+                    || attempt.error.as_ref().is_some_and(|error| {
+                        matches!(error.kind, FailureKind::Timeout | FailureKind::Cancellation)
+                    })
                     || finished.signal.is_some()
                     || is_memory_limit(finished))
             {
@@ -339,7 +342,11 @@ impl Registry {
                     thread_id: result.report.thread_id.take(),
                     ..Report::default()
                 };
-                break Err(error);
+                break Err(if error.kind == FailureKind::Timeout {
+                    after_start_timeout(p, finished, error)
+                } else {
+                    error
+                });
             }
             let prior_thread = retry.then(|| result.report.thread_id.take()).flatten();
             let expected = turn
@@ -378,18 +385,19 @@ impl Registry {
                     ));
                 }
                 Ending::TimedOut => {
-                    let mut failure = Failure::new(
+                    let failure = Failure::new(
                         FailureKind::Timeout,
-                        "The provider exceeded the call's deadline. Edits on disk are not rolled back.",
+                        if finished.spawned {
+                            "The provider exceeded the call's deadline."
+                        } else {
+                            "The launch wait exceeded the call's deadline before the provider started."
+                        },
                     );
-                    if let Some(hint) = p.empty_stdout_timeout_hint
-                        && finished.spawned
-                        && finished.stdout.total == 0
-                    {
-                        failure.message.push(' ');
-                        failure.message.push_str(hint);
-                    }
-                    break Err(failure);
+                    break Err(if finished.spawned || retry {
+                        after_start_timeout(p, finished, failure)
+                    } else {
+                        failure
+                    });
                 }
                 Ending::Cancelled => {
                     break Err(Failure::new(
@@ -571,6 +579,20 @@ fn is_memory_limit(finished: &Finished) -> bool {
     {
         finished.accounting.memory_limit_exceeded && finished.code != Some(0)
     }
+}
+
+fn after_start_timeout(provider: &Provider, finished: &Finished, mut failure: Failure) -> Failure {
+    failure
+        .message
+        .push_str(" Edits on disk are not rolled back.");
+    if let Some(hint) = provider.empty_stdout_timeout_hint
+        && finished.spawned
+        && finished.stdout.total == 0
+    {
+        failure.message.push(' ');
+        failure.message.push_str(hint);
+    }
+    failure
 }
 
 async fn write_diagnostic(message: String) {
@@ -822,28 +844,28 @@ async fn launch(
         && !is_memory_limit(&done)
         && matches!(done.ending, Ending::Exited)
     {
+        #[cfg(feature = "test-tools")]
+        let deadline = done.test_deadline;
         read_output(output, deadline, cancel, activity).await
     } else {
         Ok((Vec::new(), 0))
     };
     scratch.finish().await;
-    let supervision = done.error.take();
-    let is_supervision = supervision.is_some();
     let (bytes, file_bytes, read_error) = match read {
         Ok((bytes, file_bytes)) => (bytes, file_bytes, None),
         Err(error) => (Vec::new(), 0, Some(error)),
     };
-    let (read_kind, read_msg) = read_error.map_or((FailureKind::Capture, None), |failure| {
-        (failure.kind, Some(failure.message))
-    });
-    let kind = [read_kind, FailureKind::Unknown][usize::from(is_supervision)];
-    let prefix =
-        ["", "Supervision failed after starting the provider: "][usize::from(is_supervision)];
-    let error = supervision
-        .as_ref()
-        .map(ToString::to_string)
-        .or(read_msg)
-        .map(|msg| Failure::new(kind, format!("{prefix}{msg}")));
+    let error = match done.error.take() {
+        Some(error) if matches!(done.ending, Ending::TimedOut) => Some(Failure::new(
+            FailureKind::Timeout,
+            format!("Supervision exceeded the call's deadline: {error}."),
+        )),
+        Some(error) => Some(Failure::new(
+            FailureKind::Unknown,
+            format!("Supervision failed after starting the provider: {error}"),
+        )),
+        None => read_error,
+    };
     Ok(Attempt {
         finished: done,
         output: String::from_utf8_lossy(&bytes).into_owned(),
