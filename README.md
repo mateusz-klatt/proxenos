@@ -12,16 +12,17 @@ looks after other agents.
 **What works:**
 - seven provider adapters, including Cursor Agent with a recorded native start and reply on macOS;
 - start and reply tools for each, with remembered sessions;
-- background delegations with `await` and `cancel`;
+- background delegations with `await` and `cancel`; a finished result whose body has been evicted reports `expired`, with a tombstone while the tombstone is retained (then `tombstone: null`), and `unknown` is kept for handles the current server process never issued;
 - process-tree supervision with resource accounting;
 - a result envelope with one top-level `failure`;
 - withholding of sign-in material from failure text;
 - `integrate` and `doctor` for Claude Code and Codex CLI;
 - `usage` accepts all seven providers. Codex, Claude, Antigravity, Copilot, and Grok can report
   subscription windows. Cursor reports the plan tier, and Kimi reports that quota is unavailable.
+- model and effort hints from an offline catalogue in the tool schemas; unlisted models are still accepted.
 
 **Still planned:**
-- role texts and the `expert` parameter, and the model catalogue and its overlay, both described in the [architecture](docs/architecture.md);
+- role texts and the `expert` parameter, and a user overlay for the model catalogue, both described in the [architecture](docs/architecture.md) ([#80](https://github.com/mateusz-klatt/proxenos/issues/80));
 - a read-only mode for Grok ([#44](https://github.com/mateusz-klatt/proxenos/issues/44));
 - re-supplying instructions on a reply after a server restart ([#36](https://github.com/mateusz-klatt/proxenos/issues/36)).
 
@@ -52,13 +53,13 @@ v0.1.1. All runs used one Windows 11 x86-64 host.
 ## Install a release
 
 Download the archive for your system and [checksums.txt][checksums] into the same directory.
-[Proxenos v0.1.1 release](https://github.com/mateusz-klatt/proxenos/releases/tag/v0.1.1)
+[Proxenos v0.1.2 release](https://github.com/mateusz-klatt/proxenos/releases/tag/v0.1.2)
 
 | System | x86-64 (amd64) | ARM64 |
 | --- | --- | --- |
-| Linux | [proxenos_0.1.1_linux_amd64.tar.gz][linux-amd64] | [proxenos_0.1.1_linux_arm64.tar.gz][linux-arm64] |
-| macOS | [proxenos_0.1.1_darwin_amd64.tar.gz][macos-amd64] (Intel) | [proxenos_0.1.1_darwin_arm64.tar.gz][macos-arm64] (Apple silicon) |
-| Windows | [proxenos_0.1.1_windows_amd64.zip][windows-amd64] | [proxenos_0.1.1_windows_arm64.zip][windows-arm64] |
+| Linux | [proxenos_0.1.2_linux_amd64.tar.gz][linux-amd64] | [proxenos_0.1.2_linux_arm64.tar.gz][linux-arm64] |
+| macOS | [proxenos_0.1.2_darwin_amd64.tar.gz][macos-amd64] (Intel) | [proxenos_0.1.2_darwin_arm64.tar.gz][macos-arm64] (Apple silicon) |
+| Windows | [proxenos_0.1.2_windows_amd64.zip][windows-amd64] | [proxenos_0.1.2_windows_arm64.zip][windows-arm64] |
 
 From the download directory, check the archive with GNU `sha256sum` (`gsha256sum` with
 Homebrew Coreutils on macOS, or `sha256sum` in Git Bash on Windows). Confirm that your archive
@@ -73,7 +74,7 @@ attestations. Substitute the name of the archive you downloaded.
 [GitHub CLI verification](https://cli.github.com/manual/gh_attestation_verify)
 
 ```sh
-gh attestation verify proxenos_0.1.1_linux_amd64.tar.gz --repo mateusz-klatt/proxenos
+gh attestation verify proxenos_0.1.2_linux_amd64.tar.gz --repo mateusz-klatt/proxenos
 ```
 
 To also verify the signature on `checksums.txt`, download [checksums.txt.sigstore.json][bundle]
@@ -97,16 +98,16 @@ directory on your `PATH`. If you change `PATH`, open a new terminal before check
 proxenos --version
 ```
 
-It should print `proxenos 0.1.1`. Then [connect a client](#connect-a-client).
+It should print `proxenos 0.1.2`. Then [connect a client](#connect-a-client).
 
-[checksums]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/checksums.txt
-[bundle]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/checksums.txt.sigstore.json
-[linux-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/proxenos_0.1.1_linux_amd64.tar.gz
-[linux-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/proxenos_0.1.1_linux_arm64.tar.gz
-[macos-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/proxenos_0.1.1_darwin_amd64.tar.gz
-[macos-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/proxenos_0.1.1_darwin_arm64.tar.gz
-[windows-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/proxenos_0.1.1_windows_amd64.zip
-[windows-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/proxenos_0.1.1_windows_arm64.zip
+[checksums]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.2/checksums.txt
+[bundle]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.2/checksums.txt.sigstore.json
+[linux-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.2/proxenos_0.1.2_linux_amd64.tar.gz
+[linux-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.2/proxenos_0.1.2_linux_arm64.tar.gz
+[macos-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.2/proxenos_0.1.2_darwin_amd64.tar.gz
+[macos-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.2/proxenos_0.1.2_darwin_arm64.tar.gz
+[windows-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.2/proxenos_0.1.2_windows_amd64.zip
+[windows-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.2/proxenos_0.1.2_windows_arm64.zip
 
 ## Install from source
 
