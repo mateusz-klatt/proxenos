@@ -12,12 +12,13 @@ looks after other agents.
 An MCP client, such as Claude Code or Codex CLI, starts one `proxenos mcp --client <client>`
 process. That process offers a start tool and a `-reply` tool for every provider CLI it finds
 except the client's own, plus `await`, `cancel` and `usage`. On a delegation call with the default
-`wait: true`, it starts the provider CLI, supervises its process tree with a deadline, cancellation
-and cleanup, and returns one result envelope to the same conversation. With `wait: false`, it
-runs the delegation in the background and returns a handle that the client checks with `await` or
-stops with `cancel`. The envelope carries a top-level `failure` (`null` on success), separates what
-Proxenos `observed` (exit status, timings, resource use, git changes) from what the provider
-`reported` (its answer and thread ID), and lists what it does not claim (`not_claimed`).
+`wait: true`, it starts the provider CLI, supervises its process tree with a deadline,
+cancellation and cleanup, and returns one result envelope to the same conversation. With `wait:
+false`, once the call is admitted and its checks pass, it runs the delegation in the background
+and returns a handle that the client checks with `await` or asks to stop with `cancel`. The
+envelope carries a top-level `failure` (`null` on success), separates what Proxenos `observed`
+(exit status, timings, resource use, git changes) from what the provider `reported` (its answer
+and thread ID), and lists what it does not claim (`not_claimed`).
 
 ```mermaid
 sequenceDiagram
@@ -134,11 +135,11 @@ It should print `proxenos 0.1.2`. Then [connect a client](#connect-a-client).
 
 ## Install with Cargo
 
-Proxenos is also published on [crates.io](https://crates.io/crates/proxenos). Cargo builds it
-from source, so it needs Rust 1.100 or newer, and the resulting binary is not signed. In the
-[GitHub release](#install-a-release) above, the macOS binaries are signed and notarized, the
-Windows binaries are Authenticode-signed, and the Linux binaries are unsigned (covered by the
-Cosign-signed checksums and build provenance attestations).
+Proxenos is also published on [crates.io](https://crates.io/crates/proxenos). Cargo builds it from
+source, so it needs Rust 1.100 or newer, and the resulting binary does not carry the release
+signatures. In the [GitHub release](#install-a-release) above, the macOS binaries are signed and
+notarized, the Windows binaries are Authenticode-signed, and the Linux binaries are unsigned
+(covered by the Cosign-signed checksums and build provenance attestations).
 
 Put Cargo's bin directory on your `PATH` (normally `~/.cargo/bin` on Unix or
 `%USERPROFILE%\.cargo\bin` on Windows) before running `proxenos --version`.
