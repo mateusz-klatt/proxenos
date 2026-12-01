@@ -1,10 +1,13 @@
 # 007. Transport failure kind
 
+Status: proposed; owner/coordinator decision pending.
+
 On 2026-12-01, GitHub Copilot CLI 1.0.117 exited with code 1 after repeated model-provider
-connection timeouts (`[ETIMEDOUT]`), emitting `session.error` events in its session stream with
-empty standard error. Proxenos reported `failure.kind = "unknown"` (`"Copilot reported exit code
-1."`) and `reported.diagnostic: null`, leaving callers unable to distinguish a transient
-transport or upstream outage from a bug.
+connection timeouts (`[ETIMEDOUT]`), emitting `session.error` events in its session-store log
+(`~/.copilot/session-state/<id>/events.jsonl`; stdout capture was not retained) with empty standard
+error. Proxenos reported `failure.kind = "unknown"` (`"Copilot reported exit code 1."`) and
+`reported.diagnostic: null`, leaving callers unable to distinguish a transient transport or upstream
+outage from a bug.
 
 None of the existing D2 failure kinds fits without misleading the caller: `timeout` indicates
 that the delegation's `timeout_ms` deadline (or Antigravity's `--print-timeout`) elapsed,
@@ -19,8 +22,9 @@ establish whether a retry will succeed, whether other providers or endpoints are
 whether tool calls ran earlier in the session before the transport failure.
 
 Compatibility: the envelope keeps `schema_version: 1`. A client that matches `failure.kind`
-exhaustively sees a value it did not know before; runs that used to report `unknown` or
-`abnormal_exit` for these errors now report `transport`. A client that branches only on whether
-the top-level `failure` is `null` is unaffected. In the same change, a Copilot run that completed
-its final answer and then exited non-zero now reports success instead of `abnormal_exit`, with the
-exit code kept in `observed`.
+exhaustively sees a value it did not know before (`"transport"`). For those reclassified failures,
+the change preserves `failure == null` checks because runs that used to report `unknown` or
+`abnormal_exit` still report a non-null failure (`transport`). By contrast, Copilot's narrow
+late-exit acceptance (only when a terminal `result` record carries integer `exitCode: 0` after a
+completed main-agent answer and a non-crash exit status) flips `failure == null` from error to
+success for the affected runs, while keeping the non-zero exit code in `observed`.

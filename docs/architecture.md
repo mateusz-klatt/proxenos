@@ -187,10 +187,14 @@ their 2 KiB truncation. The detector also applies to `observed.failure.message`,
   `status == "SUCCESS"` with a non-empty `response`) and supervision later records an observed
   failure such as `abnormal_exit` or `timeout`, the final envelope has `observed.state == "failed"`
   with `reported.content` (and any `observed.content_file`) intact. For Copilot specifically, a
-  genuine completed main-agent final answer followed by a late non-zero exit status (with no
-  subsequent error/abort and no failing `result` exit code) finishes as `"finished"` with
-  `failure: null`, keeping the exit code in `observed.attempts[].exit_code` and a redacted late-exit
-  diagnostic alongside a `not_claimed` caveat.
+  genuine completed main-agent final answer followed by a terminal `result` with integer
+  `exitCode: 0` and a non-crash late non-zero exit status (Unix `1..=128`, Windows `< 0xC0000000`,
+  never a signal, no error/abort in that turn, consistent session IDs, and no malformed JSON after
+  the final answer or truncated capture) finishes as `"finished"` with `failure: null`, keeping the
+  exit code in `observed.attempts[].exit_code` and a redacted late-exit diagnostic alongside a
+  `not_claimed` caveat (inert until a verbatim stdout capture shows that late-exit shape). On
+  exit `0` with `result.exitCode == 0`, any main-session `session.error` alongside a completed
+  answer keeps success and surfaces its redacted text in `reported.diagnostic`.
 - Otherwise, `redact_report` makes one all-or-nothing taint decision per `Report`. A `Report` is
   tainted if **any** of the following holds:
   - the linear-time heuristic detector matches anywhere in `reported.failure.message` (cue
@@ -679,25 +683,48 @@ with `"Execution failed: Failed to get response from the AI model ... [ETIMEDOUT
 retained from those production failures (raw `events.jsonl` omits ephemeral events and the terminal
 `result` record and includes `session.shutdown` plus private prompts/tool output), full stdout
 captures for both a Copilot transport failure and a late non-zero exit after a completed turn remain
-unmeasured. Based on the observed `session.error` shapes and existing stdout captures:
+unmeasured. `session.shutdown` is not inspected by the adapter, and it is unknown whether Copilot
+emits `session.shutdown` on `--output-format json` stdout. Based on the observed `session.error`
+shapes and existing stdout captures:
 
-- Main-session `session.error` events (ignoring subagent events and recovered earlier-turn errors
-  when a later turn completes cleanly) classify into `authentication`, `quota` (extracting
-  text-derived `reset_at`), `refusal`, `transport` (structured `transport`/`network` types or codes,
-  HTTP `408` and `5xx` status codes, or transport/connect/5xx failure messages), or `unknown`. For
-  non-authentication errors, Proxenos copies the error message into `reported.diagnostic` (appending
-  any non-empty standard error) subject to D2 redaction and preserves a confirmed non-foreign
-  `reported.thread_id`.
-- When Copilot exits with a non-zero exit status (not terminated by a signal) after a genuine
-  completed main-agent final answer (no `session.error` or `abort` in or after that turn, no CLI
-  auth/session error on standard error, and `result.exitCode` either `0` or absent before exit),
-  Proxenos accepts the turn as `"finished"` with `failure: null`, persists the confirmed start
-  settings (D19), keeps the exit code in `observed.attempts[].exit_code`, records the late exit
-  status (plus any standard error, subject to D2 redaction) in `reported.diagnostic`, and adds a
-  `not_claimed` entry noting that post-answer work or cleanup may not have completed cleanly. What
-  this cannot do: Proxenos cannot determine whether a late non-zero exit lost file flushes, hooks,
-  or session history written after the final assistant message, and stdout exceeding the 4 MiB
-  capture limit still cannot confirm a completed turn.
+- Main-session `session.error` events (ignoring subagent events) classify structured fields first in
+  order: `authentication` (`401`/`403`, `errorType: "authorization"`/`"authentication"`), `quota`
+  (`402`/`429`, `errorType: "quota"`/`"rate_limit"`, `errorCode: "quota_exceeded"`, extracting
+  text-derived `reset_at`), `refusal` (`errorType: "refusal"`,
+  `errorCode: "content_filter"`/`"content_policy_violation"`), and `transport` (`408`/`5xx`,
+  `errorType: "transport"`/`"network"`, transport/upstream `errorCode`s), leaving any other `4xx` as
+  `unknown` rather than falling through to text markers. Without a matching structured field, text
+  fallback matches authentication/quota/refusal phrases, explicit `CAPIError: 5xx` (`CAPIError: 4xx`
+  stays `unknown`), or specific connection/timeout markers (`ETIMEDOUT`, `ECONNRESET`, `ECONNREFUSED`,
+  `"error sending request for url"`, `"client error (connect)"`, `"operation timed out"`).
+  Proxenos keeps the original `errorType`/`errorCode`/`message` casing for `failure.message` and
+  `reported.diagnostic` (folding case only on copies used for classification) so case-sensitive D2
+  redaction detectors still see unlowered strings, and `cli_failure` inspects only the first line
+  of standard error (`"Error: No authentication information found."` or `"Error: No session, task, or name matched '<id>'."`).
+  For failed non-authentication errors, Proxenos copies the error text into `reported.diagnostic`
+  (appending any non-empty standard error) subject to D2 redaction and preserves a confirmed
+  non-foreign `reported.thread_id`.
+- On process exit `0` with unambiguous matching `result` (`exitCode == 0`) and consistent session
+  IDs, Copilot keeps its pre-PR completion semantics: a completed main-agent answer stays `"finished"`
+  even if a main-session `session.error` or `abort` appeared earlier in the stream or after the
+  final answer in the same turn, surfacing the latest `session.error` text in `reported.diagnostic`
+  (plus any non-empty standard error, subject to D2 redaction) instead of dropping the answer.
+- When Copilot exits non-zero with a non-crash exit status (Unix `1..=128`, Windows `< 0xC0000000`,
+  never signals with `code: None`) after a genuine completed main-agent final answer, Proxenos
+  accepts the turn as `"finished"` with `failure: null` only when a terminal `result` record is
+  present with integer `exitCode == 0`, no conflicting `result` or `session.start` records exist
+  (an earlier non-zero `result.exitCode` is never erased by a later `0`), session IDs agree across
+  `session.start`, `result`, and expected `thread_id`, no `session.error` or `abort` occurred in
+  the final turn, no malformed JSON line followed the final answer, stdout is not truncated, and
+  `cli_failure` did not match the first stderr line. When accepted, Proxenos persists the confirmed
+  start settings (D19), keeps the exit code in `observed.attempts[].exit_code`, records the late
+  exit status (plus any standard error, subject to D2 redaction) in `reported.diagnostic`, and adds a
+  `not_claimed` entry noting that post-answer work or cleanup may not have completed cleanly. Because
+  no real Copilot `--output-format json` stdout capture is known to pair a terminal integer
+  `exitCode: 0` `result` with a non-zero process exit, this rule is inert until a verbatim capture
+  shows the late-exit shape. What this cannot do: Proxenos cannot determine whether a late non-zero
+  exit lost file flushes, hooks, or session history written after the final assistant message, and
+  stdout exceeding the 4 MiB capture limit still cannot confirm a completed turn.
 
 Grok Build 1.0.92 completed a Linux headless start and an explicit UUID resume using its
 documented custom-model configuration and an isolated local endpoint. On start, Proxenos chooses
@@ -1994,9 +2021,10 @@ scope of Iris claims.
   Proxenos process dies or exits at D4's shutdown bound, or same-user renames/unlinks on Unix, and
   Proxenos forwards `SSH_*` unchanged without reconciling Antigravity's file vs keyring token
   stores.
-- Accepting a genuine completed main-agent final answer when Copilot exits non-zero at the end (D5)
-  cannot establish whether post-answer hooks, cleanup, or session persistence after that message
-  succeeded or lost work.
+- Accepting a genuine completed main-agent final answer when Copilot exits with a non-crash non-zero
+  status after a terminal integer `exitCode: 0` `result` record (D5; inert until a verbatim stdout
+  capture shows that shape) cannot establish whether post-answer hooks, cleanup, or session
+  persistence after that message succeeded or lost work.
 
 ## 5. Not yet known
 

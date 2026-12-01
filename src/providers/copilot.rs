@@ -100,13 +100,67 @@ fn extract_reset_at(message: &str, lower: &str) -> Option<String> {
         })
 }
 
-fn is_transport_error(
+const TEXT_CLASSIFIERS: &[(FailureKind, &[&str])] = &[
+    (
+        FailureKind::Authentication,
+        &[
+            "authorization error",
+            "you may need to run /login",
+            "authentication failed",
+            "401 unauthorized",
+        ],
+    ),
+    (
+        FailureKind::Quota,
+        &[
+            "exceeded your monthly quota",
+            "quota_exceeded",
+            "usage limit",
+            "rate limit",
+            "too many requests",
+        ],
+    ),
+    (
+        FailureKind::Refusal,
+        &[
+            "content filtering",
+            "content policy",
+            "content_policy_violation",
+        ],
+    ),
+];
+
+const TRANSPORT_NEEDLES: &[&str] = &[
+    "etimedout",
+    "econnreset",
+    "econnrefused",
+    "error sending request for url",
+    "client error (connect)",
+    "operation timed out",
+];
+
+fn structured_session_kind(
     error_type: Option<&str>,
     error_code: Option<&str>,
     status_code: Option<u64>,
-    lower: &str,
-) -> bool {
-    matches!(error_type, Some("transport" | "network"))
+) -> Option<FailureKind> {
+    if matches!(error_type, Some("authorization" | "authentication"))
+        || matches!(status_code, Some(401 | 403))
+    {
+        Some(FailureKind::Authentication)
+    } else if matches!(error_type, Some("quota" | "rate_limit"))
+        || error_code == Some("quota_exceeded")
+        || matches!(status_code, Some(402 | 429))
+    {
+        Some(FailureKind::Quota)
+    } else if error_type == Some("refusal")
+        || matches!(
+            error_code,
+            Some("content_filter" | "content_policy_violation")
+        )
+    {
+        Some(FailureKind::Refusal)
+    } else if matches!(error_type, Some("transport" | "network"))
         || matches!(
             error_code,
             Some(
@@ -118,99 +172,63 @@ fn is_transport_error(
             )
         )
         || matches!(status_code, Some(408 | 500..=599))
-        || [
-            "failed to get response from the ai model",
-            "error sending request for url",
-            "client error (connect)",
-            "etimedout",
-            "econnreset",
-            "econnrefused",
-            "enotfound",
-            "eai_again",
-            "enetunreach",
-            "ehostunreach",
-            "socket hang up",
-            "connection reset",
-            "connection refused",
-            "connection timed out",
-            "operation timed out",
-            "bad gateway",
-            "service unavailable",
-            "gateway timeout",
-            "internal server error",
-            "capierror: 500",
-            "capierror: 502",
-            "capierror: 503",
-            "capierror: 504",
-        ]
+    {
+        Some(FailureKind::Transport)
+    } else if status_code.is_some_and(|status| (400..500).contains(&status)) {
+        Some(FailureKind::Unknown)
+    } else {
+        None
+    }
+}
+
+fn capi_error_status(lower: &str) -> Option<u16> {
+    lower.match_indices("capierror:").find_map(|(pos, needle)| {
+        let rest = lower[pos + needle.len()..].trim_start();
+        let len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        (len == 3).then(|| rest[..3].parse().ok()).flatten()
+    })
+}
+
+fn classify_text_error(lower: &str) -> FailureKind {
+    if let Some(kind) = TEXT_CLASSIFIERS.iter().find_map(|&(kind, needles)| {
+        needles
+            .iter()
+            .any(|needle| lower.contains(needle))
+            .then_some(kind)
+    }) {
+        return kind;
+    }
+    if let Some(status) = capi_error_status(lower)
+        && (400..=599).contains(&status)
+    {
+        return if status >= 500 {
+            FailureKind::Transport
+        } else {
+            FailureKind::Unknown
+        };
+    }
+    if TRANSPORT_NEEDLES
         .iter()
         .any(|needle| lower.contains(needle))
+    {
+        FailureKind::Transport
+    } else {
+        FailureKind::Unknown
+    }
 }
 
 // Only CLI error events reach this classifier, never assistant answers or tool output.
 fn classify_session_error(data: &Value) -> Failure {
-    let error_type = data["errorType"].as_str().map(str::to_ascii_lowercase);
-    let error_code = data["errorCode"].as_str().map(str::to_ascii_lowercase);
+    let raw_type = data["errorType"].as_str();
+    let raw_code = data["errorCode"].as_str();
     let status_code = data["statusCode"].as_u64();
-    let message = session_error_message(
-        data,
-        error_type.as_deref(),
-        error_code.as_deref(),
-        status_code,
-    );
+    // Preserve provider casing in Failure.message/diagnostic so case-sensitive D2 redaction detectors match.
+    let message = session_error_message(data, raw_type, raw_code, status_code);
+    let error_type = raw_type.map(str::to_ascii_lowercase);
+    let error_code = raw_code.map(str::to_ascii_lowercase);
     let lower = message.to_ascii_lowercase();
-    let kind = if matches!(
-        error_type.as_deref(),
-        Some("authorization" | "authentication")
-    ) || status_code == Some(401)
-        || [
-            "authorization error",
-            "you may need to run /login",
-            "authentication failed",
-            "401 unauthorized",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle))
-    {
-        FailureKind::Authentication
-    } else if error_type.as_deref() == Some("quota")
-        || error_code.as_deref() == Some("quota_exceeded")
-        || status_code == Some(402)
-        || [
-            "exceeded your monthly quota",
-            "quota_exceeded",
-            "usage limit",
-            "rate limit",
-            "too many requests",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle))
-    {
-        FailureKind::Quota
-    } else if error_type.as_deref() == Some("refusal")
-        || matches!(
-            error_code.as_deref(),
-            Some("content_filter" | "content_policy_violation")
-        )
-        || [
-            "content filtering",
-            "content policy",
-            "content_policy_violation",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle))
-    {
-        FailureKind::Refusal
-    } else if is_transport_error(
-        error_type.as_deref(),
-        error_code.as_deref(),
-        status_code,
-        &lower,
-    ) {
-        FailureKind::Transport
-    } else {
-        FailureKind::Unknown
-    };
+    let kind = structured_session_kind(error_type.as_deref(), error_code.as_deref(), status_code)
+        .unwrap_or_else(|| classify_text_error(&lower));
     let mut failure = Failure::new(kind, message);
     if kind == FailureKind::Quota {
         failure.reset_at = extract_reset_at(&failure.message, &lower);
@@ -221,30 +239,46 @@ fn classify_session_error(data: &Value) -> Failure {
 
 struct ParsedStream {
     result: Option<Value>,
+    result_conflict: bool,
     start_id: Option<String>,
+    start_conflict: bool,
     answer: Option<(String, Option<String>)>,
     ended: bool,
     turn_interrupted: bool,
+    malformed_after_answer: bool,
     last_error: Option<Failure>,
 }
 
 fn scan_stream(bytes: &[u8]) -> ParsedStream {
     let mut parsed = ParsedStream {
         result: None,
+        result_conflict: false,
         start_id: None,
+        start_conflict: false,
         answer: None,
         ended: false,
         turn_interrupted: false,
+        malformed_after_answer: false,
         last_error: None,
     };
     let mut turn_id = None;
-    for event in bytes
+    for line in bytes
         .split(|b| *b == b'\n')
         .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
     {
+        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            if parsed.answer.is_some() {
+                parsed.malformed_after_answer = true;
+            }
+            continue;
+        };
         if event["type"] == "result" {
-            parsed.result = Some(event);
+            if let Some(first) = &parsed.result
+                && first != &event
+            {
+                parsed.result_conflict = true;
+            }
+            parsed.result.get_or_insert(event);
             continue;
         }
         let data = &event["data"];
@@ -253,14 +287,18 @@ fn scan_stream(bytes: &[u8]) -> ParsedStream {
         }
         let next_id = data["turnId"].as_str();
         match event["type"].as_str() {
-            Some("session.start") => {
-                parsed.start_id = data["sessionId"].as_str().map(str::to_owned);
-            }
+            Some("session.start") => match data["sessionId"].as_str() {
+                Some(id) if parsed.start_id.as_deref().is_none_or(|prev| prev == id) => {
+                    parsed.start_id.get_or_insert_with(|| id.to_owned());
+                }
+                _ => parsed.start_conflict = true,
+            },
             Some("assistant.turn_start") => {
                 turn_id = next_id.map(str::to_owned);
                 parsed.answer = None;
                 parsed.ended = false;
                 parsed.turn_interrupted = false;
+                parsed.malformed_after_answer = false;
             }
             Some("assistant.message")
                 if next_id.is_some() && next_id == turn_id.as_deref() && !parsed.ended =>
@@ -298,10 +336,15 @@ fn scan_stream(bytes: &[u8]) -> ParsedStream {
 
 fn confirm_session_id<'a>(
     start_id: Option<&'a str>,
+    start_conflict: bool,
     result_id: Option<&'a str>,
+    result_conflict: bool,
     expected: Option<&str>,
 ) -> Result<&'a str, Failure> {
-    if start_id.is_some() && result_id.is_some() && start_id != result_id {
+    if start_conflict
+        || result_conflict
+        || (start_id.is_some() && result_id.is_some() && start_id != result_id)
+    {
         return Err(Failure::new(
             FailureKind::Unknown,
             "Copilot reported conflicting session UUIDs.",
@@ -340,6 +383,17 @@ fn apply_session_error(report: &mut Report, failure: Failure, confirmed_id: Opti
     report.failure = Some(failure);
 }
 
+fn is_acceptable_late_exit(code: i32) -> bool {
+    #[cfg(unix)]
+    {
+        (1..=128).contains(&code)
+    }
+    #[cfg(windows)]
+    {
+        code != 0 && (code as u32) < 0xC000_0000
+    }
+}
+
 fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&str>) -> Report {
     let mut report = Report::default();
     if run.stdout.truncated() {
@@ -358,18 +412,30 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
         .result
         .as_ref()
         .and_then(|event| event["sessionId"].as_str());
-    let confirmed = confirm_session_id(stream.start_id.as_deref(), result_id, expected);
-    let completed_answer = stream
-        .answer
-        .filter(|_| stream.ended && !stream.turn_interrupted);
+    let confirmed = confirm_session_id(
+        stream.start_id.as_deref(),
+        stream.start_conflict,
+        result_id,
+        stream.result_conflict,
+        expected,
+    );
+    let completed_answer = stream.answer.filter(|_| stream.ended);
 
-    if run.code != Some(0) || result_status != Some(0) {
+    if run.code != Some(0) || result_status != Some(0) || stream.result_conflict {
         if let Some(failure) = cli_failure(run.stderr.head(), expected) {
             report.failure = Some(failure);
             return report;
         }
-        if let Some(failure) = stream.last_error.filter(|_| completed_answer.is_none()) {
+        let interrupted_or_incomplete = completed_answer.is_none() || stream.turn_interrupted;
+        if let Some(failure) = stream.last_error.filter(|_| interrupted_or_incomplete) {
             apply_session_error(&mut report, failure, confirmed.ok());
+            return report;
+        }
+        if stream.result_conflict {
+            report.failure = Some(Failure::new(
+                FailureKind::Unknown,
+                "Copilot reported conflicting result records.",
+            ));
             return report;
         }
         if let Some(code) = result_status.filter(|&code| code != 0) {
@@ -379,9 +445,15 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
             ));
             return report;
         }
-        if let (Some(exit_code), Some((content, model))) =
-            (run.code.filter(|&code| code != 0), completed_answer)
-        {
+        if let (Some(exit_code), Some((content, model))) = (
+            run.code
+                .filter(|&code| code != 0 && is_acceptable_late_exit(code)),
+            completed_answer.filter(|_| {
+                result_status == Some(0)
+                    && !stream.turn_interrupted
+                    && !stream.malformed_after_answer
+            }),
+        ) {
             match confirmed {
                 Ok(session_id) => {
                     finish_completed(
@@ -417,6 +489,9 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
             model,
             stream.result.as_ref(),
         );
+        if let Some(failure) = stream.last_error {
+            report.diagnostic = Some(failure.message);
+        }
     } else if let Some(failure) = stream.last_error {
         apply_session_error(&mut report, failure, Some(session_id));
     } else {
