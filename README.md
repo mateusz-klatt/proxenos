@@ -7,7 +7,7 @@ the available providers over MCP and gets the answer back in the same conversati
 In a Greek city, a proxenos was a citizen who looked after the envoys of another city. This one
 looks after other agents.
 
-## Status: v0.1
+## Development status
 
 **What works:**
 - seven provider adapters, including Cursor Agent with a recorded native start and reply on macOS;
@@ -17,11 +17,11 @@ looks after other agents.
 - a result envelope with one top-level `failure`;
 - withholding of sign-in material from failure text;
 - `integrate` and `doctor` for Claude Code and Codex CLI;
-- `usage` for Codex subscription windows and the Cursor plan tier (Cursor reports no windows).
+- `usage` accepts all seven providers. Codex, Claude, Antigravity, Copilot, and Grok can report
+  subscription windows. Cursor reports the plan tier, and Kimi reports that quota is unavailable.
 
-**Not in v0.1 yet:**
+**Still planned:**
 - role texts and the `expert` parameter, and the model catalogue and its overlay, both described in the [architecture](docs/architecture.md);
-- `usage` for the other providers ([#48](https://github.com/mateusz-klatt/proxenos/issues/48));
 - a read-only mode for Grok ([#44](https://github.com/mateusz-klatt/proxenos/issues/44));
 - re-supplying instructions on a reply after a server restart ([#36](https://github.com/mateusz-klatt/proxenos/issues/36)).
 

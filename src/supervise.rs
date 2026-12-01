@@ -189,13 +189,15 @@ pub(crate) async fn until_interrupted<T, E>(
 
 /// An interrupted wait cannot say whether native process creation already started.
 pub(crate) async fn run_with_interruptible_spawn<E>(
-    launch: Launch,
+    launch: impl FnOnce() -> Launch,
     cancel: &CancellationToken,
     activity: Activity,
     interrupt: impl Future<Output = E>,
 ) -> Result<io::Result<Finished>, E> {
     let (accepted, received) = oneshot::channel();
-    let mut running = pin!(run_inner(launch, cancel, activity, Some(accepted)));
+    // Prepare the launch only when polled. An earlier interruption must leave its files
+    // with the caller, since no worker will start to reap them.
+    let mut running = pin!(async { run_inner(launch(), cancel, activity, Some(accepted)).await });
     tokio::select! {
         biased;
         // Once the supervisor owns the child, wait for its complete D6 result.

@@ -1,0 +1,4 @@
+managed:kimi-code  type=kimi  models=6  source=oauth
+moonshot-ai  type=kimi  models=5  source=inline
+
+Default model: kimi-code/k3.1-pro

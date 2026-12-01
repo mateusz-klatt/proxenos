@@ -1,5 +1,4 @@
 //! Codex app-server serves account/rateLimits/read after its own stdio initialization.
-use std::future::Future;
 use std::io;
 use std::pin::pin;
 use std::process::{Command, Stdio};
@@ -7,21 +6,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, Take};
-use tokio::process::ChildStdout;
 use tokio_util::sync::CancellationToken;
 
 use crate::discovery::Executable;
 use crate::mcp::Activity;
-use crate::platform;
-use crate::supervise::{StartError, check_start, until_interrupted, write_stdin};
+use crate::supervise::write_stdin;
 
-type Output = Take<BufReader<ChildStdout>>;
-type ReadResult<T> = Result<T, &'static str>;
-
-// Transport diagnostics may contain private account or installation details.
-fn unavailable(_: impl Into<StartError>) -> &'static str {
-    "unavailable"
-}
+use super::rpc::{self, Output, ReadResult, bounded, unavailable};
 
 async fn response(reader: &mut Output, id: i64) -> ReadResult<Value> {
     let mut line = Vec::new();
@@ -83,23 +74,6 @@ async fn request_limits(reader: &mut Output, writer: io::PipeWriter) -> ReadResu
     response(reader, 2).await
 }
 
-async fn bounded<T>(
-    deadline: Instant,
-    cancel: &CancellationToken,
-    operation: impl Future<Output = ReadResult<T>>,
-) -> ReadResult<T> {
-    let result = until_interrupted(operation, super::read_interruption(deadline, cancel)).await;
-    // A worker can skip the launch before Tokio delivers the timer tick. The token and
-    // monotonic clock still identify why it skipped when its result wins the select.
-    if cancel.is_cancelled() {
-        return Err("cancelled");
-    }
-    if Instant::now() >= deadline {
-        return Err("timeout");
-    }
-    result?
-}
-
 pub(super) async fn read(
     exe: Executable,
     deadline: Instant,
@@ -113,27 +87,7 @@ pub(super) async fn read(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // The worker rechecks a dropped request under the native spawn lock. A handle that
-    // arrives after its receiver is gone still owns the group and will stop it on drop.
-    let queued = cancel.child_token();
-    let _abandoned = queued.clone().drop_guard();
-    let launched = tokio::task::spawn_blocking(move || {
-        platform::spawn(
-            command,
-            platform::Input::Piped,
-            &mut Vec::new(),
-            None,
-            activity,
-            || check_start(&queued, deadline),
-        )
-    });
-    let mut child = bounded(deadline, cancel, async {
-        launched
-            .await
-            .expect("usage spawn worker finished")
-            .map_err(unavailable)
-    })
-    .await?;
+    let mut child = rpc::spawn(command, deadline, cancel, activity).await?;
     let writer = child.stdin.take().expect("stdin was piped");
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout was piped"))
         .take(super::REPORT_LIMIT as u64 + 1);

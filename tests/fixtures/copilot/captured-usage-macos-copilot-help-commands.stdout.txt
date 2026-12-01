@@ -1,0 +1,95 @@
+Interactive Mode Commands:
+
+  Agent Environment:
+    /init    Initialize instructions; add guidance after /init
+    /agent   Browse and select agents: /agent [name]
+    /skills  Manage skills for enhanced capabilities
+    /mcp     Manage MCP server configuration
+    /plugin  Manage plugins and plugin marketplaces
+
+  Agents / Subagents:
+    /model      Select the AI model for this session (use 'auto' to let Copilot pick automatically). Use /config model to set the user default, '--repo'/'--local' to set the repo default, or 'plan'/'--plan' to set the plan-mode model. Switching keeps the chat history: the conversation carries over to the chosen model, and the usage percentage is then measured against that model's own token window, so it can jump. If the conversation is over that model's prompt limit, Copilot first offers to summarize it, to switch with a long-window tier (when the model has one it fits in) or to keep the current model.
+    /delegate   Send this session to GitHub and Copilot will create a PR; use --base to choose the PR target branch
+    /fleet      Enable fleet mode for parallel subagent execution
+    /autopilot  Toggle autopilot mode, or set an autopilot objective with an optional AI-credit limit (--max-ai-credits)
+    /tasks      View subagents, background shells, and workflow runs
+
+  Code:
+    /ide              Connect to an IDE workspace
+    /diff             Review the changes made in the current directory
+    /pr               Operate on pull requests for the current branch
+    /review           Run code review agent to analyze changes
+    /security-review  Scan uncommitted changes (staged and unstaged) for security vulnerabilities, or the branch diff when the working tree is clean.
+    /rubber-duck      Get an independent critique of your current work from the rubber duck agent
+    /lsp              Manage language server configuration
+    /terminal-setup   Configure terminal for multiline input support (shift+enter)
+
+  Permissions:
+    /permissions          Switch between permission modes
+    /allow-all            Enable all permissions (tools, paths, and URLs)
+    /sandbox              Manage sandbox settings and permissions. Unless policy requires sandboxing, enable/disable are saved for new sessions; add session for this session only.
+    /add-dir              Allow file access to a directory and load its .github skills and agents as trusted configuration
+    /list-dirs            Display allowed directories and exact session path grants
+    /cwd                  Change working directory or show current directory
+    /reset-allowed-tools  Reset session tool and exact-path approvals, turn off allow-all, and clear saved approvals for this location
+
+  Session:
+    /resume    Switch sessions by local or cloud history ID, task ID, or name
+    /rename    Rename the current session, or auto-generate a name from conversation
+    /fork      Fork the current session into a new session, optionally with a name, and switch to it; the original keeps running in the background. To fork a different session, /resume it first. Use `/fork worktree` to fork into a new worktree based on the current branch.
+    /worktree  Create a new git worktree from your configured base ref and switch into it, leaving your uncommitted changes behind. Use `/new worktree` for an empty session or `/fork worktree` to preserve the current context. The deprecated `/worktree new` command still works for now.
+    /move      Move your uncommitted changes into a new git worktree and switch into it. Pass a branch name, a task to start, or nothing to auto-name.
+    /context   Show context window token usage for the current model, split into System Prompt, Custom Instructions, System Tools, MCP Tools, Messages, Free Space and Buffer (room reserved for the reply and compaction). Experimental mode adds usage per skill, subagent, MCP server, tool and plugin, and the largest messages.
+    /usage     Display session usage metrics and statistics
+    /session   View and manage sessions. Use subcommands for details.
+    /compact   Summarize conversation history to reduce context window usage. Optionally provide focus instructions.
+    /share     Open sharing actions for this session, or export with file, html, gist, research, or link
+    /remote    Show remote status or toggle remote control from GitHub web and mobile
+    /copy      Copy the last response to the clipboard as markdown, plus formatted HTML in a local terminal (not over SSH or in tmux) so tables paste cleanly into Word, Outlook or Teams. Copies only the latest response; use /share to export the whole session.
+    /rewind    Pick an earlier turn to rewind to: restore the conversation only, or also the files Copilot changed. A rewind cannot be undone: once rewound, the later turns are gone from the session, so /fork first to keep a copy of the conversation
+
+  Help:
+    /help          Show help for interactive commands
+    /changelog     Display changelog for CLI versions. Add 'summarize' to get an AI summary.
+    /feedback      Report a bug or feature request as a public github/copilot-cli issue, or send private feedback. Logs are saved locally as copilot-feedback-<session-id>.tgz, secrets redacted, and not uploaded automatically: attach it yourself.
+    /diagnose      Analyze session logs, including why a permission request needed approval
+    /theme         Open the color mode picker. /theme <mode> is deprecated; use /settings theme <mode>
+    /statusline    Configure status line items
+    /footer        Configure status line items
+    /update        Update the CLI to the latest version
+    /version       Display version information and check for updates
+    /experimental  Show available experimental features. /experimental on|off is deprecated; use /settings experimental on|off
+    /memory        Show memory status, or enable/disable memory across sessions
+    /clear         Abandon this session and start fresh
+    /instructions  View and toggle custom instruction files
+    /app           Prefer a visual workspace? Try out the GitHub Copilot desktop app
+
+  Other commands:
+    /after               Schedule a one-shot prompt, skill, or schedulable slash command for this session (e.g. /after 30s ping me, /after 10m /tuikit-new, /after 1h /chronicle standup, /after tomorrow at 9am /chronicle standup)
+    /ahp                 Agent Host Protocol: manage the hosts your sessions run on, and the sessions on them
+    /ask                 Ask a side question or reopen a recently cached answer without adding to history
+    /chronicle           Session history tools and insights
+    /collect-debug-logs  Collect debug logs to a local .tgz file, share with GitHub after consent, or create a secret GitHub gist
+    /computer            Show or toggle Computer Use
+    /config              Open the configuration screen, or one area of it (e.g. '/config mcp'). Any other argument behaves as '/settings' does, so '/config model claude-sonnet-5.5' still sets the default model.
+    /env                 Show loaded environment details (instructions, MCP servers, skills, agents, hooks, plugins, LSPs, extensions)
+    /environments        Open the Environments screen to manage incoming and outgoing connections.
+    /every               Schedule a recurring prompt, skill, or schedulable slash command for this session (e.g. /every 5m run tests, /every 1h /my-skill, /every weekday at 9am post standup); omit the time to let the model self-pace, choosing the delay before each run (e.g. /every watch the deploy)
+    /exit                Exit the CLI; use 'print' to print the session after exiting alt screen
+    /index               Inspect and manage this worktree's shared search index (experimental)
+    /keep-alive          Prevent sleep this run: on/off/busy (while working) or 30m/2h/1d (bare minutes). No args: status. keepAlive sets startup mode.
+    /limits              View or edit session limits; the AI Credit limit is a soft cap
+    /login               Log in to Copilot
+    /logout              Sign out of an account you added with /login or `copilot login` and delete its saved credentials: the token in the system keychain, or in config.json under the active Copilot home if it was stored as plain text. It does not sign out a COPILOT_GITHUB_TOKEN, GH_TOKEN or GITHUB_TOKEN token or a GitHub CLI login: unset the variable or run `gh auth logout`.
+    /new                 Start a new conversation
+    /plan                Create an implementation plan before coding
+    /refine              Rewrite a rough, stream-of-consciousness prompt into a clear one for review (Ctrl+X / then /refine cleans up your current input)
+    /research            Run deep research investigation using GitHub search and web sources
+    /restart             Restart the CLI, restoring supported live sessions in this process
+    /search              Search the conversation timeline (experimental)
+    /settings            Open the settings UI, show, set, or unset a single value ('/settings unset <key>' removes it). Use '--repo'/'--local' to target repo settings.
+    /subagents           Configure each subagent's model and settings, or turn it on or off
+    /user                Manage signed-in accounts
+    /vim                 Toggle Vim mode for the input
+    /voice               Manage voice mode (dictation transcription via Foundry Local)
+

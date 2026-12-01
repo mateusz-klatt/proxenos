@@ -1,0 +1,2 @@
+redacted-usage-macos-*.stdout.http -text !eol whitespace=-blank-at-eol
+captured-usage-macos-copilot-help-commands.stdout.txt whitespace=-blank-at-eof

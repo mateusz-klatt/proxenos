@@ -21,6 +21,7 @@ use crate::supervise::Finished;
 
 pub(crate) use codex::SPEC as CODEX;
 pub(crate) use cursor::SPEC as CURSOR;
+pub(crate) use grok::SPEC as GROK;
 
 pub const ALL: &[Provider] = &[
     codex::SPEC,

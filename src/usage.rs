@@ -1,5 +1,10 @@
-//! Subscription information obtained by asking installed CLIs for account metadata (D9).
+//! Subscription information from account-only reads (D9).
+mod antigravity;
+mod claude;
 mod codex;
+mod copilot;
+mod grok;
+mod rpc;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -10,16 +15,108 @@ use tokio_util::sync::CancellationToken;
 
 use crate::discovery::{self, Executable};
 use crate::mcp::{Activity, ToolOutcome, ToolSpec};
+use crate::supervise::cleanup::DirectoryLease;
 use crate::supervise::{self, Ending, Launch};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const REPORT_LIMIT: usize = 256 << 10;
+type CommandReport = fn(&[u8]) -> Result<Value, &'static str>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Source {
     Codex,
     Cursor,
+    Claude,
+    Antigravity,
+    Kimi,
+    Grok,
+    Copilot,
+}
+
+impl Source {
+    const ALL: [Self; 7] = [
+        Self::Codex,
+        Self::Cursor,
+        Self::Claude,
+        Self::Antigravity,
+        Self::Kimi,
+        Self::Grok,
+        Self::Copilot,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+            Self::Kimi => "kimi",
+            Self::Grok => "grok",
+            Self::Copilot => "copilot",
+        }
+    }
+
+    async fn read(
+        self,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        activity: Activity,
+    ) -> Result<Value, ReadError> {
+        match self {
+            Self::Codex => {
+                let spec = &crate::providers::CODEX;
+                let exe =
+                    discovery::locate_for_usage(spec.cli, spec.install_dirs, cancel, deadline)
+                        .await
+                        .map_err(ReadError::Discovery)?;
+                let snapshot = codex::read(exe, deadline, cancel, activity).await?;
+                Ok(codex_report(snapshot)?)
+            }
+            Self::Cursor => {
+                let spec = &crate::providers::CURSOR;
+                CommandRead::new(spec.cli, spec.install_dirs, &["about", "--format", "json"])
+                    .read(deadline, cancel, activity, cursor_report)
+                    .await
+            }
+            Self::Claude | Self::Antigravity => {
+                let spec = crate::providers::ALL
+                    .iter()
+                    .find(|spec| spec.name == self.name())
+                    .expect("usage command has a delegation provider");
+                let (args, report, minimum): (_, CommandReport, _) = if self == Self::Claude {
+                    (claude::COMMAND, claude::report, [2, 1, 332])
+                } else {
+                    (antigravity::COMMAND, antigravity::report, [1, 5, 20])
+                };
+                let mut command = CommandRead::new(spec.cli, spec.install_dirs, args);
+                command.isolated_cwd = true;
+                command.minimum_version = Some(minimum);
+                if self == Self::Claude {
+                    command.env_set = &[("TZ", "UTC")];
+                    command.env_remove = &["CLAUDECODE"];
+                }
+                command.read(deadline, cancel, activity, report).await
+            }
+            Self::Copilot => {
+                let mut command = CommandRead::new("gh", &[], copilot::COMMAND);
+                command.env_set = &[("GH_PROMPT_DISABLED", "1"), ("NO_COLOR", "1")];
+                command.env_remove = &["GH_DEBUG"];
+                command
+                    .read(deadline, cancel, activity, copilot::report)
+                    .await
+            }
+            Self::Kimi => Err("no_headless_quota_command".into()),
+            Self::Grok => {
+                let spec = &crate::providers::GROK;
+                let exe =
+                    discovery::locate_for_usage(spec.cli, spec.install_dirs, cancel, deadline)
+                        .await
+                        .map_err(ReadError::Discovery)?;
+                Ok(grok::read(exe, deadline, cancel, activity).await?)
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -30,20 +127,23 @@ struct Request {
     full: bool,
 }
 
+/// Claude and Antigravity depend on the CLI handling `/usage` as a built-in command.
+/// The version check rejects known older releases. An older CLI that misreports its
+/// version or a changed CLI can still spend a turn before output validation runs.
 pub fn tool() -> ToolSpec {
     let schema = json!({
         "type":"object",
         "properties":{
-            "providers":{"type":"array","items":{"enum":["codex","cursor"]},
-                "minItems":1,"maxItems":2,"uniqueItems":true},
+            "providers":{"type":"array","items":{"enum":Source::ALL.map(Source::name)},
+                "minItems":1,"maxItems":Source::ALL.len(),"uniqueItems":true},
             "full":{"type":"boolean","default":false,
-                "description":"Request the full report with per-model pricing when available. These two CLI reads currently return model_prices: null."}
+                "description":"Include per-model pricing when supplied by the source. Currently model_prices is null."}
         },
         "required":["providers"],"additionalProperties":false
     });
     ToolSpec {
         name: "usage".into(),
-        description: "Read Codex subscription windows or the plan exposed by Cursor without running a model. Reset times are Unix seconds. Each requested provider has a separate status.".into(),
+        description: "Read subscription windows or plan information. Reset times are Unix seconds. Claude and Antigravity depend on the CLI handling /usage locally. The Grok read may start configured MCP servers.".into(),
         input_schema: schema.as_object().unwrap().clone(),
     }
 }
@@ -55,72 +155,150 @@ pub async fn call(
 ) -> ToolOutcome {
     let Ok(request) = serde_json::from_value::<Request>(Value::Object(args)) else {
         return crate::background::invalid_request(
-            "Expected providers from codex and cursor, and an optional boolean full.",
+            "Expected providers from codex, cursor, claude, antigravity, kimi, grok and copilot, and an optional boolean full.",
         );
     };
-    match request.providers.as_slice() {
-        [_] => {}
-        [first, second] if first != second => {}
-        _ => {
-            return crate::background::invalid_request(
-                "Select one or two distinct usage providers.",
-            );
-        }
+    if request.providers.is_empty()
+        || request
+            .providers
+            .iter()
+            .enumerate()
+            .any(|(index, source)| request.providers[..index].contains(source))
+    {
+        return crate::background::invalid_request("Select one or more distinct usage providers.");
     }
     let mut reports = Map::new();
     for source in request.providers {
-        let provider = match source {
-            Source::Codex => &crate::providers::CODEX,
-            Source::Cursor => &crate::providers::CURSOR,
-        };
         let deadline = Instant::now() + READ_TIMEOUT;
-        let report = match discovery::locate_for_usage(
-            provider.cli,
-            provider.install_dirs,
-            cancel,
-            deadline,
-        )
-        .await
-        {
-            Err(error) => {
-                let reason = match error.failure.kind {
-                    crate::envelope::FailureKind::Cancellation => json!("cancelled"),
-                    other => json!(other),
-                };
-                #[cfg_attr(not(windows), allow(unused_mut))]
-                let mut body = json!({"status":"unavailable","reason":reason});
-                #[cfg(windows)]
-                if error.failure.kind == crate::envelope::FailureKind::UnsupportedLauncher {
-                    body["hint"] = json!(
-                        "If a native executable exists, point PATH at its directory ahead of the shim (or set PROXENOS_NODE_BIN for a JavaScript launcher)."
-                    );
+        let report = match source.read(deadline, cancel, activity.clone()).await {
+            Ok(mut value) => {
+                if request.full {
+                    value["model_prices"] = Value::Null;
                 }
-                body
+                value
             }
-            Ok(exe) => {
-                let read = match source {
-                    Source::Codex => codex::read(exe, deadline, cancel, activity.clone())
-                        .await
-                        .and_then(codex_report),
-                    Source::Cursor => read_cursor(exe, deadline, cancel, activity.clone()).await,
-                };
-                match read {
-                    Ok(mut value) => {
-                        if request.full {
-                            value["model_prices"] = Value::Null;
-                        }
-                        value
-                    }
-                    Err(reason) => json!({"status":"unavailable","reason":reason}),
-                }
-            }
+            Err(error) => error.report(source),
         };
-        reports.insert(provider.name.to_owned(), report);
+        reports.insert(source.name().to_owned(), report);
     }
     ToolOutcome {
         is_error: false,
         text: json!({"schema_version":1,"providers":reports}).to_string(),
     }
+}
+
+enum ReadError {
+    Discovery(discovery::DiscoveryError),
+    Reason(&'static str),
+}
+
+impl From<&'static str> for ReadError {
+    fn from(reason: &'static str) -> Self {
+        Self::Reason(reason)
+    }
+}
+
+impl ReadError {
+    fn report(self, source: Source) -> Value {
+        use crate::envelope::FailureKind;
+
+        let reason = match &self {
+            Self::Discovery(error) => match error.failure.kind {
+                FailureKind::Cancellation => json!("cancelled"),
+                other => json!(other),
+            },
+            Self::Reason(reason) => json!(reason),
+        };
+        let mut report = json!({"status":"unavailable","reason":reason});
+        if !matches!(source, Source::Codex | Source::Cursor) {
+            report["routable"] = json!(false);
+        }
+        let detail = match (source, &self) {
+            (Source::Grok, Self::Reason(grok::AUTHENTICATION)) => {
+                Some("Sign in to Grok to read subscription usage.")
+            }
+            (Source::Grok, Self::Reason(grok::METHOD_NOT_FOUND)) => {
+                Some("The installed Grok CLI does not expose ACP billing.")
+            }
+            _ => None,
+        };
+        if let Some(detail) = detail {
+            report["detail"] = json!(detail);
+        }
+        #[cfg(windows)]
+        if matches!(self, Self::Discovery(error) if error.failure.kind == FailureKind::UnsupportedLauncher)
+        {
+            report["hint"] = json!(
+                "If a native executable exists, point PATH at its directory ahead of the shim (or set PROXENOS_NODE_BIN for a JavaScript launcher)."
+            );
+        }
+        report
+    }
+}
+
+struct CommandRead {
+    cli: &'static str,
+    dirs: &'static [(&'static str, &'static str)],
+    args: &'static [&'static str],
+    env_set: &'static [(&'static str, &'static str)],
+    env_remove: &'static [&'static str],
+    isolated_cwd: bool,
+    minimum_version: Option<[u32; 3]>,
+}
+
+impl CommandRead {
+    fn new(
+        cli: &'static str,
+        dirs: &'static [(&'static str, &'static str)],
+        args: &'static [&'static str],
+    ) -> Self {
+        Self {
+            cli,
+            dirs,
+            args,
+            env_set: &[],
+            env_remove: &[],
+            isolated_cwd: false,
+            minimum_version: None,
+        }
+    }
+
+    async fn read(
+        self,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        activity: Activity,
+        report: CommandReport,
+    ) -> Result<Value, ReadError> {
+        let exe = discovery::locate_for_usage(self.cli, self.dirs, cancel, deadline)
+            .await
+            .map_err(ReadError::Discovery)?;
+        if let Some(minimum) = self.minimum_version {
+            let probe = Self {
+                args: &["--version"],
+                ..self
+            };
+            let stdout =
+                read_stdout(exe.clone(), probe, deadline, cancel, activity.clone()).await?;
+            if cli_version(&stdout).is_none_or(|version| version < minimum) {
+                return Err("unmeasured_cli_version".into());
+            }
+        }
+        let stdout = read_stdout(exe, self, deadline, cancel, activity).await?;
+        Ok(report(&stdout)?)
+    }
+}
+
+fn cli_version(stdout: &[u8]) -> Option<[u32; 3]> {
+    let text = std::str::from_utf8(stdout).ok()?.trim();
+    let version = text.strip_suffix(" (Claude Code)").unwrap_or(text);
+    let (major, remainder) = version.split_once('.')?;
+    let (minor, patch) = remainder.split_once('.')?;
+    Some([
+        major.parse().ok()?,
+        minor.parse().ok()?,
+        patch.parse().ok()?,
+    ])
 }
 
 async fn read_interruption(deadline: Instant, cancel: &CancellationToken) -> &'static str {
@@ -131,24 +309,46 @@ async fn read_interruption(deadline: Instant, cancel: &CancellationToken) -> &'s
     }
 }
 
-async fn read_cursor(
+async fn read_stdout(
     mut exe: Executable,
+    command: CommandRead,
     deadline: Instant,
     cancel: &CancellationToken,
     activity: Activity,
-) -> Result<Value, &'static str> {
+) -> Result<Vec<u8>, &'static str> {
     exe.prefix
-        .extend(["about".into(), "--format".into(), "json".into()]);
-    let launch = Launch {
+        .extend(command.args.iter().map(|arg| (*arg).into()));
+    let scratch = if command.isolated_cwd {
+        let setup_activity = activity.clone();
+        let setup =
+            tokio::task::spawn_blocking(move || DirectoryLease::create_blocking(setup_activity));
+        Some(
+            supervise::until_interrupted(setup, read_interruption(deadline, cancel))
+                .await?
+                .expect("usage scratch setup worker finished")
+                .map_err(|_| "temp_dir_unavailable")?,
+        )
+    } else {
+        None
+    };
+    let launch = || Launch {
         program: exe.program,
         args: exe.prefix,
-        cwd: None,
-        env_set: Vec::new(),
-        env_remove: Vec::new(),
+        cwd: scratch.as_ref().map(|scratch| scratch.path().to_path_buf()),
+        env_set: command
+            .env_set
+            .iter()
+            .map(|&(name, value)| (name.into(), value.into()))
+            .collect(),
+        env_remove: command
+            .env_remove
+            .iter()
+            .map(|name| (*name).into())
+            .collect(),
         deadline,
         memory_limit_bytes: None,
         capture_limit: REPORT_LIMIT,
-        temporary_files: Vec::new(),
+        temporary_files: scratch.iter().map(DirectoryLease::for_child).collect(),
     };
     let run = supervise::run_with_interruptible_spawn(
         launch,
@@ -156,8 +356,11 @@ async fn read_cursor(
         activity,
         read_interruption(deadline, cancel),
     )
-    .await?
-    .map_err(|_| "unavailable")?;
+    .await;
+    if let Some(scratch) = scratch {
+        scratch.finish().await;
+    }
+    let run = run?.map_err(|_| "unavailable")?;
     match run.ending {
         Ending::TimedOut => return Err("timeout"),
         Ending::Cancelled => return Err("cancelled"),
@@ -170,7 +373,11 @@ async fn read_cursor(
     if run.stdout.total > run.stdout.bytes.len() as u64 {
         return Err("capture");
     }
-    let about: Value = serde_json::from_slice(&run.stdout.bytes).map_err(|_| "invalid_report")?;
+    Ok(run.stdout.bytes)
+}
+
+fn cursor_report(bytes: &[u8]) -> Result<Value, &'static str> {
+    let about: Value = serde_json::from_slice(bytes).map_err(|_| "invalid_report")?;
     match about.get("subscriptionTier") {
         Some(Value::String(plan)) => {
             let plan = cursor_tier(plan).ok_or("invalid_report")?;
@@ -179,6 +386,16 @@ async fn read_cursor(
         Some(Value::Null) => Err("plan_not_reported"),
         _ => Err("invalid_report"),
     }
+}
+
+fn unix_seconds(timestamp: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(timestamp)
+        .ok()
+        .map(|timestamp| timestamp.timestamp())
+}
+
+fn unix_now() -> i64 {
+    chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp()
 }
 
 #[derive(Deserialize, Serialize)]

@@ -6,12 +6,50 @@ use serde_json::{Value, json};
 use crate::common::{Server, WAIT, text};
 use crate::provider_support::Fleet;
 
+#[path = "usage_antigravity.rs"]
+mod antigravity;
+#[path = "usage_claude.rs"]
+mod claude;
+#[path = "usage_copilot.rs"]
+mod copilot;
+#[path = "usage_grok.rs"]
+mod grok;
+#[path = "usage_grok_report.rs"]
+mod grok_report;
+
 fn usage(server: &mut Server, args: Value) -> Value {
     let frame = server.call(7, "usage", args);
     assert_ne!(frame["result"]["isError"], true, "{frame}");
     let body: Value = serde_json::from_str(text(&frame)).unwrap();
     assert_eq!(body["schema_version"], 1);
     body["providers"].clone()
+}
+
+fn stub_version(fleet: &Fleet, cli: &str, stdout: &str) {
+    std::fs::write(
+        fleet.root.join(format!("{cli}.version")),
+        json!({"stdout": stdout}).to_string(),
+    )
+    .unwrap();
+}
+
+fn measured_usage_fleet(clis: &[&str]) -> Fleet {
+    let fleet = Fleet::new(clis);
+    for (cli, version) in [
+        (
+            "claude",
+            include_str!("../fixtures/claude/captured-usage-version-macos-2026-11-30.stdout.txt"),
+        ),
+        (
+            "agy",
+            include_str!("../fixtures/antigravity/captured-version-macos-2026-11-30.stdout.txt"),
+        ),
+    ] {
+        if clis.contains(&cli) {
+            stub_version(&fleet, cli, version);
+        }
+    }
+    fleet
 }
 
 /// Wrap an inline synthetic Codex app-server JSON-RPC response in a scripted dialogue.
@@ -57,7 +95,19 @@ fn shared_usage_reports_selected_windows_and_plan_without_private_fields() {
         .unwrap();
     assert_eq!(
         tool["inputSchema"]["properties"]["providers"]["items"]["enum"],
-        json!(["codex", "cursor"])
+        json!([
+            "codex",
+            "cursor",
+            "claude",
+            "antigravity",
+            "kimi",
+            "grok",
+            "copilot"
+        ])
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["providers"]["maxItems"],
+        7
     );
     let expected_windows = json!([
         {"bucket":"codex","period":"primary","used_percent":25,"duration_minutes":300,"resets_at_unix_seconds":1700000000},
@@ -125,7 +175,7 @@ fn malformed_requests_do_not_launch_a_cli_and_missing_sources_stay_independent()
         json!({}),
         json!({"providers":[]}),
         json!({"providers":["cursor","cursor"]}),
-        json!({"providers":["grok"]}),
+        json!({"providers":["unknown"]}),
         json!({"providers":["cursor"],"full":"yes"}),
         json!({"providers":["codex"],"view":true}),
     ] {
@@ -147,6 +197,182 @@ fn malformed_requests_do_not_launch_a_cli_and_missing_sources_stay_independent()
             "cursor":{"status":"unavailable","reason":"plan_not_reported"}
         })
     );
+}
+
+#[test]
+fn all_providers_share_one_envelope_and_only_verified_commands_run() {
+    let fleet = measured_usage_fleet(&["cursor-agent", "claude", "agy", "gh", "grok", "kimi"]);
+    for cli in ["claude", "agy", "gh"] {
+        fleet.script(cli, json!([{"code":1,"stderr":"private@example.invalid"}]));
+    }
+    fleet.script(
+        "cursor-agent",
+        json!([{"stdout":r#"{"subscriptionTier":"Pro"}"#}]),
+    );
+    fleet.script(
+        "grok",
+        json!([grok::billing_step(include_str!(
+            "../fixtures/grok/usage-acp-billing.stdout.json"
+        ))]),
+    );
+    let mut command = fleet.command("claude");
+    command
+        .env("GH_DEBUG", "api")
+        .env("TZ", "Pacific/Honolulu")
+        .env("CLAUDECODE", "1");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    let reports = usage(
+        &mut server,
+        json!({"providers":["codex","cursor","claude","antigravity","kimi","grok","copilot"],"full":true}),
+    );
+    assert_eq!(
+        reports,
+        json!({
+            "codex":{"status":"unavailable","reason":"not_found"},
+            "cursor":{"status":"plan_only","plan":"Pro","windows":null,"model_prices":null},
+            "claude":{"status":"unavailable","reason":"unavailable","routable":false},
+            "antigravity":{"status":"unavailable","reason":"unavailable","routable":false},
+            "kimi":{"status":"unavailable","reason":"no_headless_quota_command","routable":false},
+            "grok":{
+                "status":"unavailable","reason":"method_not_found","routable":false,
+                "detail":"The installed Grok CLI does not expose ACP billing."
+            },
+            "copilot":{"status":"unavailable","reason":"unavailable","routable":false}
+        })
+    );
+
+    let records = fleet.records();
+    let [cursor, claude_probe, claude, agy_probe, agy, grok, gh] = records.as_slice() else {
+        panic!("Expected the five usage commands and two version probes: {records:?}");
+    };
+    assert_eq!(cursor["cli"], "cursor-agent");
+    assert_eq!(cursor["args"], json!(["about", "--format", "json"]));
+    for (record, cli) in [(claude_probe, "claude"), (agy_probe, "agy")] {
+        assert_eq!(record["cli"], cli);
+        assert_eq!(record["args"], json!(["--version"]));
+    }
+    assert_eq!(claude["cli"], "claude");
+    assert_eq!(
+        claude["args"],
+        json!([
+            "-p",
+            "/usage",
+            "--output-format",
+            "json",
+            "--setting-sources",
+            "",
+            "--strict-mcp-config",
+            "--no-session-persistence"
+        ])
+    );
+    assert_eq!(claude["env"]["TZ"], "UTC");
+    assert!(claude["env"].get("CLAUDECODE").is_none());
+    assert_eq!(agy["cli"], "agy");
+    assert_eq!(
+        agy["args"],
+        json!(["--output-format", "json", "--print", "/usage"])
+    );
+    for cli in [claude_probe, claude, agy_probe, agy] {
+        let cwd = std::path::Path::new(cli["cwd"].as_str().unwrap());
+        assert!(
+            cwd.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("proxenos-run-"),
+            "{cli}"
+        );
+        assert!(
+            !cwd.exists(),
+            "scratch directory remained after usage: {cli}"
+        );
+    }
+    assert_ne!(claude["cwd"], agy["cwd"]);
+    assert_eq!(grok["cli"], "grok");
+    assert_eq!(grok["args"], json!(["agent", "stdio"]));
+    assert_eq!(gh["cli"], "gh");
+    assert_eq!(
+        gh["args"],
+        json!([
+            "api",
+            "--hostname",
+            "github.com",
+            "--method",
+            "GET",
+            "--include",
+            "--header",
+            "Cache-Control: no-cache",
+            "/copilot_internal/user"
+        ])
+    );
+    assert_eq!(gh["env"]["GH_PROMPT_DISABLED"], "1");
+    assert_eq!(gh["env"]["NO_COLOR"], "1");
+    assert!(gh["env"].get("GH_DEBUG").is_none());
+}
+
+#[test]
+fn local_usage_checks_the_version_before_passing_the_slash_command() {
+    for (provider, cli, old, minimum, stdout) in [
+        (
+            "claude",
+            "claude",
+            "2.1.331 (Claude Code)",
+            "2.1.332 (Claude Code)",
+            include_str!("../fixtures/claude/usage-print-isolated.stdout.json"),
+        ),
+        (
+            "antigravity",
+            "agy",
+            "1.5.19",
+            "1.5.20",
+            include_str!("../fixtures/antigravity/captured-usage-macos-2026-11-30.stdout.json"),
+        ),
+    ] {
+        let fleet = Fleet::new(&[cli]);
+        fleet.script(cli, json!([{"stdout":stdout}]));
+        let mut server = fleet.server("codex");
+        let args = json!({"providers":[provider]});
+        for rejected in [old, "unrecognized version", "99.1", "99.1.0-beta.1"] {
+            stub_version(&fleet, cli, rejected);
+            assert_eq!(
+                usage(&mut server, args.clone())[provider],
+                json!({"status":"unavailable","reason":"unmeasured_cli_version","routable":false})
+            );
+            fleet.assert_steps_remaining(cli, 1);
+        }
+        assert_eq!(fleet.records().len(), 4);
+        assert!(
+            fleet
+                .records()
+                .iter()
+                .all(|record| record["args"] == json!(["--version"])),
+            "a rejected CLI received the slash command"
+        );
+
+        stub_version(&fleet, cli, minimum);
+        let report = usage(&mut server, args);
+        assert_eq!(report[provider]["source"], "cli_usage", "{report}");
+        fleet.assert_steps_remaining(cli, 0);
+    }
+}
+
+#[test]
+fn an_unavailable_scratch_directory_prevents_the_local_slash_commands() {
+    let fleet = Fleet::new(&["claude", "agy"]);
+    let mut command = fleet.command("cursor");
+    for key in ["TEMP", "TMPDIR", "TMP"] {
+        command.env(key, fleet.root.join("missing"));
+    }
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    let reports = usage(&mut server, json!({"providers":["claude","antigravity"]}));
+    for provider in ["claude", "antigravity"] {
+        assert_eq!(
+            reports[provider],
+            json!({"status":"unavailable","reason":"temp_dir_unavailable","routable":false})
+        );
+    }
+    assert!(fleet.records().is_empty());
 }
 
 #[test]
@@ -631,8 +857,10 @@ fn a_closed_connection_stops_each_running_account_read() {
     for (source, cli, next) in [
         ("codex", "codex", "cursor"),
         ("cursor", "cursor-agent", "codex"),
+        ("antigravity", "agy", "codex"),
+        ("grok", "grok", "codex"),
     ] {
-        let fleet = Fleet::new(&[cli]);
+        let fleet = measured_usage_fleet(&[cli]);
         let lock = fleet.root.join("holding");
         fleet.script(cli, json!([{"hold_file":lock,"sleep_ms":60_000}]));
         let mut server = fleet.server(source);
@@ -650,6 +878,12 @@ fn a_closed_connection_stops_each_running_account_read() {
         );
         assert_eq!(report["providers"][next]["reason"], "cancelled", "{report}");
         assert!(server.finish().0.success());
+        if source == "antigravity" {
+            let records = fleet.records();
+            let cwd = std::path::Path::new(records.last().unwrap()["cwd"].as_str().unwrap());
+            assert_ne!(cwd, fleet.root);
+            assert!(!cwd.exists(), "cancelled usage left its scratch directory");
+        }
         assert!(
             std::fs::File::options()
                 .write(true)
@@ -663,21 +897,29 @@ fn a_closed_connection_stops_each_running_account_read() {
 
 #[test]
 fn a_timeout_releases_the_process_for_each_account_source() {
-    let fleet = Fleet::new(&["codex", "cursor-agent"]);
+    let sources = [
+        (20, "codex", "codex"),
+        (21, "cursor", "cursor-agent"),
+        (22, "grok", "grok"),
+    ];
+    let fleet = Fleet::new(&sources.map(|(_, _, cli)| cli));
     let mut server = fleet.server("cursor");
-    for (id, source, cli) in [(20, "codex", "codex"), (21, "cursor", "cursor-agent")] {
+    for (id, source, cli) in sources {
         let lock = fleet.root.join(format!("{source}.lock"));
         fleet.script(cli, json!([{"hold_file":lock,"sleep_ms":60_000}]));
         server.start_call(id, "usage", json!({"providers":[source]}));
     }
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut ids = Vec::new();
-    while ids.len() < 2 {
+    while ids.len() < sources.len() {
         let frame = server
             .next_frame(deadline)
-            .expect("both usage requests should time out");
+            .expect("all usage requests should time out");
         let id = frame["id"].as_i64().unwrap();
-        let source = if id == 20 { "codex" } else { "cursor" };
+        let &(_, source, _) = sources
+            .iter()
+            .find(|(expected, _, _)| *expected == id)
+            .unwrap();
         let report: Value = serde_json::from_str(text(&frame)).unwrap();
         assert_eq!(report["providers"][source]["reason"], "timeout", "{report}");
         let lock = fleet.root.join(format!("{source}.lock"));
@@ -692,7 +934,7 @@ fn a_timeout_releases_the_process_for_each_account_source() {
         ids.push(id);
     }
     ids.sort_unstable();
-    assert_eq!(ids, [20, 21]);
+    assert_eq!(ids, sources.map(|(id, _, _)| id));
 }
 
 #[test]

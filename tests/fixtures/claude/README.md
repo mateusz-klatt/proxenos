@@ -77,3 +77,30 @@ These files are **synthetic, not measured**. They follow the JSON result layout 
 - `synthetic-quota-error.stdout.json`: rate-limit / quota failure (`is_error: true`, `api_error_type: "rate_limit_error"`, reset hint in `result`).
 - `synthetic-error-max-turns.stdout.json`: non-`"success"` terminal subtype (`subtype: "error_max_turns"`, `is_error: false`, both a partial `result` and an `errors` array so tests assert `errors` takes precedence over `result`, with non-zero usage and cost).
 - `synthetic-permission-denial.stdout.json`: empty `result` with a non-empty `permission_denials` list, classified as `refusal`.
+
+## Subscription usage captures
+
+`usage-macos.stdout.json` and `usage-macos-utc.stdout.json` are redacted captures from Claude Code
+`2.1.333` on 2026-11-30, macOS x86_64. Each command ran in a fresh empty temporary directory with
+stdin closed, exited 0, and produced empty stderr.
+
+`captured-usage-version-macos-2026-11-30.stdout.txt` preserves `claude --version` stdout
+from the same build and UTC date. The command exited 0 with empty stderr.
+
+```sh
+claude -p /usage --output-format json --setting-sources '' --strict-mcp-config --no-session-persistence
+TZ=UTC claude -p /usage --output-format json --setting-sources '' --strict-mcp-config --no-session-persistence
+```
+
+The first command displayed reset times in the host's local zone, and the second displayed the
+same resets in UTC. Both returned `local_command: "usage"`, `num_turns: 0`, `duration_api_ms: 0`,
+`total_cost_usd: 0`, zero token counters, and an empty `modelUsage` object. The stdout bytes are
+preserved apart from replacements in `session_id`, `uuid`, `credential_expires_at`, and the local
+usage breakdown in `result` (which includes settings paths and extension names). The local-zone
+capture also replaces the host's time zone label in its two reset lines. The remaining captures
+contain no credentials, account identifiers, or organization names.
+
+`usage-print-isolated.stdout.json` is the earlier WIP redacted capture of the first command on
+Windows x86_64. Its `session_id` and `uuid` were replaced before it was added. The WIP did not
+record its CLI version, exact date, or exit code. This result reports local session costs and zero
+turns without subscription windows.

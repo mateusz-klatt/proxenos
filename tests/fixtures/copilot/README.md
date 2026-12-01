@@ -1,6 +1,6 @@
 # GitHub Copilot CLI print mode
 
-All captures were taken on Linux x86_64 with GitHub Copilot CLI 1.0.116 on
+The delegation captures were taken on Linux x86_64 with GitHub Copilot CLI 1.0.116 on
 2026-11-26, using an empty working directory and disposable profiles. The
 compiled-binary tests play the captured bytes through the Proxenos stub.
 They do not start Copilot. Other event sequences constructed in the tests
@@ -56,3 +56,47 @@ contacting a provider. Each included file is its entire original stream.
 
 Each fixture was checked for credentials, personal paths, account e-mail
 addresses and sign-in links before inclusion.
+
+## macOS subscription usage
+
+Measured on 2026-11-30 on macOS x86_64 with GitHub CLI 2.106.0 and GitHub
+Copilot CLI 1.0.117. Each command ran in a temporary directory with closed
+standard input, `GH_PROMPT_DISABLED=1`, `NO_COLOR=1` and `GH_DEBUG` unset.
+All commands exited 0 with empty stderr.
+
+| File | Command | Capture |
+| --- | --- | --- |
+| `captured-usage-macos-copilot-version.stdout.txt` | `copilot --version` | Verbatim |
+| `redacted-usage-macos-copilot-help.stdout.txt` | `copilot --help` | Redacted capture |
+| `captured-usage-macos-copilot-help-billing.stdout.txt` | `copilot help billing` | Verbatim |
+| `captured-usage-macos-copilot-help-commands.stdout.txt` | `copilot help commands` | Verbatim |
+| `captured-usage-macos-gh-version.stdout.txt` | `gh --version` | Verbatim |
+| `redacted-usage-macos-gh-usage.stdout.http` | `gh api --hostname github.com --method GET --include --header "Cache-Control: no-cache" /copilot_internal/user` | Redacted capture |
+| `redacted-usage-macos-gh-usage-repeat.stdout.http` | Same GET, repeated 26 seconds later | Redacted capture |
+
+The help capture replaces the example session UUID. The two HTTP captures
+replace `id`, `login`, `access_type_sku`, `analytics_tracking_id`,
+`assigned_date`, the five `endpoints` values and these header values with
+`<REDACTED>`: `Etag`, `X-Github-Edge-Region`, `X-Github-Request-Id`,
+`X-Oauth-Client-Id`, `X-Oauth-Scopes`, `X-Ratelimit-Limit`,
+`X-Ratelimit-Remaining`, `X-Ratelimit-Reset` and `X-Ratelimit-Used`.
+The organization and enterprise lists were empty. The repeat fixture also
+redacts the original offset of the three `timestamp_utc` fields by storing
+the same instants in UTC. The mixed line endings written by `gh` are preserved.
+
+Copilot's billing help describes `/usage` as an interactive display of
+account and local session usage. The top-level CLI lists no standalone
+quota subcommand. Only version and help commands were sent to Copilot. The
+quota reads used `gh` to send a bodyless account GET, without starting a
+Copilot session or submitting anything to a model. The endpoint is internal,
+and the account selected by `gh` can differ from the account selected by Copilot
+CLI. It supplies no per-model prices, usage, or limits.
+See the [GitHub CLI API manual](https://cli.github.com/manual/gh_api).
+
+Both GETs returned HTTP 200 without an `Age` header. The first snapshot
+timestamp was in the same UTC second as HTTP `Date`. The second response
+reused that snapshot instant (with a different UTC offset in its timestamp)
+and the same counters under a later HTTP `Date`, despite the no-cache request
+header. Both responses advertised a private 60-second cache lifetime. The
+premium snapshot had a negative remaining balance, a reported 0% remaining,
+and separate overage counters. Chat and completions were unlimited.
