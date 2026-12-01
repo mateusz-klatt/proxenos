@@ -71,10 +71,19 @@ pub(super) async fn find_git(
 }
 
 #[cfg(feature = "test-tools")]
-fn gated_lookup_event(event: impl std::fmt::Display) {
-    if std::env::var_os("PROXENOS_TEST_GIT_LOOKUP_LOCK").is_some() {
-        eprintln!("proxenos test git lookup: {event}");
+fn gated_event(env_var: &str, prefix: &str, event: impl std::fmt::Display) {
+    if std::env::var_os(env_var).is_some() {
+        eprintln!("{prefix}: {event}");
     }
+}
+
+#[cfg(feature = "test-tools")]
+fn gated_lookup_event(event: impl std::fmt::Display) {
+    gated_event(
+        "PROXENOS_TEST_GIT_LOOKUP_LOCK",
+        "proxenos test git lookup",
+        event,
+    );
 }
 
 #[cfg(feature = "test-tools")]
@@ -155,8 +164,7 @@ pub(super) async fn snapshot(
             "objects",
             "--git-path",
             "index",
-            "--git-path",
-            "info/exclude",
+            "--git-common-dir",
             "--show-object-format",
             "--verify",
             "--quiet",
@@ -170,7 +178,7 @@ pub(super) async fn snapshot(
     let root = Path::new(fields.next()?);
     let objects = fields.next()?;
     let index = fields.next()?;
-    let exclude = Path::new(fields.next()?);
+    let common_dir = Path::new(fields.next()?);
     let format = fields.next()?;
     let commit = fields.next();
     if !matches!(format, "sha1" | "sha256")
@@ -208,7 +216,7 @@ pub(super) async fn snapshot(
     );
     let head = format!("{}\n", commit.unwrap_or("ref: refs/heads/unborn"));
     let root_owned = root.to_path_buf();
-    let exclude_owned = exclude.to_path_buf();
+    let common_dir_owned = common_dir.to_path_buf();
     let setup_activity = activity.clone();
     let setup = tokio::task::spawn_blocking(move || {
         let view = DirectoryLease::create_blocking(setup_activity).ok()?;
@@ -220,7 +228,7 @@ pub(super) async fn snapshot(
         fs::create_dir(view.path().join("refs")).ok()?;
         fs::write(view.path().join("config"), config).ok()?;
         fs::write(view.path().join("HEAD"), head).ok()?;
-        if let Some(bytes) = read_exclude_bounded(&exclude_owned).ok()? {
+        if let Some(bytes) = read_exclude_bounded(&common_dir_owned).ok()? {
             fs::create_dir(view.path().join("info")).ok()?;
             fs::write(view.path().join("info").join("exclude"), bytes).ok()?;
         }
@@ -231,12 +239,25 @@ pub(super) async fn snapshot(
             .map(Path::to_path_buf);
         Some((view, relative))
     });
-    let setup_limit = Instant::now() + GIT_TIMEOUT;
+    let setup_started = Instant::now();
+    let setup_limit = setup_started + GIT_TIMEOUT;
     let setup_deadline = deadline.map_or(setup_limit, |call| call.min(setup_limit));
     let (view, relative) = tokio::select! {
         biased;
         () = cancel.cancelled() => None,
-        () = tokio::time::sleep_until(setup_deadline.into()) => None,
+        () = tokio::time::sleep_until(setup_deadline.into()) => {
+            #[cfg(feature = "test-tools")]
+            {
+                let elapsed_ms = setup_started.elapsed().as_millis();
+                let budget = if deadline == Some(setup_deadline) { "call" } else { "setup" };
+                gated_event(
+                    "PROXENOS_TEST_GIT_VIEW_SETUP_LOCK",
+                    "proxenos test git view setup",
+                    format_args!("{budget} deadline elapsed_ms={elapsed_ms}"),
+                );
+            }
+            None
+        }
         result = setup => result.expect("Git view setup worker finished"),
     }?;
     let mut status = launch(
@@ -280,15 +301,28 @@ pub(super) async fn snapshot(
     Some(json!({"commit":commit,"changed":changed,"untracked":untracked}))
 }
 
-fn require_regular_exclude(meta: &fs::Metadata) -> io::Result<()> {
-    let regular = meta.file_type().is_file();
+fn symlink_metadata_optional(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) => (error.kind() == ErrorKind::NotFound)
+            .then_some(None)
+            .ok_or(error),
+    }
+}
+
+fn require_non_link(meta: &fs::Metadata, expect_dir: bool) -> io::Result<()> {
+    let kind_ok = if expect_dir {
+        meta.file_type().is_dir()
+    } else {
+        meta.file_type().is_file()
+    };
     #[cfg(windows)]
-    let regular = {
+    let kind_ok = {
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        regular && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        kind_ok && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
     };
-    if !regular {
+    if !kind_ok {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "info/exclude is not a regular file",
@@ -297,16 +331,17 @@ fn require_regular_exclude(meta: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-fn read_exclude_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) => {
-            return (error.kind() == ErrorKind::NotFound)
-                .then_some(None)
-                .ok_or(error);
-        }
+fn read_exclude_bounded(common_dir: &Path) -> io::Result<Option<Vec<u8>>> {
+    let info_dir = common_dir.join("info");
+    let Some(info_meta) = symlink_metadata_optional(&info_dir)? else {
+        return Ok(None);
     };
-    require_regular_exclude(&meta)?;
+    require_non_link(&info_meta, true)?;
+    let path = info_dir.join("exclude");
+    let Some(meta) = symlink_metadata_optional(&path)? else {
+        return Ok(None);
+    };
+    require_non_link(&meta, false)?;
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -319,8 +354,8 @@ fn read_exclude_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
         &mut options,
         windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
     );
-    let file = options.open(path)?;
-    require_regular_exclude(&file.metadata()?)?;
+    let file = options.open(&path)?;
+    require_non_link(&file.metadata()?, false)?;
     let mut bytes = Vec::new();
     file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > LIMIT {

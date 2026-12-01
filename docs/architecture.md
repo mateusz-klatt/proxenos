@@ -307,16 +307,17 @@ excerpt. This is the current implementation, pending a durable retention decisio
 Git observations use a private configuration with the worktree, index, object database, effective
 `core.ignoreCase` boolean (queried from the delegation's working directory so the same repository
 is inspected even when `core.worktree` points elsewhere), and, when present, a bounded copy of the
-repository's `info/exclude` (resolved through `--git-path`, so from the common directory in a linked
-worktree; regular non-symlink, non-reparse-point files only, up to 256 KiB). This avoids executing
+repository's `info/exclude` (under `--git-common-dir`, so from the common directory in a linked
+worktree without dereferencing symlinks on `info` or `info/exclude`; regular non-symlink,
+non-reparse-point directory and file only, up to 256 KiB). This avoids executing
 repository-configured filters and hooks while honouring worktree `.gitignore` files and
 `info/exclude` with Git's normal precedence and case folding. The two samples can still differ from
 the user's own status, including configured filters, configured `core.excludesFile` entries (while
 Git's default XDG ignore path still applies when present), and submodule changes. Paths are
 relative to the worktree root. If Git is unavailable, the directory is outside a worktree,
-`core.ignoreCase` is invalid, an existing `info/exclude` is a symlink (including a dangling link),
-a Windows reparse point, or another non-regular file, exceeds 256 KiB, or cannot be read, or a
-bounded, UTF-8 listing cannot be obtained, that sample is absent. The server searches `PATH` for
+`core.ignoreCase` is invalid, an existing `info` directory or `info/exclude` is a symlink (including
+a dangling link), a Windows reparse point, or another non-regular entry, `info/exclude` exceeds
+256 KiB or cannot be read, or a bounded, UTF-8 listing cannot be obtained, that sample is absent. The server searches `PATH` for
 Git once, on a blocking worker. Each delegation waits for the search for up to two seconds, within
 its call deadline, and stops waiting on cancellation. It uses that result for both snapshots.
 Preparing the private Git directory and copying `info/exclude` likewise runs on a blocking worker

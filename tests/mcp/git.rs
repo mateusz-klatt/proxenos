@@ -796,16 +796,17 @@ fn stalled_git_view_setup_can_be_cancelled_or_timed_out_and_cleans_up_after_rele
     );
     let scratch = gated.fleet.root.join("scratch");
     let root = gated.fleet.root.display();
-    let missing_exclude = gated.fleet.root.join("missing-exclude");
-    let metadata =
-        json!({"stdout": format!("{root}\nobjects\nindex\n{}\nsha1\n", missing_exclude.display())});
+    let missing_common_dir = gated.fleet.root.join("missing-common-dir");
+    let metadata = json!({"stdout": format!("{root}\nobjects\nindex\n{}\nsha1\n", missing_common_dir.display())});
     let ignore_case = json!({"stdout": "false\n"});
     let status = json!({"stdout": "?? recovered.txt\u{0}"});
     let git_steps = json!([
-        // 1. Cancel during before-snapshot view setup (no git status).
+        // 1. Cancel during before-snapshot view setup (after-snapshot skips on cancel).
         metadata,
         ignore_case,
-        // 2. Short call deadline during before-snapshot view setup (no git status).
+        // 2. Short call deadline during before-snapshot view setup (call cap) + after-snapshot (2 s cap).
+        metadata,
+        ignore_case,
         metadata,
         ignore_case,
         // 3. Ordinary call hitting the 2 s cap on both before and after snapshots.
@@ -852,22 +853,35 @@ fn stalled_git_view_setup_can_be_cancelled_or_timed_out_and_cleans_up_after_rele
     let cancelled_result = &done["results"][0]["result"];
     assert_observed_failure(cancelled_result, "cancellation", "");
     assert_no_dispatch_or_git(cancelled_result);
-    gated.fleet.assert_steps_remaining("git", 12);
+    gated.fleet.assert_steps_remaining("git", 14);
     gated.fleet.assert_steps_remaining("agy", 2);
 
-    // 2. A short call deadline interrupts the view-setup worker before the 2 s Git cap.
-    let timeout_started = Instant::now();
+    // 2. A short call deadline interrupts the pre-turn view-setup worker before the 2 s Git cap,
+    // and the post-turn snapshot (which has no call deadline) stops at the 2 s Git cap.
     let timed = call(
         &mut gated.server,
         "antigravity",
         json!({"prompt": "timeout", "timeout_ms": 700}),
     );
-    let timeout_elapsed = timeout_started.elapsed();
-    assert!(
-        timeout_elapsed < Duration::from_millis(1_800),
-        "view setup waited {timeout_elapsed:?} for short call deadline"
+    let call_ms = gated.server.wait_for_stderr_u64(
+        "proxenos test git view setup: call deadline elapsed_ms=",
+        1,
+        WAIT,
     );
-    gated.server.wait_for_stderr_count(VIEW_GATE_WAIT, 2);
+    assert!(
+        call_ms < 1_500,
+        "pre-turn view setup waited {call_ms} ms for short call deadline, expected under 1500 ms"
+    );
+    let after_ms = gated.server.wait_for_stderr_u64(
+        "proxenos test git view setup: setup deadline elapsed_ms=",
+        1,
+        WAIT,
+    );
+    assert!(
+        (1_900..3_500).contains(&after_ms),
+        "post-turn view setup waited {after_ms} ms, expected 1900–3499 ms"
+    );
+    gated.server.wait_for_stderr_count(VIEW_GATE_WAIT, 3);
     assert_observed_failure(&timed, "timeout", "deadline");
     assert_no_dispatch_or_git(&timed);
     gated.fleet.assert_steps_remaining("git", 10);
@@ -875,18 +889,26 @@ fn stalled_git_view_setup_can_be_cancelled_or_timed_out_and_cleans_up_after_rele
 
     // 3. An ordinary delegation bounds both before and after view setup to the 2 s Git cap
     // and still completes its provider turn cleanly.
-    let cap_started = Instant::now();
     let skipped = call(
         &mut gated.server,
         "antigravity",
         json!({"prompt": "continue"}),
     );
-    let cap_elapsed = cap_started.elapsed();
-    assert!(
-        cap_elapsed >= Duration::from_millis(3_800),
-        "expected both before and after 2 s setup caps, elapsed {cap_elapsed:?}"
+    let before_cap_ms = gated.server.wait_for_stderr_u64(
+        "proxenos test git view setup: setup deadline elapsed_ms=",
+        2,
+        WAIT,
     );
-    gated.server.wait_for_stderr_count(VIEW_GATE_WAIT, 4);
+    let after_cap_ms = gated.server.wait_for_stderr_u64(
+        "proxenos test git view setup: setup deadline elapsed_ms=",
+        3,
+        WAIT,
+    );
+    assert!(
+        (1_900..3_500).contains(&before_cap_ms) && (1_900..3_500).contains(&after_cap_ms),
+        "expected both 2 s setup caps, got before={before_cap_ms} ms after={after_cap_ms} ms"
+    );
+    gated.server.wait_for_stderr_count(VIEW_GATE_WAIT, 5);
     assert_eq!(skipped["observed"]["state"], "finished", "{skipped}");
     assert_eq!(skipped["reported"]["content"], "without Git", "{skipped}");
     assert!(skipped["observed"]["git"].is_null(), "{skipped}");
@@ -913,7 +935,7 @@ fn stalled_git_view_setup_can_be_cancelled_or_timed_out_and_cleans_up_after_rele
     gated.fleet.assert_steps_remaining("git", 0);
     gated.fleet.assert_steps_remaining("agy", 0);
     assert!(gated.server.finish().0.success());
-    assert_eq!(gated.server.stderr().matches(VIEW_GATE_WAIT).count(), 6);
+    assert_eq!(gated.server.stderr().matches(VIEW_GATE_WAIT).count(), 7);
     let leaked: Vec<_> = fs::read_dir(&scratch)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -930,8 +952,9 @@ fn git_omits_snapshot_when_info_exclude_is_symlink_or_reparse_point() {
     fs::write(repo.repo.join("visible.txt"), "public\n").unwrap();
 
     let info_dir = repo.repo.join(".git").join("info");
-    fs::create_dir_all(&info_dir).unwrap();
     let exclude = info_dir.join("exclude");
+    let target_dir = repo.fleet.root.join("exclude-dir-target");
+    fs::create_dir(&target_dir).unwrap();
     let target_file = repo.fleet.root.join("exclude-target");
     fs::write(&target_file, "secret.txt\n").unwrap();
     let missing_target = repo.fleet.root.join("missing-exclude-target");
@@ -949,7 +972,7 @@ fn git_omits_snapshot_when_info_exclude_is_symlink_or_reparse_point() {
         }
     };
 
-    let mut steps = Vec::new();
+    let mut steps = vec![turn("info-dir-link"), turn("empty-info-dir")];
     #[cfg(unix)]
     steps.extend([turn("dangling-link"), turn("file-link")]);
     #[cfg(windows)]
@@ -963,6 +986,52 @@ fn git_omits_snapshot_when_info_exclude_is_symlink_or_reparse_point() {
     repo.fleet.script("agy", Value::Array(steps));
     let mut server = repo.server(&repo.fleet.root);
 
+    // 1. A symlink/junction at .git/info itself fails closed rather than being followed.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target_dir, &info_dir).unwrap();
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&info_dir)
+            .arg(&target_dir)
+            .status()
+            .expect("cmd mklink /J runs");
+        assert!(status.success(), "mklink /J failed: {status}");
+    }
+    let linked_dir = call(
+        &mut server,
+        "antigravity",
+        json!({"cwd": repo.repo, "prompt": "check linked info dir"}),
+    );
+    assert_eq!(linked_dir["observed"]["state"], "finished", "{linked_dir}");
+    assert!(linked_dir["observed"]["git"].is_null(), "{linked_dir}");
+    #[cfg(unix)]
+    fs::remove_file(&info_dir).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(&info_dir).unwrap();
+
+    // 2. A real .git/info directory with no exclude file succeeds normally without excludes.
+    fs::create_dir(&info_dir).unwrap();
+    let empty_info = call(
+        &mut server,
+        "antigravity",
+        json!({"cwd": repo.repo, "prompt": "check empty info dir"}),
+    );
+    assert_eq!(empty_info["observed"]["state"], "finished", "{empty_info}");
+    for when in ["before", "after"] {
+        assert_eq!(
+            empty_info["observed"]["git"][when],
+            json!({
+                "commit": oid.trim(),
+                "changed": [],
+                "untracked": ["secret.txt", "visible.txt"],
+            }),
+            "{empty_info}"
+        );
+    }
+
+    // 3. Symlinks (including dangling links) and Windows junctions at .git/info/exclude fail closed.
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&missing_target, &exclude).unwrap();
@@ -988,12 +1057,10 @@ fn git_omits_snapshot_when_info_exclude_is_symlink_or_reparse_point() {
 
     #[cfg(windows)]
     {
-        let junction_target = repo.fleet.root.join("exclude-junction-target");
-        fs::create_dir(&junction_target).unwrap();
         let status = Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&exclude)
-            .arg(&junction_target)
+            .arg(&target_dir)
             .status()
             .expect("cmd mklink /J runs");
         assert!(status.success(), "mklink /J failed: {status}");
@@ -1029,6 +1096,7 @@ fn git_omits_snapshot_when_info_exclude_is_symlink_or_reparse_point() {
         }
     }
 
+    // 4. A regular .git/info/exclude file is copied and applied normally.
     fs::write(&exclude, "secret.txt\n").unwrap();
     let regular = call(
         &mut server,
