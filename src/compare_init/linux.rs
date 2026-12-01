@@ -3,9 +3,10 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use super::TreeSample;
+use crate::tree::{ProcessMemory, TreeAccumulator, TreeSample};
 
-pub(super) const COUNTERS: &str = "Linux /proc: PPid tree, VmRSS (status), Private_Clean + Private_Dirty (smaps_rollup), in bytes";
+pub(super) const COUNTERS: &str = "Linux /proc: PPid tree (status), Rss and Private_Clean + Private_Dirty (smaps_rollup), in bytes";
+pub(super) const PRIVATE_WITHIN_RSS: bool = true;
 
 pub(super) fn sample(root: u32) -> io::Result<TreeSample> {
     sample_in(Path::new("/proc"), root)
@@ -13,7 +14,7 @@ pub(super) fn sample(root: u32) -> io::Result<TreeSample> {
 
 struct Process {
     pid: u32,
-    status: String,
+    dead: bool,
 }
 
 fn sample_in(procfs: &Path, root: u32) -> io::Result<TreeSample> {
@@ -26,7 +27,14 @@ fn sample_in(procfs: &Path, root: u32) -> io::Result<TreeSample> {
         ));
     }
     let children = children_by_parent(procfs, root)?;
-    sum_tree(procfs, Process { pid: root, status }, children)
+    sum_tree(
+        procfs,
+        Process {
+            pid: root,
+            dead: false,
+        },
+        children,
+    )
 }
 
 fn sum_tree(
@@ -36,46 +44,47 @@ fn sum_tree(
 ) -> io::Result<TreeSample> {
     let root_pid = root.pid;
     let mut pending = vec![root];
-    let mut total = TreeSample {
-        processes: 0,
-        rss_bytes: 0,
-        private_bytes: 0,
-    };
+    let mut total = TreeAccumulator::new(PRIVATE_WITHIN_RSS);
     while let Some(process) = pending.pop() {
         if let Some(next) = children.remove(&process.pid) {
             pending.extend(next);
         }
-        if dead(&process.status) {
+        if process.dead {
             continue;
         }
-        if let Some((rss, private)) = read_memory(procfs, &process, process.pid == root_pid)? {
-            total.rss_bytes += rss;
-            total.private_bytes += private;
-            total.processes += 1;
+        if let Some(memory) = read_memory(procfs, process.pid, process.pid == root_pid)? {
+            total.add(memory)?;
         }
     }
-    Ok(total)
+    Ok(total.finish())
 }
 
-fn read_memory(procfs: &Path, process: &Process, is_root: bool) -> io::Result<Option<(u64, u64)>> {
-    let dir = procfs.join(process.pid.to_string());
+fn read_memory(procfs: &Path, pid: u32, is_root: bool) -> io::Result<Option<ProcessMemory>> {
+    let dir = procfs.join(pid.to_string());
     let rollup = dir.join("smaps_rollup");
     let memory = match fs::read_to_string(&rollup) {
         Ok(memory) => memory,
         Err(error) if !is_root && disappeared(&error) => return Ok(None),
         Err(error) => return Err(file_error(&rollup, error)),
     };
-    let status_path = dir.join("status");
-    let counters = (|| {
-        let rss = bytes(&process.status, "VmRSS:", &status_path)?;
-        let private =
-            bytes(&memory, "Private_Clean:", &rollup)? + bytes(&memory, "Private_Dirty:", &rollup)?;
-        Ok((rss, private))
-    })();
-    if counters.is_err() && !is_root && exited_since_scan(&status_path)? {
+    let counters = parse_rollup(&memory, &rollup);
+    if counters.is_err() && !is_root && exited_since_scan(&dir.join("status"))? {
         return Ok(None);
     }
     counters.map(Some)
+}
+
+fn parse_rollup(memory: &str, rollup: &Path) -> io::Result<ProcessMemory> {
+    let rss_bytes = bytes(memory, "Rss:", rollup)?;
+    let private_clean = bytes(memory, "Private_Clean:", rollup)?;
+    let private_dirty = bytes(memory, "Private_Dirty:", rollup)?;
+    let private_bytes = private_clean
+        .checked_add(private_dirty)
+        .ok_or_else(|| invalid_field(rollup, "Private_Clean: + Private_Dirty:"))?;
+    Ok(ProcessMemory {
+        private_bytes,
+        rss_bytes,
+    })
 }
 
 fn exited_since_scan(status_path: &Path) -> io::Result<bool> {
@@ -110,10 +119,10 @@ fn children_by_parent(procfs: &Path, root: u32) -> io::Result<HashMap<u32, Vec<P
         let parent = field(&status, "PPid:")
             .and_then(|value| value.parse().ok())
             .ok_or_else(|| invalid_field(&path, "PPid:"))?;
-        children
-            .entry(parent)
-            .or_default()
-            .push(Process { pid, status });
+        children.entry(parent).or_default().push(Process {
+            pid,
+            dead: dead(&status),
+        });
     }
     Ok(children)
 }
@@ -189,14 +198,22 @@ mod tests {
     #[test]
     fn sums_resident_counters_of_live_descendants_only() {
         let procfs = Procfs::new();
-        let memory = "Pss: 99 kB\nPrivate_Clean: 3 kB\nPrivate_Dirty: 2 kB\n";
+        // Root status carries a lagging VmRSS below smaps_rollup private memory; RSS must come from smaps_rollup.
         procfs.process(
             10,
-            b"Name:\xFF\nState: R (running)\nPPid: 1\nVmRSS: 11 kB\n",
-            memory,
+            b"Name:\xFF\nState: R (running)\nPPid: 1\nVmRSS: 1 kB\n",
+            "Rss: 11 kB\nPss: 9 kB\nPrivate_Clean: 3 kB\nPrivate_Dirty: 2 kB\n",
         );
-        procfs.process(20, "State: S (sleeping)\nPPid: 10\nVmRSS: 13 kB\n", memory);
-        procfs.process(30, "State: S (sleeping)\nPPid: 20\nVmRSS: 17 kB\n", memory);
+        procfs.process(
+            20,
+            "State: S (sleeping)\nPPid: 10\nVmRSS: 13 kB\n",
+            "Rss: 13 kB\nPss: 10 kB\nPrivate_Clean: 3 kB\nPrivate_Dirty: 2 kB\n",
+        );
+        procfs.process(
+            30,
+            "State: S (sleeping)\nPPid: 20\nVmRSS: 17 kB\n",
+            "Rss: 17 kB\nPss: 12 kB\nPrivate_Clean: 3 kB\nPrivate_Dirty: 2 kB\n",
+        );
         procfs.process(40, "State: Z (zombie)\nPPid: 10\n", "");
         procfs.process(50, "State: R (running)\nPPid: 1\n", "");
         fs::create_dir(procfs.0.join("60")).unwrap(); // Exited before its status was read.
@@ -206,17 +223,61 @@ mod tests {
         assert_eq!(sample.processes, 3);
         assert_eq!(sample.rss_bytes, 41 * 1024);
         assert_eq!(sample.private_bytes, 15 * 1024);
+        assert!(sample.private_bytes <= sample.rss_bytes);
+        assert!(!sample.private_exceeded_rss);
+    }
+
+    #[test]
+    fn flags_private_exceeding_rss_without_clamping_per_process_and_per_sum() {
+        // Single process whose smaps_rollup reports private > Rss: record honestly and flag.
+        let single = Procfs::new();
+        single.process(
+            10,
+            "State: R (running)\nPPid: 1\nVmRSS: 4 kB\n",
+            "Rss: 4 kB\nPrivate_Clean: 3 kB\nPrivate_Dirty: 3 kB\n",
+        );
+        let sample = sample_in(&single.0, 10).unwrap();
+        assert_eq!(sample.processes, 1);
+        assert_eq!(sample.rss_bytes, 4 * 1024);
+        assert_eq!(sample.private_bytes, 6 * 1024);
+        assert!(sample.private_exceeded_rss);
+
+        // Tree where child private > Rss is masked in the tree sum by root shared RSS.
+        let tree = Procfs::new();
+        tree.process(
+            10,
+            "State: S (sleeping)\nPPid: 1\nVmRSS: 20 kB\n",
+            "Rss: 20 kB\nPrivate_Clean: 5 kB\nPrivate_Dirty: 0 kB\n",
+        );
+        tree.process(
+            20,
+            "State: S (sleeping)\nPPid: 10\nVmRSS: 4 kB\n",
+            "Rss: 4 kB\nPrivate_Clean: 3 kB\nPrivate_Dirty: 2 kB\n",
+        );
+        let sample = sample_in(&tree.0, 10).unwrap();
+        assert_eq!(sample.processes, 2);
+        assert_eq!(sample.rss_bytes, 24 * 1024);
+        assert_eq!(sample.private_bytes, 10 * 1024);
+        assert!(sample.private_bytes <= sample.rss_bytes);
+        assert!(sample.private_exceeded_rss);
     }
 
     #[test]
     fn skips_descendants_that_lose_their_memory_after_tree_discovery() {
         let procfs = Procfs::new();
-        let root_status = "State: S (sleeping)\nPPid: 1\nVmRSS: 11 kB\n";
-        let child_status = "State: S (sleeping)\nPPid: 10\nVmRSS: 13 kB\n";
-        let memory = "Private_Clean: 3 kB\nPrivate_Dirty: 2 kB\n";
-        procfs.process(10, root_status, memory);
+        let root_rollup = "Rss: 11 kB\nPrivate_Clean: 3 kB\nPrivate_Dirty: 2 kB\n";
+        let child_rollup = "Rss: 13 kB\nPrivate_Clean: 3 kB\nPrivate_Dirty: 2 kB\n";
+        procfs.process(
+            10,
+            "State: S (sleeping)\nPPid: 1\nVmRSS: 11 kB\n",
+            root_rollup,
+        );
         for pid in [20, 30, 40, 50] {
-            procfs.process(pid, child_status, memory);
+            procfs.process(
+                pid,
+                "State: S (sleeping)\nPPid: 10\nVmRSS: 13 kB\n",
+                child_rollup,
+            );
         }
         let children = children_by_parent(&procfs.0, 10).unwrap();
         assert_eq!(children[&10].len(), 4);
@@ -236,12 +297,13 @@ mod tests {
 
         let root = Process {
             pid: 10,
-            status: root_status.into(),
+            dead: false,
         };
         let sample = sum_tree(&procfs.0, root, children).unwrap();
         assert_eq!(sample.processes, 1);
         assert_eq!(sample.rss_bytes, 11 * 1024);
         assert_eq!(sample.private_bytes, 5 * 1024);
+        assert!(!sample.private_exceeded_rss);
     }
 
     #[test]
@@ -252,18 +314,17 @@ mod tests {
         procfs.process(
             10,
             root_status,
-            "Private_Clean: 3 kB\nPrivate_Dirty: 2 kB\n",
+            "Rss: 11 kB\nPrivate_Clean: 3 kB\nPrivate_Dirty: 2 kB\n",
         );
-        procfs.process(20, child_status, "Private_Clean: 3 B\n");
+        procfs.process(20, child_status, "Rss: 13 kB\nPrivate_Clean: 3 B\n");
         let error = sample_in(&procfs.0, 10).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("20/smaps_rollup"));
 
-        let children = children_by_parent(&procfs.0, 10).unwrap();
         let status = procfs.0.join("20/status");
         fs::remove_file(&status).unwrap();
         fs::create_dir(&status).unwrap();
-        let error = read_memory(&procfs.0, &children[&10][0], false).unwrap_err();
+        let error = read_memory(&procfs.0, 20, false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
         assert!(error.to_string().contains("20/status"));
 
@@ -312,6 +373,17 @@ mod tests {
     }
 
     #[test]
+    fn fails_when_tree_sum_overflows_u64() {
+        let procfs = Procfs::new();
+        let half = "Rss: 9007199254740992 kB\nPrivate_Clean: 1 kB\nPrivate_Dirty: 0 kB\n";
+        procfs.process(10, "State: R (running)\nPPid: 1\nVmRSS: 1 kB\n", half);
+        procfs.process(20, "State: S (sleeping)\nPPid: 10\nVmRSS: 1 kB\n", half);
+        let error = sample_in(&procfs.0, 10).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("rss_bytes"), "{error}");
+    }
+
+    #[test]
     fn missing_or_invalid_counters_are_an_error() {
         let procfs = Procfs::new();
         procfs.process(10, "State: R (running)\nPPid: 1\nVmRSS: 8 kB\n", "");
@@ -319,17 +391,36 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(error.to_string().contains("10/smaps_rollup"));
 
-        fs::write(procfs.0.join("10/smaps_rollup"), "Private_Clean: 8 B\n").unwrap();
-        let error = sample_in(&procfs.0, 10).err().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("Private_Clean:"));
+        let rollup = procfs.0.join("10/smaps_rollup");
+        for (contents, field_name) in [
+            ("Rss: 8 B\n", "Rss:"),
+            ("Rss: 8 kB\nPrivate_Clean: 8 B\n", "Private_Clean:"),
+            (
+                "Rss: 8 kB\nPrivate_Clean: 1 kB\nPrivate_Dirty: 8 B\n",
+                "Private_Dirty:",
+            ),
+            (
+                "Rss: 8 kB\nPrivate_Clean: 18014398509481983 kB\nPrivate_Dirty: 1 kB\n",
+                "Private_Clean: + Private_Dirty:",
+            ),
+        ] {
+            fs::write(&rollup, contents).unwrap();
+            let error = sample_in(&procfs.0, 10).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains(field_name), "{error}");
+        }
     }
 
     #[test]
     fn reads_current_process_counters_from_proc() {
+        for counter in ["Rss", "Private_Clean", "Private_Dirty"] {
+            assert!(COUNTERS.contains(counter), "{COUNTERS}");
+        }
         let sample = sample(std::process::id()).unwrap();
         assert!(sample.processes >= 1);
         assert!(sample.rss_bytes > 0);
         assert!(sample.private_bytes > 0);
+        assert!(sample.private_bytes <= sample.rss_bytes);
+        assert!(!sample.private_exceeded_rss);
     }
 }

@@ -122,9 +122,22 @@ The JSON retains the cold observation, all warm and idle samples, p50 and p95 of
 observations and idle medians. Warm ranks are one-based: p50 uses rank 10 and p95 rank 19 out
 of 20. A failed trial exits with a diagnostic and no complete report.
 
-On Linux, the sampler follows parent IDs from `PPid` in `/proc/<pid>/status`. RSS sums the
-kernel's approximate `VmRSS` fields, and private memory sums `Private_Clean` and `Private_Dirty`
-in `/proc/<pid>/smaps_rollup`. Both memory totals count resident pages. On Windows, the sampler
+On Linux, the sampler follows parent IDs from `PPid` in `/proc/<pid>/status` and reads `Rss`,
+`Private_Clean` and `Private_Dirty` together from each live process's `/proc/<pid>/smaps_rollup`
+(`private_bytes` sums `Private_Clean` and `Private_Dirty`, and `rss_bytes` sums `Rss`). Both memory
+totals count resident pages over the exact same set of live processes from the same kernel VMA
+page-table walk, avoiding both the read-time gap between `status` and `smaps_rollup` and the skew
+where `status`'s approximate `VmRSS` (`percpu_counter` / split RSS accounting) can lag below
+`smaps_rollup` even when idle. What this can guarantee: within one
+process's `smaps_rollup` read, `Rss` and private resident pages come from one kernel pass, and the
+tree sums include the exact same processes for both counters. What it cannot guarantee: `/proc`
+tree discovery (`status`) and per-process `smaps_rollup` reads are not atomic across the tree or
+against PID reuse between scan and read, so transient or reparented descendants can be missed and
+a recycled PID could be sampled if a descendant exits and its PID is reused mid-sample; `Private_Clean`
+also shifts to shared if another host process concurrently maps the same file pages. The sampler
+never clamps `private_bytes` to `rss_bytes`: if any process, tree sum, or ranked Linux summary
+still reports `private_bytes > rss_bytes`, the raw byte counts are recorded as read and
+`private_exceeded_rss: true` is added to that tree sample in JSON. On Windows, the sampler
 follows parent IDs from a Toolhelp process snapshot. The working set sums `WorkingSetSize` and
 private bytes sum `PrivateUsage` from `GetProcessMemoryInfo`, corresponding to `WorkingSet64`
 and `PrivateMemorySize64`. The JSON field `rss_bytes` carries working set bytes on Windows.
@@ -342,14 +355,27 @@ claude-delegator process is one bridge for one provider, with 2 tools, so that d
 such process per provider. The rows compare one process with one process and are not
 multiplied.
 
-As described above, RSS sums `VmRSS` from `/proc/<pid>/status`, and private memory sums
-`Private_Clean` and `Private_Dirty` from `/proc/<pid>/smaps_rollup`. Both count resident pages.
+In that `1ab47a1` harness run, RSS summed `VmRSS` from `/proc/<pid>/status`, and private memory
+summed `Private_Clean` and `Private_Dirty` from `/proc/<pid>/smaps_rollup`. Both count resident pages.
 The RSS column carries the same JSON field, `rss_bytes`, as the working set column of the
 Windows tables. The private column has the same name as in the Windows tables but measures
 something different: Windows private bytes are committed memory. Compare private memory within
 one OS only. For the v0.1.1 control the
 private figure (5.1 MiB) is above its RSS (4.5 MiB) and above the v0.1.2 private figure
-(1.4 MiB). The run records these values as read. Why they differ was not investigated.
+(1.4 MiB). The run records these values as read. That `1ab47a1` sampler had two sources of
+skew—reading approximate `status` `VmRSS` rather than `smaps_rollup`'s page-table walk, and
+reading `status` at discovery time separately from `smaps_rollup` during the tree walk—and the
+historical data leave their relative contributions unknown (approximate `VmRSS` lag is most likely
+the main factor since the inversion persisted after 60 s idle, though changes between reads could
+also contribute). #115 fixes both by reading `Rss` alongside `Private_Clean` and `Private_Dirty`
+from the same `smaps_rollup` read and flagging any remaining excess without clamping.
+
+A re-run on 2026-12-01 on the same WSL2 host used the #115 sampler: 21 runs, 3 of them after
+the idle period. At p50, v0.1.1 measured 5.12 MiB private and 5.13 MiB RSS (idle 5.09 and
+5.10 MiB). v0.1.2 measured 1.29 MiB private and 5.42 MiB RSS (idle 1.20 and 5.33 MiB). Neither
+version raised `private_exceeded_rss`. With RSS read from the same `smaps_rollup` as private
+memory, private memory no longer exceeds RSS. That points to the separate `status` `VmRSS` read
+as the source of the inversion. The table above stays as measured by the `1ab47a1` run.
 
 At warm p50 the Antigravity bridge took 554.1 ms to answer `initialize` (p95 573.5 ms, cold
 627.7 ms). The Codex bridge on the same Node took 35.6 ms (p95 37.7 ms, cold 79.4 ms). This run
