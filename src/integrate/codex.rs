@@ -482,7 +482,7 @@ pub fn integrate_codex() -> Result<String, IntegrateError> {
         state::plan_private_dir_tree(&state_dir, &backup_dir, &mut created_dirs)
             .map_err(io_err(&backup_dir))?;
     }
-    let created_dirs = shared_created_dirs(&state_dir, config_dir, &manifest, created_dirs)?;
+    let created_dirs = shared_created_dirs(&state_dir, config_dir, &manifest, created_dirs);
 
     let mut record = Record {
         client: CLIENT.to_owned(),

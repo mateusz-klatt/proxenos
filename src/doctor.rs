@@ -110,6 +110,31 @@ fn check_catalog_overlay() -> Check {
     Check::new("catalog.overlay", status, message, None)
 }
 
+fn check_antigravity_permissions() -> Check {
+    let report = integrate::check_antigravity_permissions();
+    let details = report
+        .settings_path
+        .as_ref()
+        .map(|path| json!({ "settings_path": path.display().to_string() }));
+    match report.warning {
+        Some(message) => Check::new("antigravity.permissions", Status::Warn, message, details),
+        None => {
+            let path = report
+                .settings_path
+                .expect("valid permissions check has a settings path");
+            Check::new(
+                "antigravity.permissions",
+                Status::Ok,
+                format!(
+                    "{} allows `mcp(proxenos/*)` in `permissions.allow`.",
+                    path.display()
+                ),
+                details,
+            )
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum IntegrationClient<'a> {
     ClaudeCode,
@@ -727,6 +752,9 @@ pub fn run(json_output: bool) -> (bool, String) {
             for client in registration_clients(installed) {
                 let (check, registration) = check_registration(client);
                 checks.push(check);
+                if matches!(client, IntegrationClient::Antigravity(_)) {
+                    checks.push(check_antigravity_permissions());
+                }
                 registrations.push((client, registration));
             }
         }

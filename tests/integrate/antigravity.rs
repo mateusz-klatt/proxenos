@@ -1,11 +1,15 @@
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Sandbox, absolute_path_string, find_check, proxenos_bin, read_json, try_file_symlink};
+use super::{
+    Sandbox, absolute_path_string, canonical_path_string, find_check, proxenos_bin, read_json,
+    try_file_symlink,
+};
 
 const INSTALL: &[&str] = &["integrate", "antigravity"];
 const REMOVE: &[&str] = &["integrate", "antigravity", "--remove"];
@@ -30,9 +34,42 @@ fn config_path(sb: &Sandbox) -> PathBuf {
     sb.home.join(".gemini/config/mcp_config.json")
 }
 
+fn cli_settings_path(sb: &Sandbox) -> PathBuf {
+    sb.home.join(".gemini/antigravity-cli/settings.json")
+}
+
 fn backup_path(sb: &Sandbox) -> PathBuf {
     sb.state_dir()
         .join("integrate/backups/antigravity-mcp-config.json")
+}
+
+fn try_directory_link(target: &Path, link: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).map(|()| true)
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_dir(target, link) {
+            Ok(()) => Ok(true),
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                let status = Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .status()?;
+                Ok(status.success())
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn unlink_directory_link(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    return fs::remove_file(path);
+    #[cfg(windows)]
+    return fs::remove_dir(path);
 }
 
 fn write_config(path: &Path, contents: &str) {
@@ -110,9 +147,12 @@ fn fresh_registration_round_trips_through_doctor_and_remove() {
     assert_success(&install);
     let stdout = String::from_utf8_lossy(&install.stdout);
     assert!(
-        stdout.contains("Integrated Proxenos with Antigravity."),
+        stdout.contains("Integrated Proxenos with Antigravity.")
+            && stdout.contains("permissions.allow")
+            && stdout.contains("mcp(proxenos/*)"),
         "{stdout}"
     );
+    assert!(!cli_settings_path(&sb).exists());
     assert_registered(&path, proxenos_bin());
     assert!(
         !sb.root.join("config/gemini").exists(),
@@ -149,12 +189,17 @@ fn fresh_registration_round_trips_through_doctor_and_remove() {
         non_provider_checks(&doc),
         [
             "antigravity.registration",
+            "antigravity.permissions",
             "state_dir.permissions",
             "catalog.overlay",
             "antigravity.handshake"
         ]
     );
     assert_eq!(find_check(&doc, "antigravity.registration")["status"], "ok");
+    assert_eq!(
+        find_check(&doc, "antigravity.permissions")["status"],
+        "warn"
+    );
     let handshake = find_check(&doc, "antigravity.handshake");
     assert_eq!(handshake["status"], "ok");
     assert_eq!(handshake["details"]["args"], json!(ARGS));
@@ -347,16 +392,25 @@ fn refuses_foreign_like_for_like_and_changed_managed_registration() {
     assert_success(&run(&sb, INSTALL));
     let manifest_before = fs::read(sb.manifest_path()).unwrap();
 
-    let mut disabled = read_json(&path);
-    disabled["mcpServers"]["proxenos"]["disabled"] = json!(true);
+    let mut invalid_disabled = read_json(&path);
+    invalid_disabled["mcpServers"]["proxenos"]["disabled"] = json!("yes");
     let mut with_env = read_json(&path);
     with_env["mcpServers"]["proxenos"]["env"] = json!({"DEBUG": "1"});
+    let mut disabled_with_env = read_json(&path);
+    disabled_with_env["mcpServers"]["proxenos"]["disabled"] = json!(false);
+    disabled_with_env["mcpServers"]["proxenos"]["env"] = json!({"DEBUG": "1"});
     let mut changed_args = read_json(&path);
     changed_args["mcpServers"]["proxenos"]["args"] = json!(["mcp", "--client", "claude"]);
     let mut wrong_type = read_json(&path);
     wrong_type["mcpServers"]["proxenos"] = json!(42);
 
-    for edited in [disabled, with_env, changed_args, wrong_type] {
+    for edited in [
+        invalid_disabled,
+        with_env,
+        disabled_with_env,
+        changed_args,
+        wrong_type,
+    ] {
         let text = format!("{}\n", serde_json::to_string_pretty(&edited).unwrap());
         fs::write(&path, &text).unwrap();
         for args in [INSTALL, REMOVE] {
@@ -652,6 +706,7 @@ fn all_three_clients_coexist_in_manifest_doctor_and_concurrent_operations() {
             "claude-code.registration",
             "codex.registration",
             "antigravity.registration",
+            "antigravity.permissions",
             "state_dir.permissions",
             "catalog.overlay",
             "claude-code.handshake",
@@ -731,6 +786,24 @@ fn shared_backup_and_custom_settings_directories_survive_until_last_client_remov
         assert!(!sb2.home.join(".gemini").exists());
         assert!(!sb2.manifest_path().exists());
     }
+
+    // 3. Shared settings directory when claude-code installs first using mixed separators and
+    // antigravity shares the directory second.
+    let sb3 = Sandbox::new();
+    let shared_dir3 = config_path(&sb3).parent().unwrap().to_path_buf();
+    let invoke_claude3 = |args: &[&str]| {
+        command(&sb3, args)
+            .env("CLAUDE_CONFIG_DIR", &shared_dir3)
+            .output()
+            .unwrap()
+    };
+    assert_success(&invoke_claude3(CLAUDE_INSTALL));
+    assert_success(&run(&sb3, INSTALL));
+    assert_success(&invoke_claude3(CLAUDE_REMOVE));
+    assert!(shared_dir3.is_dir());
+    assert_success(&run(&sb3, REMOVE));
+    assert!(!shared_dir3.exists());
+    assert!(!sb3.manifest_path().exists());
 }
 
 #[cfg(feature = "test-tools")]
@@ -875,4 +948,620 @@ fn antigravity_handshake_excludes_its_own_provider_while_doctor_probes_agy() {
         find_check(&fail_doc, "antigravity.handshake")["status"],
         "ok"
     );
+}
+
+#[test]
+fn parent_directory_link_is_bound_and_retargeted_or_dangling_parent_refused() {
+    // 1. Aliased HOME before ~/.gemini exists binds the resolved home directory cleanly.
+    let sb_alias = Sandbox::new();
+    let home_alias = sb_alias.root.join("home-alias");
+    if !try_directory_link(&sb_alias.home, &home_alias).unwrap() {
+        return;
+    }
+    let invoke_alias = |home: &Path, args: &[&str]| {
+        command(&sb_alias, args)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .output()
+            .unwrap()
+    };
+    let expected_cfg = config_path(&sb_alias);
+    assert!(!expected_cfg.parent().unwrap().exists());
+    assert_success(&invoke_alias(&home_alias, INSTALL));
+    assert_registered(&expected_cfg, proxenos_bin());
+    let manifest_after_alias = read_json(&sb_alias.manifest_path());
+    assert_eq!(
+        manifest_after_alias["clients"]["antigravity"]["settings_path"],
+        canonical_path_string(&expected_cfg)
+    );
+    assert_success(&invoke_alias(&sb_alias.home, INSTALL));
+    assert_eq!(read_json(&sb_alias.manifest_path()), manifest_after_alias);
+    assert_success(&invoke_alias(&home_alias, DOCTOR));
+    assert_success(&invoke_alias(&home_alias, REMOVE));
+    assert!(!sb_alias.home.join(".gemini").exists());
+    assert!(fs::symlink_metadata(&home_alias).is_ok());
+
+    // 2. Linked ~/.gemini/config binds to target directory and refuses retargeting even with
+    // identical config contents.
+    let sb = Sandbox::new();
+    let gemini_dir = sb.home.join(".gemini");
+    let link = gemini_dir.join("config");
+    let dir_a = sb.root.join("dir-a");
+    let dir_b = sb.root.join("dir-b");
+    let cfg_a = dir_a.join("mcp_config.json");
+    let cfg_b = dir_b.join("mcp_config.json");
+    let original = "{\n  \"theme\": \"keep\"\n}\n";
+    write_config(&cfg_a, original);
+    fs::create_dir(&dir_b).unwrap();
+    fs::create_dir_all(&gemini_dir).unwrap();
+    assert!(try_directory_link(&dir_a, &link).unwrap());
+
+    assert_success(&run(&sb, INSTALL));
+    assert_registered(&cfg_a, proxenos_bin());
+    assert_eq!(
+        read_json(&sb.manifest_path())["clients"]["antigravity"]["settings_path"],
+        canonical_path_string(&cfg_a)
+    );
+    assert_success(&run(&sb, DOCTOR));
+    let registered = fs::read(&cfg_a).unwrap();
+    let manifest = fs::read(sb.manifest_path()).unwrap();
+    fs::write(&cfg_b, &registered).unwrap();
+
+    unlink_directory_link(&link).unwrap();
+    assert!(try_directory_link(&dir_b, &link).unwrap());
+    for args in [INSTALL, REMOVE] {
+        let out = run(&sb, args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("settings path changed"));
+    }
+    assert_broken_registration(&sb);
+    assert_eq!(fs::read(&cfg_a).unwrap(), registered);
+    assert_eq!(fs::read(&cfg_b).unwrap(), registered);
+    assert_eq!(fs::read(sb.manifest_path()).unwrap(), manifest);
+
+    unlink_directory_link(&link).unwrap();
+    assert!(try_directory_link(&dir_a, &link).unwrap());
+    assert_success(&run(&sb, REMOVE));
+    assert_eq!(fs::read_to_string(&cfg_a).unwrap(), original);
+    assert_eq!(fs::read(&cfg_b).unwrap(), registered);
+    assert_eq!(
+        fs::canonicalize(&link).unwrap(),
+        fs::canonicalize(&dir_a).unwrap()
+    );
+
+    // 3. Dangling parent link and non-directory ancestor are refused without creating state.
+    let sb_dangling = Sandbox::new();
+    let gone = sb_dangling.root.join("gone-dir");
+    fs::create_dir(&gone).unwrap();
+    fs::create_dir_all(sb_dangling.home.join(".gemini")).unwrap();
+    let dangling_link = sb_dangling.home.join(".gemini/config");
+    assert!(try_directory_link(&gone, &dangling_link).unwrap());
+    fs::remove_dir(&gone).unwrap();
+    let dangling = run(&sb_dangling, INSTALL);
+    assert_eq!(dangling.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&dangling.stderr)
+            .contains("Cannot resolve Antigravity MCP configuration")
+    );
+    assert!(!sb_dangling.manifest_path().exists());
+
+    let sb_file = Sandbox::new();
+    fs::write(sb_file.home.join(".gemini"), "not-a-directory").unwrap();
+    let file_parent = run(&sb_file, INSTALL);
+    assert_eq!(file_parent.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&file_parent.stderr).contains("is not a directory"));
+    assert!(!sb_file.manifest_path().exists());
+}
+
+#[test]
+fn refuses_non_strict_json_duplicate_keys_and_non_roundtripping_numbers() {
+    // 1. Legacy ~/.gemini/antigravity/mcp_config.json is never read or modified.
+    let sb_legacy = Sandbox::new();
+    let legacy = sb_legacy.home.join(".gemini/antigravity/mcp_config.json");
+    write_config(&legacy, "{broken legacy jsonc // ignored\n");
+    assert_success(&run(&sb_legacy, INSTALL));
+    assert_registered(&config_path(&sb_legacy), proxenos_bin());
+    assert_success(&run(&sb_legacy, DOCTOR));
+    assert_eq!(
+        fs::read_to_string(&legacy).unwrap(),
+        "{broken legacy jsonc // ignored\n"
+    );
+    assert_success(&run(&sb_legacy, REMOVE));
+
+    // 2. JSONC comments, trailing commas, UTF-8 BOM, duplicate keys, and non-round-tripping
+    // numbers are refused before any write on install.
+    let strict_cases = [
+        ("\u{feff}{\"theme\":\"dark\"}\n", "strict JSON"),
+        (
+            "{\n  // line comment\n  \"theme\": \"dark\"\n}\n",
+            "strict JSON",
+        ),
+        (
+            "{\n  /* block comment */\n  \"theme\": \"dark\"\n}\n",
+            "strict JSON",
+        ),
+        ("{\n  \"theme\": \"dark\",\n}\n", "strict JSON"),
+        (
+            r#"{"mcpServers":{"proxenos":{"command":"/foreign","args":[]},"proxenos":{"command":"/other","args":[]}}}"#,
+            "duplicate JSON key",
+        ),
+        (
+            r#"{"mcpServers":{"\u0070roxenos":{"command":"/foreign","args":[]},"proxenos":{"command":"/other","args":[]}}}"#,
+            "duplicate JSON key",
+        ),
+        (
+            r#"{"other":{"dup":1,"dup":2},"mcpServers":{}}"#,
+            "duplicate JSON key",
+        ),
+        (
+            r#"{"big":18446744073709551616}"#,
+            "cannot be preserved losslessly",
+        ),
+        (
+            r#"{"neg":-9223372036854775809}"#,
+            "cannot be preserved losslessly",
+        ),
+        (
+            r#"{"prec":9007199254740993.0}"#,
+            "cannot be preserved losslessly",
+        ),
+        (
+            r#"{"frac":0.1234567890123456789}"#,
+            "cannot be preserved losslessly",
+        ),
+        (r#"{"tiny":1e-400}"#, "cannot be preserved losslessly"),
+        (r#"{"negzero":-0}"#, "cannot be preserved losslessly"),
+    ];
+    for (body, needle) in strict_cases {
+        let sb = Sandbox::new();
+        let path = config_path(&sb);
+        write_config(&path, body);
+        let out = run(&sb, INSTALL);
+        assert_eq!(out.status.code(), Some(1), "case: {body}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(needle),
+            "case: {body}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        assert!(!sb.manifest_path().exists());
+        assert!(!backup_path(&sb).exists());
+    }
+
+    // 3. Same non-strict/lossy payloads are refused on --remove, install rerun, and doctor.
+    let sb_rm = Sandbox::new();
+    let path_rm = config_path(&sb_rm);
+    write_config(&path_rm, "{\n  \"keep\": \"orig\"\n}\n");
+    assert_success(&run(&sb_rm, INSTALL));
+    let valid_installed = fs::read_to_string(&path_rm).unwrap();
+    let manifest_before = fs::read(sb_rm.manifest_path()).unwrap();
+    let bin_json = json!(absolute_path_string(proxenos_bin())).to_string();
+    let args_json = json!(ARGS).to_string();
+
+    let remove_cases = [
+        format!(
+            "\u{feff}{{\"mcpServers\":{{\"proxenos\":{{\"command\":{bin_json},\"args\":{args_json}}}}}}}"
+        ),
+        format!(
+            "{{\n  // comment\n  \"mcpServers\":{{\"proxenos\":{{\"command\":{bin_json},\"args\":{args_json}}}}}\n}}\n"
+        ),
+        format!(
+            "{{\"mcpServers\":{{\"proxenos\":{{\"command\":{bin_json},\"args\":{args_json}}},\"proxenos\":{{\"command\":\"/other\",\"args\":[]}}}}}}"
+        ),
+        format!(
+            "{{\"mcpServers\":{{\"\\u0070roxenos\":{{\"command\":{bin_json},\"args\":{args_json}}},\"proxenos\":{{\"command\":\"/other\",\"args\":[]}}}}}}"
+        ),
+        format!(
+            "{{\"other\":{{\"a\":1,\"a\":2}},\"mcpServers\":{{\"proxenos\":{{\"command\":{bin_json},\"args\":{args_json}}}}}}}"
+        ),
+        format!(
+            "{{\"big\":18446744073709551616,\"mcpServers\":{{\"proxenos\":{{\"command\":{bin_json},\"args\":{args_json}}}}}}}"
+        ),
+        format!(
+            "{{\"frac\":0.1234567890123456789,\"mcpServers\":{{\"proxenos\":{{\"command\":{bin_json},\"args\":{args_json}}}}}}}"
+        ),
+        format!(
+            "{{\"tiny\":1e-400,\"mcpServers\":{{\"proxenos\":{{\"command\":{bin_json},\"args\":{args_json}}}}}}}"
+        ),
+    ];
+    for body in &remove_cases {
+        fs::write(&path_rm, body).unwrap();
+        for args in [REMOVE, INSTALL] {
+            let out = run(&sb_rm, args);
+            assert_eq!(out.status.code(), Some(1), "args: {args:?}, body: {body}");
+            assert_eq!(fs::read_to_string(&path_rm).unwrap(), *body);
+            assert_eq!(fs::read(sb_rm.manifest_path()).unwrap(), manifest_before);
+            assert_eq!(
+                fs::read_to_string(backup_path(&sb_rm)).unwrap(),
+                "{\n  \"keep\": \"orig\"\n}\n"
+            );
+        }
+        assert_broken_registration(&sb_rm);
+    }
+    fs::write(&path_rm, &valid_installed).unwrap();
+    assert_success(&run(&sb_rm, REMOVE));
+
+    // 4. Valid lossless edge values (empty object/array, literals, escapes, exact ints/floats)
+    // round-trip cleanly across install, doctor, and semantic remove.
+    let sb_ok = Sandbox::new();
+    let path_ok = config_path(&sb_ok);
+    let edge_valid = concat!(
+        "{",
+        "\"empty_obj\":{},",
+        "\"empty_arr\":[],",
+        "\"vals\":[true,false,null,\"escaped\\\"quote\",0,0.0,-5,3.5,1.0,1e2,18446744073709551615,-9223372036854775808],",
+        "\"keep\":\"before\"",
+        "}"
+    );
+    write_config(&path_ok, edge_valid);
+    assert_success(&run(&sb_ok, INSTALL));
+    assert_success(&run(&sb_ok, DOCTOR));
+    let mut edited = read_json(&path_ok);
+    edited["keep"] = json!("after");
+    fs::write(
+        &path_ok,
+        format!("{}\n", serde_json::to_string_pretty(&edited).unwrap()),
+    )
+    .unwrap();
+    assert_success(&run(&sb_ok, REMOVE));
+    let remaining = read_json(&path_ok);
+    assert_eq!(remaining["keep"], "after");
+    assert_eq!(remaining["empty_obj"], json!({}));
+    assert_eq!(remaining["empty_arr"], json!([]));
+    assert_eq!(remaining["vals"][0], true);
+    assert_eq!(remaining["vals"][1], false);
+    assert!(remaining["vals"][2].is_null());
+    assert_eq!(remaining["vals"][3], "escaped\"quote");
+    assert_eq!(remaining["vals"][10], json!(u64::MAX));
+    assert_eq!(remaining["vals"][11], json!(i64::MIN));
+}
+
+#[test]
+fn disabled_false_is_owned_and_disabled_true_allows_remove_while_doctor_and_install_refuse() {
+    // 1. Foreign entry with disabled: false and no manifest is still refused.
+    let sb_foreign = Sandbox::new();
+    let path_foreign = config_path(&sb_foreign);
+    let foreign_body = json!({
+        "mcpServers": {
+            "proxenos": {
+                "command": absolute_path_string(proxenos_bin()),
+                "args": ARGS,
+                "disabled": false
+            }
+        }
+    });
+    write_config(
+        &path_foreign,
+        &format!("{}\n", serde_json::to_string_pretty(&foreign_body).unwrap()),
+    );
+    let foreign_out = run(&sb_foreign, INSTALL);
+    assert_eq!(foreign_out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&foreign_out.stderr).contains("was not written by proxenos"));
+    assert!(!sb_foreign.manifest_path().exists());
+
+    // 2. Owned entry with disabled: false (agy mcp enable proxenos) is owned across install,
+    // relocation, doctor, and remove.
+    let sb = Sandbox::new();
+    let path = config_path(&sb);
+    assert_success(&run(&sb, INSTALL));
+    let mut enabled = read_json(&path);
+    enabled["mcpServers"]["proxenos"]["disabled"] = json!(false);
+    let enabled_text = format!("{}\n", serde_json::to_string_pretty(&enabled).unwrap());
+    fs::write(&path, &enabled_text).unwrap();
+
+    let rerun = run(&sb, INSTALL);
+    assert_success(&rerun);
+    assert!(
+        String::from_utf8_lossy(&rerun.stdout)
+            .contains("Proxenos Antigravity integration is up to date.")
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), enabled_text);
+    assert_success(&run(&sb, DOCTOR));
+
+    let moved = sb.hard_link_binary("moved-disabled-false");
+    #[cfg(feature = "test-tools")]
+    {
+        let failed_reloc = sb
+            .command_for(&moved, INSTALL)
+            .env("PROXENOS_TEST_FAIL_FINAL_MANIFEST", "1")
+            .output()
+            .unwrap();
+        assert_eq!(failed_reloc.status.code(), Some(1));
+        fs::write(&path, &enabled_text).unwrap();
+    }
+    assert_success(&sb.command_for(&moved, INSTALL).output().unwrap());
+    assert_registered(&path, &moved);
+    assert_success(&run(&sb, REMOVE));
+    assert!(!path.exists());
+    assert!(!sb.manifest_path().exists());
+
+    // 3. Owned entry with disabled: true (agy mcp disable proxenos) causes install and doctor
+    // (distinct "disabled" failure) to refuse, while --remove removes it cleanly.
+    for pre_existing in [false, true] {
+        let sb_dis = Sandbox::new();
+        let path_dis = config_path(&sb_dis);
+        let original = "{\n  \"theme\": \"dark\"\n}\n";
+        if pre_existing {
+            write_config(&path_dis, original);
+        }
+        assert_success(&run(&sb_dis, INSTALL));
+        let mut disabled = read_json(&path_dis);
+        disabled["mcpServers"]["proxenos"]["disabled"] = json!(true);
+        let disabled_text = format!("{}\n", serde_json::to_string_pretty(&disabled).unwrap());
+        fs::write(&path_dis, &disabled_text).unwrap();
+        let manifest_before = fs::read(sb_dis.manifest_path()).unwrap();
+
+        let install_refused = run(&sb_dis, INSTALL);
+        assert_eq!(install_refused.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&install_refused.stderr).contains("disabled"),
+            "{}",
+            String::from_utf8_lossy(&install_refused.stderr)
+        );
+        assert_eq!(fs::read_to_string(&path_dis).unwrap(), disabled_text);
+        assert_eq!(fs::read(sb_dis.manifest_path()).unwrap(), manifest_before);
+
+        let doc_out = run(&sb_dis, DOCTOR);
+        assert_eq!(doc_out.status.code(), Some(1));
+        let doc = report(&doc_out);
+        let reg = find_check(&doc, "antigravity.registration");
+        assert_eq!(reg["status"], "fail");
+        let reg_msg = reg["message"].as_str().unwrap();
+        assert!(
+            reg_msg.contains("disabled") && !reg_msg.contains("modified after integrate"),
+            "{reg}"
+        );
+        assert_eq!(find_check(&doc, "antigravity.handshake")["status"], "fail");
+
+        assert_success(&run(&sb_dis, REMOVE));
+        assert!(!sb_dis.manifest_path().exists());
+        if pre_existing {
+            assert_eq!(read_json(&path_dis), json!({ "theme": "dark" }));
+        } else {
+            assert!(!path_dis.exists());
+            assert!(!sb_dis.home.join(".gemini").exists());
+        }
+    }
+}
+
+#[test]
+fn antigravity_cli_permissions_check_warns_without_failing_and_never_exposes_contents() {
+    let sb = Sandbox::new();
+    let settings = cli_settings_path(&sb);
+
+    // 1. Missing settings file -> install prints hint, doctor warns without failing or creating it.
+    let install_missing = run(&sb, INSTALL);
+    assert_success(&install_missing);
+    let install_stdout = String::from_utf8_lossy(&install_missing.stdout);
+    assert!(
+        install_stdout.contains("permissions.allow")
+            && install_stdout.contains("mcp(proxenos/*)")
+            && install_stdout.contains("auto-denied")
+            && install_stdout.contains("headless mode cannot prompt")
+            && install_stdout.contains("exit 0")
+            && install_stdout.contains("status SUCCESS"),
+        "{install_stdout}"
+    );
+    assert!(!settings.exists());
+
+    let doc_missing = run(&sb, DOCTOR);
+    assert_success(&doc_missing);
+    let rep_missing = report(&doc_missing);
+    assert_eq!(rep_missing["ok"], true);
+    let perm_missing = find_check(&rep_missing, "antigravity.permissions");
+    assert_eq!(perm_missing["status"], "warn");
+    let msg_missing = perm_missing["message"].as_str().unwrap();
+    assert!(
+        msg_missing.contains("auto-denied")
+            && msg_missing.contains("headless mode cannot prompt")
+            && msg_missing.contains("exit 0")
+            && msg_missing.contains("status SUCCESS")
+            && msg_missing.contains("mcp(proxenos/*)"),
+        "{perm_missing}"
+    );
+    assert!(!settings.exists());
+
+    // 2. Malformed JSON, JSON lacking matching rule, directory at path, and >1 MiB file all warn,
+    // never fail, and never print settings contents.
+    let secret = "SECRET-DO-NOT-PRINT-IN-DOCTOR";
+    write_config(&settings, &format!("{{broken {secret}"));
+    let doc_malformed = run(&sb, DOCTOR);
+    assert_success(&doc_malformed);
+    let rep_malformed = report(&doc_malformed);
+    assert_eq!(
+        find_check(&rep_malformed, "antigravity.permissions")["status"],
+        "warn"
+    );
+    assert!(!String::from_utf8_lossy(&doc_malformed.stdout).contains(secret));
+    assert!(!String::from_utf8_lossy(&doc_malformed.stderr).contains(secret));
+
+    write_config(
+        &settings,
+        &json!({
+            "secret": secret,
+            "permissions": {
+                "allow": ["mcp(other/*)", 123]
+            }
+        })
+        .to_string(),
+    );
+    let doc_no_rule = run(&sb, DOCTOR);
+    assert_success(&doc_no_rule);
+    let rep_no_rule = report(&doc_no_rule);
+    assert_eq!(
+        find_check(&rep_no_rule, "antigravity.permissions")["status"],
+        "warn"
+    );
+    let no_rule_stdout = String::from_utf8_lossy(&doc_no_rule.stdout);
+    assert!(!no_rule_stdout.contains(secret));
+    assert!(!no_rule_stdout.contains("mcp(other/*)"));
+
+    let oversized = format!("{{\"pad\":\"{}\"}}", "x".repeat(1024 * 1024 + 32));
+    write_config(&settings, &oversized);
+    let doc_oversized = run(&sb, DOCTOR);
+    assert_success(&doc_oversized);
+    assert_eq!(
+        find_check(&report(&doc_oversized), "antigravity.permissions")["status"],
+        "warn"
+    );
+    assert!(!String::from_utf8_lossy(&doc_oversized.stdout).contains("xxxx"));
+
+    fs::remove_file(&settings).unwrap();
+    fs::create_dir(&settings).unwrap();
+    let doc_dir = run(&sb, DOCTOR);
+    assert_success(&doc_dir);
+    assert_eq!(
+        find_check(&report(&doc_dir), "antigravity.permissions")["status"],
+        "warn"
+    );
+    fs::remove_dir(&settings).unwrap();
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut missing_home_cmd = command(&sb, DOCTOR);
+        missing_home_cmd
+            .env_remove("HOME")
+            .env_remove("USERPROFILE");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        missing_home_cmd.env("XDG_STATE_HOME", sb.state_dir().parent().unwrap());
+        let missing_home_out = missing_home_cmd.output().unwrap();
+        assert_eq!(missing_home_out.status.code(), Some(1));
+        assert_eq!(
+            find_check(&report(&missing_home_out), "antigravity.permissions")["status"],
+            "warn"
+        );
+    }
+
+    // 3. Valid allow rules ("mcp(proxenos/*)" and "mcp(*)") report ok in doctor and omit note on
+    // integrate.
+    for rule in ["mcp(proxenos/*)", "mcp(*)"] {
+        write_config(
+            &settings,
+            &json!({
+                "secret": secret,
+                "permissions": {
+                    "allow": [rule]
+                }
+            })
+            .to_string(),
+        );
+        let doc_ok = run(&sb, DOCTOR);
+        assert_success(&doc_ok);
+        let rep_ok = report(&doc_ok);
+        assert_eq!(rep_ok["ok"], true);
+        let perm_ok = find_check(&rep_ok, "antigravity.permissions");
+        assert_eq!(perm_ok["status"], "ok");
+        assert!(!String::from_utf8_lossy(&doc_ok.stdout).contains(secret));
+
+        let rerun_ok = run(&sb, INSTALL);
+        assert_success(&rerun_ok);
+        assert!(!String::from_utf8_lossy(&rerun_ok.stdout).contains("auto-denied"));
+    }
+}
+
+#[cfg(feature = "test-tools")]
+#[test]
+fn concurrent_edit_aborts_without_writing_and_keeps_manifest_consistent() {
+    // 1. Fresh install where agy concurrently creates mcp_config.json before write_atomic.
+    let sb_fresh = Sandbox::new();
+    let path_fresh = config_path(&sb_fresh);
+    let race_fresh = "{\"mcpServers\":{\"agy_other\":{\"command\":\"keep\"}}}\n";
+    let out_fresh = command(&sb_fresh, INSTALL)
+        .env("PROXENOS_TEST_ANTIGRAVITY_CONCURRENT_EDIT", race_fresh)
+        .output()
+        .unwrap();
+    assert_eq!(out_fresh.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out_fresh.stderr).contains("changed concurrently"));
+    assert_eq!(fs::read_to_string(&path_fresh).unwrap(), race_fresh);
+    assert!(!sb_fresh.manifest_path().exists());
+
+    // 2. Existing config where agy edits mcp_config.json after backup is taken: aborts, preserves
+    // concurrent edit, removes newly taken backup, and removes pending manifest.
+    let sb_backup = Sandbox::new();
+    let path_backup = config_path(&sb_backup);
+    let initial = "{\n  \"theme\": \"dark\"\n}\n";
+    let race_edit = "{\n  \"theme\": \"concurrent\"\n}\n";
+    write_config(&path_backup, initial);
+    let out_backup = command(&sb_backup, INSTALL)
+        .env("PROXENOS_TEST_ANTIGRAVITY_CONCURRENT_EDIT", race_edit)
+        .output()
+        .unwrap();
+    assert_eq!(out_backup.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out_backup.stderr).contains("changed concurrently"));
+    assert_eq!(fs::read_to_string(&path_backup).unwrap(), race_edit);
+    assert!(!backup_path(&sb_backup).exists());
+    assert!(!sb_backup.manifest_path().exists());
+
+    // 3. Installed relocation and pending recovery where agy edits concurrently: restores prior
+    // manifest state consistently and leaves concurrent edit intact.
+    let sb_reloc = Sandbox::new();
+    let path_reloc = config_path(&sb_reloc);
+    assert_success(&run(&sb_reloc, INSTALL));
+    let manifest_committed = fs::read(sb_reloc.manifest_path()).unwrap();
+    let moved = sb_reloc.hard_link_binary("concurrent-reloc");
+    let race_reloc = "{\"concurrent\":\"reloc\"}\n";
+    let out_reloc = sb_reloc
+        .command_for(&moved, INSTALL)
+        .env("PROXENOS_TEST_ANTIGRAVITY_CONCURRENT_EDIT", race_reloc)
+        .output()
+        .unwrap();
+    assert_eq!(out_reloc.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&path_reloc).unwrap(), race_reloc);
+    assert_eq!(
+        fs::read(sb_reloc.manifest_path()).unwrap(),
+        manifest_committed
+    );
+
+    let sb_pend = Sandbox::new();
+    let path_pend = config_path(&sb_pend);
+    let fail_pend = command(&sb_pend, INSTALL)
+        .env("PROXENOS_TEST_FAIL_FINAL_MANIFEST", "1")
+        .output()
+        .unwrap();
+    assert_eq!(fail_pend.status.code(), Some(1));
+    let manifest_pending = fs::read(sb_pend.manifest_path()).unwrap();
+    let race_pend = "{\"concurrent\":\"pending\"}\n";
+    let out_pend = sb_pend
+        .command_for(&moved, INSTALL)
+        .env("PROXENOS_TEST_ANTIGRAVITY_CONCURRENT_EDIT", race_pend)
+        .output()
+        .unwrap();
+    assert_eq!(out_pend.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&path_pend).unwrap(), race_pend);
+    assert_eq!(fs::read(sb_pend.manifest_path()).unwrap(), manifest_pending);
+
+    // 4. --remove aborts cleanly before replace or unlink on concurrent edit or deletion, keeping
+    // manifest and backup intact.
+    let sb_rm = Sandbox::new();
+    let path_rm = config_path(&sb_rm);
+    write_config(&path_rm, "{\n  \"theme\": \"keep\"\n}\n");
+    assert_success(&run(&sb_rm, INSTALL));
+    let manifest_rm = fs::read(sb_rm.manifest_path()).unwrap();
+    let race_rm = "{\"concurrent\":\"remove\"}\n";
+    let out_rm = command(&sb_rm, REMOVE)
+        .env("PROXENOS_TEST_ANTIGRAVITY_CONCURRENT_EDIT", race_rm)
+        .output()
+        .unwrap();
+    assert_eq!(out_rm.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out_rm.stderr).contains("changed concurrently"));
+    assert_eq!(fs::read_to_string(&path_rm).unwrap(), race_rm);
+    assert!(backup_path(&sb_rm).is_file());
+    assert_eq!(fs::read(sb_rm.manifest_path()).unwrap(), manifest_rm);
+
+    let sb_unlink = Sandbox::new();
+    let path_unlink = config_path(&sb_unlink);
+    assert_success(&run(&sb_unlink, INSTALL));
+    let manifest_unlink = fs::read(sb_unlink.manifest_path()).unwrap();
+    let out_del = command(&sb_unlink, REMOVE)
+        .env("PROXENOS_TEST_ANTIGRAVITY_CONCURRENT_EDIT", "DELETE")
+        .output()
+        .unwrap();
+    assert_eq!(out_del.status.code(), Some(1));
+    assert!(!path_unlink.exists());
+    assert_eq!(
+        fs::read(sb_unlink.manifest_path()).unwrap(),
+        manifest_unlink
+    );
+    assert_success(&run(&sb_unlink, REMOVE));
+    assert!(!sb_unlink.manifest_path().exists());
 }

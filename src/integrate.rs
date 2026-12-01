@@ -3,7 +3,7 @@
 mod antigravity;
 mod codex;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -15,7 +15,10 @@ use serde_json::{Map, Value, json};
 
 use crate::state;
 
-pub use antigravity::{integrate_antigravity, read_antigravity_registration, remove_antigravity};
+pub use antigravity::{
+    AntigravityPermissionsReport, check_antigravity_permissions, integrate_antigravity,
+    read_antigravity_registration, remove_antigravity,
+};
 pub use codex::{integrate_codex, read_codex_registration, remove_codex};
 
 pub const CLIENT_CLAUDE_CODE: &str = "claude-code";
@@ -354,33 +357,57 @@ fn write_manifest(path: &Path, manifest: &Manifest) -> Result<(), IntegrateError
     Ok(())
 }
 
+fn dir_identity(path: &Path) -> PathBuf {
+    fs::canonicalize(path)
+        .map(state::normalize_path)
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn shared_created_dirs(
     state_dir: &Path,
     settings_dir: &Path,
     manifest: &Manifest,
     mut created_dirs: Vec<String>,
-) -> Result<Vec<String>, IntegrateError> {
+) -> Vec<String> {
+    let resolved_settings = dir_identity(settings_dir);
     let mut shared_paths = vec![
         state_dir.to_path_buf(),
         state_dir.join("integrate"),
         backups_dir(state_dir),
-        settings_dir.to_path_buf(),
     ];
-    shared_paths.extend(settings_dir.parent().map(Path::to_path_buf));
-    for path in shared_paths {
-        let name = state::path_string(&path).map_err(io_err(&path))?;
-        if !created_dirs.contains(&name)
-            && [CLIENT_CLAUDE_CODE, codex::CLIENT, antigravity::CLIENT]
-                .iter()
-                .any(|client| {
-                    manifest.clients.get(*client).is_some_and(|record| {
-                        record["created_dirs"]
-                            .as_array()
-                            .is_some_and(|dirs| dirs.iter().any(|dir| dir.as_str() == Some(&name)))
-                    })
-                })
-        {
-            created_dirs.push(name);
+    shared_paths.extend(
+        settings_dir
+            .ancestors()
+            .chain(resolved_settings.ancestors())
+            .map(Path::to_path_buf),
+    );
+    let candidate_ids: Vec<PathBuf> = shared_paths
+        .iter()
+        .map(PathBuf::as_path)
+        .map(dir_identity)
+        .collect();
+    let existing_ids: Vec<PathBuf> = created_dirs
+        .iter()
+        .map(String::as_str)
+        .map(Path::new)
+        .map(dir_identity)
+        .collect();
+    for client in [CLIENT_CLAUDE_CODE, codex::CLIENT, antigravity::CLIENT] {
+        let Some(dirs) = manifest
+            .clients
+            .get(client)
+            .and_then(|record| record["created_dirs"].as_array())
+        else {
+            continue;
+        };
+        for dir in dirs.iter().filter_map(Value::as_str) {
+            let id = dir_identity(Path::new(dir));
+            if candidate_ids.contains(&id)
+                && !existing_ids.contains(&id)
+                && !created_dirs.iter().any(|seen| seen == dir)
+            {
+                created_dirs.push(dir.to_owned());
+            }
         }
     }
     created_dirs.sort_unstable_by(|left, right| {
@@ -391,7 +418,156 @@ fn shared_created_dirs(
             .then_with(|| left.cmp(right))
     });
     created_dirs.dedup();
-    Ok(created_dirs)
+    created_dirs
+}
+
+struct JsonScanner<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    fn skip_ws(&mut self) {
+        let bytes = self.src.as_bytes();
+        while bytes
+            .get(self.pos)
+            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> u8 {
+        self.src.as_bytes()[self.pos]
+    }
+
+    fn scan_string(&mut self) -> &'a str {
+        let start = self.pos;
+        self.pos += 1;
+        let bytes = self.src.as_bytes();
+        loop {
+            match bytes[self.pos] {
+                b'\\' => self.pos += 2,
+                b'"' => {
+                    self.pos += 1;
+                    return &self.src[start..self.pos];
+                }
+                _ => self.pos += 1,
+            }
+        }
+    }
+
+    fn scan_number(&mut self) -> &'a str {
+        let start = self.pos;
+        let bytes = self.src.as_bytes();
+        while bytes
+            .get(self.pos)
+            .is_some_and(|b| matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'))
+        {
+            self.pos += 1;
+        }
+        &self.src[start..self.pos]
+    }
+
+    fn check_value(&mut self, path: &Path, client_label: &str) -> Result<(), IntegrateError> {
+        self.skip_ws();
+        match self.peek() {
+            b'{' => {
+                self.pos += 1;
+                let mut keys = BTreeSet::new();
+                self.skip_ws();
+                if self.peek() == b'}' {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_ws();
+                    let raw_key = self.scan_string();
+                    let key: String = serde_json::from_str(raw_key).expect("validated JSON string");
+                    if keys.contains(&key) {
+                        return Err(IntegrateError::Message(format!(
+                            "{client_label} {} contains duplicate JSON key `{key}`, which cannot be preserved losslessly.",
+                            path.display()
+                        )));
+                    }
+                    keys.insert(key);
+                    self.skip_ws();
+                    self.pos += 1; // ':'
+                    self.check_value(path, client_label)?;
+                    self.skip_ws();
+                    let sep = self.peek();
+                    self.pos += 1;
+                    if sep == b'}' {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == b']' {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.check_value(path, client_label)?;
+                    self.skip_ws();
+                    let sep = self.peek();
+                    self.pos += 1;
+                    if sep == b']' {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            b'"' => {
+                self.scan_string();
+                Ok(())
+            }
+            b't' | b'f' | b'n' => {
+                self.pos += if self.peek() == b'f' { 5 } else { 4 };
+                Ok(())
+            }
+            _ => {
+                let raw = self.scan_number();
+                let value: Value = serde_json::from_str(raw).expect("validated JSON number");
+                let serialized = serde_json::to_string(&value).expect("JSON number serializes");
+                if !number_round_trips(raw, &serialized) {
+                    return Err(IntegrateError::Message(format!(
+                        "{client_label} {} contains number `{raw}`, which cannot be preserved losslessly.",
+                        path.display()
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn number_round_trips(raw: &str, serialized: &str) -> bool {
+    if !raw.contains(['.', 'e', 'E']) {
+        return raw == serialized;
+    }
+    canonical_decimal(raw) == canonical_decimal(serialized)
+}
+
+fn canonical_decimal(s: &str) -> (bool, String, i64) {
+    let (negative, rest) = s.strip_prefix('-').map_or((false, s), |r| (true, r));
+    let (mantissa, exp_part) = rest.split_once(['e', 'E']).unwrap_or((rest, ""));
+    let exp: i64 = exp_part.parse().unwrap_or(0);
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let trimmed_leading = digits.trim_start_matches('0');
+    let trimmed = trimmed_leading.trim_end_matches('0');
+    if trimmed.is_empty() {
+        return (negative, String::new(), 0);
+    }
+    let trailing_zeros = (trimmed_leading.len() - trimmed.len()) as i64;
+    let scale = exp - (frac_part.len() as i64) + trailing_zeros;
+    (negative, trimmed.to_owned(), scale)
 }
 
 fn parse_json_object(
@@ -401,16 +577,20 @@ fn parse_json_object(
 ) -> Result<Map<String, Value>, IntegrateError> {
     let value: Value = serde_json::from_slice(bytes).map_err(|err| {
         IntegrateError::Message(format!(
-            "Could not parse {client_label} {}: {err}",
+            "Could not parse {client_label} {}: {err}. Proxenos requires strict JSON (no UTF-8 BOM, comments, or trailing commas).",
             path.display()
         ))
     })?;
-    value.as_object().cloned().ok_or_else(|| {
+    let object = value.as_object().cloned().ok_or_else(|| {
         IntegrateError::Message(format!(
             "{client_label} {} must be a JSON object.",
             path.display()
         ))
-    })
+    })?;
+    let text = std::str::from_utf8(bytes).expect("parsed JSON is valid UTF-8");
+    let mut scanner = JsonScanner { src: text, pos: 0 };
+    scanner.check_value(path, client_label)?;
+    Ok(object)
 }
 
 fn section_object<'a>(
@@ -600,7 +780,7 @@ pub fn integrate_claude_code() -> Result<String, IntegrateError> {
         state::plan_private_dir_tree(&state_dir, &backups_dir, &mut created_dirs)
             .map_err(io_err(&backups_dir))?;
     }
-    let created_dirs = shared_created_dirs(&state_dir, claude_dir, &manifest, created_dirs)?;
+    let created_dirs = shared_created_dirs(&state_dir, claude_dir, &manifest, created_dirs);
 
     let marketplace_json_path = marketplace_meta_dir.join("marketplace.json");
     let plugin_json_path = plugin_meta_dir.join("plugin.json");

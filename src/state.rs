@@ -74,30 +74,43 @@ pub fn claude_settings_path() -> Result<PathBuf, String> {
                     .to_owned(),
             );
         }
-        return Ok(dir.join("settings.json"));
+        let normalized: PathBuf = dir.components().collect();
+        return Ok(normalized.join("settings.json"));
     }
     Ok(home_dir()?.join(".claude").join("settings.json"))
 }
 
-/// Returns Antigravity CLI's global `mcp_config.json` path (`<HOME>/.gemini/config/mcp_config.json`).
+/// Returns Antigravity CLI's global `mcp_config.json` path (`<HOME>/.gemini/config/mcp_config.json`),
+/// binding ownership to the resolved parent configuration directory.
 pub fn antigravity_settings_path() -> Result<PathBuf, String> {
+    let directory = resolve_config_directory(
+        &home_dir()?.join(".gemini").join("config"),
+        "Antigravity MCP configuration",
+    )?;
+    Ok(directory.join("mcp_config.json"))
+}
+
+/// Returns Antigravity CLI's user `settings.json` path (`<HOME>/.gemini/antigravity-cli/settings.json`).
+pub fn antigravity_cli_settings_path() -> Result<PathBuf, String> {
     Ok(home_dir()?
         .join(".gemini")
-        .join("config")
-        .join("mcp_config.json"))
+        .join("antigravity-cli")
+        .join("settings.json"))
 }
 
 /// Resolves the Codex user configuration file. An explicit CODEX_HOME names an existing
 /// directory. Relative paths are interpreted from the process working directory.
 pub fn codex_settings_path() -> Result<PathBuf, String> {
     let directory = match env::var_os("CODEX_HOME").filter(|value| !value.is_empty()) {
-        Some(raw) => resolve_codex_directory(Path::new(&raw), "CODEX_HOME")?,
-        None => resolve_default_codex_directory(&home_dir()?.join(".codex"))?,
+        Some(raw) => resolve_directory(Path::new(&raw), "CODEX_HOME")?,
+        None => {
+            resolve_config_directory(&home_dir()?.join(".codex"), "default Codex configuration")?
+        }
     };
     Ok(directory.join("config.toml"))
 }
 
-fn resolve_default_codex_directory(path: &Path) -> Result<PathBuf, String> {
+fn resolve_config_directory(path: &Path, source: &str) -> Result<PathBuf, String> {
     // Bind the same path before and after a missing tail is created. Inspect the link itself
     // so a dangling directory alias is refused instead of treated as another missing component.
     let mut ancestor = path;
@@ -107,14 +120,14 @@ fn resolve_default_codex_directory(path: &Path) -> Result<PathBuf, String> {
     {
         ancestor = parent;
     }
-    let directory = resolve_codex_directory(ancestor, "default Codex configuration")?;
+    let directory = resolve_directory(ancestor, source)?;
     let missing = path
         .strip_prefix(ancestor)
         .expect("closest directory is an ancestor of the config path");
     Ok(directory.join(missing))
 }
 
-fn resolve_codex_directory(path: &Path, source: &str) -> Result<PathBuf, String> {
+fn resolve_directory(path: &Path, source: &str) -> Result<PathBuf, String> {
     let directory = fs::canonicalize(path)
         .map(normalize_path)
         .map_err(|error| {

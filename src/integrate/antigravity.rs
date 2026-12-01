@@ -1,5 +1,7 @@
 //! Pointwise edits to Antigravity's global MCP configuration (D10).
 
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,20 @@ const CONFIG_LABEL: &str = "Antigravity MCP configuration";
 const SERVERS: &str = "mcpServers";
 const ARGS: &[&str] = &["mcp", "--client", "antigravity"];
 const NOT_INSTALLED: &str = "Antigravity integration is not installed; nothing to remove.\n";
+const MAX_CLI_SETTINGS_BYTES: u64 = 1024 * 1024;
+const HEADLESS_PERMISSIONS_NOTE: &str = "Measured on macOS agy 1.5.21, headless `agy -p` without a `permissions.allow` rule matching `mcp(proxenos/*)` reports \"auto-denied … headless mode cannot prompt\" with empty output, exit 0, and status SUCCESS (a silent false success). Add `\"mcp(proxenos/*)\"` to `permissions.allow` manually for headless use; Proxenos does not edit this file.";
+
+pub struct AntigravityPermissionsReport {
+    pub settings_path: Option<PathBuf>,
+    pub warning: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryState {
+    OwnedEnabled,
+    OwnedDisabled,
+    Modified,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
@@ -51,6 +67,33 @@ fn entry_value(entry: &ServerRegistration) -> Value {
     })
 }
 
+fn entry_matches(expected: &ServerRegistration, map: &Map<String, Value>) -> bool {
+    map.get("command").and_then(Value::as_str) == Some(&expected.command)
+        && map
+            .get("args")
+            .and_then(Value::as_array)
+            .is_some_and(|args| {
+                args.iter()
+                    .map(Value::as_str)
+                    .eq(expected.args.iter().map(|arg| Some(arg.as_str())))
+            })
+}
+
+fn inspect_entry(expected: &ServerRegistration, item: &Value) -> EntryState {
+    let Some(map) = item.as_object() else {
+        return EntryState::Modified;
+    };
+    if !entry_matches(expected, map) {
+        return EntryState::Modified;
+    }
+    match map.get("disabled") {
+        None if map.len() == 2 => EntryState::OwnedEnabled,
+        Some(Value::Bool(false)) if map.len() == 3 => EntryState::OwnedEnabled,
+        Some(Value::Bool(true)) if map.len() == 3 => EntryState::OwnedDisabled,
+        _ => EntryState::Modified,
+    }
+}
+
 impl Record {
     fn check_path(
         &self,
@@ -69,13 +112,16 @@ impl Record {
         )
     }
 
-    fn owns(&self, item: &Value) -> bool {
-        item == &entry_value(&self.entries)
-            || (self.pending
-                && self
-                    .previous_entries
-                    .as_ref()
-                    .is_some_and(|entry| item == &entry_value(entry)))
+    fn entry_state(&self, item: &Value) -> EntryState {
+        let primary = inspect_entry(&self.entries, item);
+        if primary != EntryState::Modified || !self.pending {
+            return primary;
+        }
+        self.previous_entries
+            .as_ref()
+            .map_or(EntryState::Modified, |previous| {
+                inspect_entry(previous, item)
+            })
     }
 }
 
@@ -117,6 +163,124 @@ fn modified(path: &Path, operation: &str) -> IntegrateError {
     ))
 }
 
+fn ensure_config_unchanged(
+    path: &Path,
+    expected_resolved: &ResolvedSettingsPath,
+    expected_bytes: Option<&[u8]>,
+) -> Result<(), IntegrateError> {
+    let current_resolved = resolve_settings_target(path)?;
+    let current_data = read_optional(&expected_resolved.target)?;
+    if current_resolved.target != expected_resolved.target
+        || current_resolved.symlink_target != expected_resolved.symlink_target
+        || current_data.as_ref().map(|file| file.bytes.as_slice()) != expected_bytes
+    {
+        return Err(IntegrateError::Message(format!(
+            "Refusing to modify {}: Antigravity MCP configuration changed concurrently.",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "test-tools")]
+fn apply_test_concurrent_edit(target: &Path) -> Result<(), IntegrateError> {
+    let Some(action) = std::env::var_os("PROXENOS_TEST_ANTIGRAVITY_CONCURRENT_EDIT") else {
+        return Ok(());
+    };
+    let action = action.to_string_lossy();
+    if action == "DELETE" {
+        remove_if_exists(target)?;
+    } else {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(io_err(parent))?;
+        }
+        fs::write(target, action.as_bytes()).map_err(io_err(target))?;
+    }
+    Ok(())
+}
+
+fn rollback_pending_install(
+    manifest: &mut Manifest,
+    manifest_file: &Path,
+    prior_record: Option<Value>,
+    rollback_dirs: &[String],
+    new_backup: Option<&Path>,
+) -> Result<(), IntegrateError> {
+    if let Some(backup) = new_backup {
+        remove_if_exists(backup)?;
+    }
+    match prior_record {
+        Some(prior) => {
+            manifest.clients.insert(CLIENT.to_owned(), prior);
+            write_manifest(manifest_file, manifest)
+        }
+        None => finish_client_removal(manifest, manifest_file, CLIENT, rollback_dirs, None),
+    }
+}
+
+fn permissions_warning(prefix: &str) -> String {
+    format!("{prefix} {HEADLESS_PERMISSIONS_NOTE}")
+}
+
+fn read_bounded_settings(path: &Path) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CLI_SETTINGS_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CLI_SETTINGS_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "settings file exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn has_allow_rule(value: &Value) -> bool {
+    value
+        .get("permissions")
+        .and_then(|permissions| permissions.get("allow"))
+        .and_then(Value::as_array)
+        .is_some_and(|allow| {
+            allow.iter().any(|rule| {
+                rule.as_str()
+                    .is_some_and(|text| matches!(text, "mcp(proxenos/*)" | "mcp(*)"))
+            })
+        })
+}
+
+/// Checks `~/.gemini/antigravity-cli/settings.json` read-only for an allow rule matching
+/// `mcp(proxenos/*)` without ever exposing the settings file's contents.
+pub fn check_antigravity_permissions() -> AntigravityPermissionsReport {
+    let path = state::antigravity_cli_settings_path().ok();
+    let warning = match path.as_deref().map(read_bounded_settings) {
+        Some(Ok(bytes)) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) if has_allow_rule(&value) => None,
+            Ok(_) => Some(permissions_warning(&format!(
+                "{} lacks a `permissions.allow` rule matching `mcp(proxenos/*)`.",
+                path.as_deref().expect("path present").display()
+            ))),
+            Err(_) => Some(permissions_warning(&format!(
+                "{} could not be parsed as JSON to verify `permissions.allow` for `mcp(proxenos/*)`.",
+                path.as_deref().expect("path present").display()
+            ))),
+        },
+        Some(Err(err)) if err.kind() == io::ErrorKind::NotFound => {
+            Some(permissions_warning(&format!(
+                "{} does not exist, so no `permissions.allow` rule matching `mcp(proxenos/*)` is configured.",
+                path.as_deref().expect("path present").display()
+            )))
+        }
+        _ => Some(permissions_warning(
+            "~/.gemini/antigravity-cli/settings.json could not be read to verify `permissions.allow` for `mcp(proxenos/*)`.",
+        )),
+    };
+    AntigravityPermissionsReport {
+        settings_path: path,
+        warning,
+    }
+}
+
 pub fn integrate_antigravity() -> Result<String, IntegrateError> {
     let state_dir = state::require_state_dir().map_err(IntegrateError::Message)?;
     let path = config_path()?;
@@ -132,6 +296,7 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
     let _lock = state::lock_integration(&state_dir).map_err(io_err(&manifest_file))?;
     let mut manifest = load_manifest(&manifest_file)?;
     let existing = manifest_record(&manifest)?;
+    let prior_record = manifest.clients.get(CLIENT).cloned();
     let resolved = resolve_settings_target(&path)?;
     if let Some(record) = &existing {
         record.check_path(&path, &path_string, &resolved)?;
@@ -159,18 +324,25 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
                 path.display()
             )));
         };
-        if !record.owns(current) {
-            return Err(modified(&path, "overwrite"));
+        match record.entry_state(current) {
+            EntryState::OwnedEnabled => {}
+            EntryState::OwnedDisabled => {
+                return Err(IntegrateError::Message(format!(
+                    "Refusing to overwrite {SERVERS}.{MCP_SERVER_NAME} in {}: entry is disabled (`disabled: true`). Run `agy mcp enable {MCP_SERVER_NAME}` to re-enable it or `proxenos integrate antigravity --remove` to remove it.",
+                    path.display()
+                )));
+            }
+            EntryState::Modified => return Err(modified(&path, "overwrite")),
         }
     }
 
     let previous_entries = pending_previous_registration(
         current.as_ref(),
-        |found| *found == &desired,
+        |found| inspect_entry(&entry, found) == EntryState::OwnedEnabled,
         |found| {
-            existing
-                .as_ref()
-                .is_some_and(|record| *found == &entry_value(&record.entries))
+            existing.as_ref().is_some_and(|record| {
+                inspect_entry(&record.entries, found) == EntryState::OwnedEnabled
+            })
         },
         existing.as_ref().map(|record| &record.entries),
         existing
@@ -185,7 +357,10 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
         .map_or(!config_map.contains_key(SERVERS), |record| {
             record.created_mcp_servers
         });
-    let will_write = orig_bytes.is_none() || current.as_ref() != Some(&desired);
+    let will_write = orig_bytes.is_none()
+        || current
+            .as_ref()
+            .is_none_or(|found| inspect_entry(&entry, found) != EntryState::OwnedEnabled);
 
     let backup_dir = backups_dir(&state_dir);
     let backup = backup_file(&state_dir);
@@ -232,22 +407,21 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
     let config_dir = path
         .parent()
         .expect("Antigravity settings path has a parent");
-    let gemini_dir = config_dir
-        .parent()
-        .expect("Antigravity config dir has a parent");
+    let gemini_dir = config_dir.parent().unwrap_or(config_dir);
     let mut created_dirs = existing
         .as_ref()
         .map(|record| record.created_dirs.clone())
         .unwrap_or_default();
     state::plan_private_dir_tree(&state_dir, &integrate_dir, &mut created_dirs)
         .map_err(io_err(&integrate_dir))?;
-    state::plan_private_dir_tree(gemini_dir, config_dir, &mut created_dirs)
-        .map_err(io_err(config_dir))?;
     if need_backup {
         state::plan_private_dir_tree(&state_dir, &backup_dir, &mut created_dirs)
             .map_err(io_err(&backup_dir))?;
     }
-    let created_dirs = shared_created_dirs(&state_dir, config_dir, &manifest, created_dirs)?;
+    let rollback_dirs = created_dirs.clone();
+    state::plan_private_dir_tree(gemini_dir, config_dir, &mut created_dirs)
+        .map_err(io_err(config_dir))?;
+    let created_dirs = shared_created_dirs(&state_dir, config_dir, &manifest, created_dirs);
 
     let mut record = Record {
         client: CLIENT.to_owned(),
@@ -256,7 +430,7 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
         settings_path: path_string.clone(),
         settings_created,
         settings_is_symlink: resolved.symlink_target.is_some(),
-        settings_symlink_target: resolved.symlink_target,
+        settings_symlink_target: resolved.symlink_target.clone(),
         created_mcp_servers,
         backup_path,
         settings_written_sha256,
@@ -277,6 +451,18 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
         state::write_atomic(&backup, source, None).map_err(io_err(&backup))?;
     }
     if let Some(bytes) = &writing {
+        #[cfg(feature = "test-tools")]
+        apply_test_concurrent_edit(&resolved.target)?;
+        if let Err(err) = ensure_config_unchanged(&path, &resolved, orig_bytes.as_deref()) {
+            rollback_pending_install(
+                &mut manifest,
+                &manifest_file,
+                prior_record,
+                &rollback_dirs,
+                need_backup.then_some(&backup),
+            )?;
+            return Err(err);
+        }
         state::ensure_private_dir_tree(gemini_dir, config_dir).map_err(io_err(config_dir))?;
         state::write_atomic(&resolved.target, bytes, orig_mode)
             .map_err(io_err(&resolved.target))?;
@@ -300,9 +486,11 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
         }
         Some(_) => "Proxenos Antigravity integration is up to date.",
     };
-    Ok(format!(
-        "{status}\n  settings: {path_string}\n  binary: {binary_path}\n"
-    ))
+    let mut message = format!("{status}\n  settings: {path_string}\n  binary: {binary_path}\n");
+    if let Some(warning) = check_antigravity_permissions().warning {
+        message.push_str(&format!("  note: {warning}\n"));
+    }
+    Ok(message)
 }
 
 pub fn remove_antigravity() -> Result<String, IntegrateError> {
@@ -329,7 +517,7 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
         if let Some(current) =
             section_object(&config_map, SERVERS, &path)?.and_then(|s| s.get(MCP_SERVER_NAME))
         {
-            if !record.owns(current) {
+            if record.entry_state(current) == EntryState::Modified {
                 return Err(modified(&path, "remove"));
             }
             let restored = if recorded_backup
@@ -339,6 +527,9 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
             } else {
                 None
             };
+            #[cfg(feature = "test-tools")]
+            apply_test_concurrent_edit(&resolved.target)?;
+            ensure_config_unchanged(&path, &resolved, Some(&data.bytes))?;
             if let Some(original_bytes) = restored {
                 state::write_atomic(&resolved.target, &original_bytes, data.mode)
                     .map_err(io_err(&resolved.target))?;
@@ -401,8 +592,15 @@ pub fn read_antigravity_registration(
                 path.display()
             ))
         })?;
-    if !record.owns(current) {
-        return Err(modified(&path, "use"));
+    match record.entry_state(current) {
+        EntryState::OwnedEnabled => {}
+        EntryState::OwnedDisabled => {
+            return Err(IntegrateError::Message(format!(
+                "Antigravity registration {SERVERS}.{MCP_SERVER_NAME} in {} is disabled (`disabled: true`). Run `agy mcp enable {MCP_SERVER_NAME}` to re-enable it.",
+                path.display()
+            )));
+        }
+        EntryState::Modified => return Err(modified(&path, "use")),
     }
     let command = PathBuf::from(&record.entries.command);
     Ok((path, command, record.entries.args))
