@@ -52,6 +52,10 @@ jobs:
       - name: Test the release configuration
         run: cargo test --locked
 
+      - name: Verify the crates.io package
+        if: ${{ matrix.os == 'windows-latest' }}
+        run: cargo package --locked
+
       # Runs the tests. Each platform must cover every line it compiles. The MCP tests need
       # the `test-tools` feature, which a release is built without.
       - name: Test with full line coverage
