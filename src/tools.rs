@@ -137,6 +137,24 @@ impl SessionLocks {
     }
 }
 
+type HostLock = tokio::sync::Mutex<()>;
+
+/// Serialises host-locked provider attempts inside the running server process.
+#[derive(Default)]
+pub struct HostLocks {
+    locks: Mutex<HashMap<&'static str, Arc<HostLock>>>,
+}
+
+impl HostLocks {
+    pub fn for_provider(&self, key: &'static str) -> Arc<HostLock> {
+        let mut map = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+}
+
 type CatalogWatch = watch::Receiver<Option<Arc<Catalog>>>;
 
 pub struct Registry {
@@ -145,6 +163,7 @@ pub struct Registry {
     pub answers: crate::envelope::AnswerArchive,
     pub starts: Arc<Mutex<StartStore>>,
     pub session_locks: SessionLocks,
+    pub host_locks: HostLocks,
     pub background: Arc<Background>,
     catalogue: Mutex<Option<CatalogWatch>>,
 }
@@ -157,6 +176,7 @@ impl Registry {
             answers: Default::default(),
             starts: Arc::new(Mutex::new(StartStore::new())),
             session_locks: SessionLocks::default(),
+            host_locks: HostLocks::default(),
             background: Background::new(),
             catalogue: Mutex::new(None),
         }

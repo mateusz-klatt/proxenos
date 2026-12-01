@@ -256,6 +256,10 @@ fn replay(root: &Path) -> Result<ExitCode, Box<dyn Error>> {
             io::stdout().flush()?;
         }
     }
+    if let Some(path) = step["require_unlocked"].as_str() {
+        let check = File::options().write(true).open(path)?;
+        check.try_lock()?;
+    }
     if let Some(path) = step["hold_file"].as_str() {
         hold_lock(path)?;
     }

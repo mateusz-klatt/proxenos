@@ -44,6 +44,7 @@ pub(crate) const SPEC: Provider = Provider {
     not_claimed: &[],
     read_only_not_claimed: &[],
     empty_stdout_timeout_hint: None,
+    host_lock: None,
     completion_evidence: CompletionEvidence::Tail,
     interrupted_start_notes: None,
     interrupted_reply_notes: None,

@@ -301,6 +301,41 @@ pub fn lock_integration(state_dir: &Path) -> io::Result<fs::File> {
 }
 
 fn open_integration_lock(path: &Path) -> io::Result<fs::File> {
+    lock_regular_file(path, "integration lock")
+}
+
+/// Verifies or creates `<state_dir>` as a private directory (D19) and acquires an
+/// exclusive OS advisory lock (`flock` on Unix, `LockFileEx` on Windows) on
+/// `<state_dir>/<name>.lock`.
+///
+/// Returns `Ok(None)` when no durable state directory is configured.
+pub fn lock_provider_host(name: &str) -> io::Result<Option<fs::File>> {
+    let Some(state_dir) = state_dir() else {
+        return Ok(None);
+    };
+    let base = state_dir.parent().expect("state directory has a parent");
+    fs::create_dir_all(base)?;
+    let _ = create_private_dir(&state_dir);
+    let meta = fs::symlink_metadata(&state_dir)?;
+    if !is_private_dir(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "state directory {} is not a private directory",
+                state_dir.display()
+            ),
+        ));
+    }
+    lock_regular_file(
+        &state_dir.join(format!("{name}.lock")),
+        "provider host lock",
+    )
+    .map(Some)
+}
+
+/// Opens `path` without following leaf links, verifies it is a regular file (not a
+/// reparse point on Windows), and acquires an exclusive OS advisory lock.
+pub fn lock_regular_file(path: &Path, label: &str) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -326,7 +361,7 @@ fn open_integration_lock(path: &Path) -> io::Result<fs::File> {
     if !regular {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "integration lock is not a regular file or is a reparse point",
+            format!("{label} is not a regular file or is a reparse point"),
         ));
     }
     file.lock()?;

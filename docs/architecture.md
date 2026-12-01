@@ -112,7 +112,10 @@ three kinds of statement apart:
   a kind it can see for itself (`not_found`, `unsupported_launcher` on Windows, `launch`, `busy`,
   `timeout`, `cancellation`, `memory_limit`, `abnormal_exit`, `invalid_request`, `depth_limit`,
   `capture`, or `unknown`), the provider, the settings requested and the settings actually passed,
-  the access mechanism Proxenos selected, the duration, the exit status, how much output there was
+  the access mechanism Proxenos selected, the duration (plus `observed.queued_ms` when a
+  provider's runs are serialised per host, recording milliseconds spent waiting for the per-host
+  lock after discovery, including when timed out or cancelled while queued; omitted for other
+  providers and for calls rejected before queuing), the exit status, how much output there was
   and when the last of it arrived, memory and CPU with the way they were measured (D18), and,
   where it could look, the commit before and after and the changed and untracked paths it saw,
   also after a timeout.
@@ -132,7 +135,10 @@ including on replies that resend guidance (D19).
 A delegation failure has a kind: `not_found`, `unsupported_launcher` (on Windows), `launch`, `busy`,
 `timeout`, `cancellation`, `memory_limit`, `abnormal_exit`, `invalid_request`, `depth_limit`,
 `capture`, `authentication`, `refusal`, `quota`, or `unknown`. Busy is Proxenos's own answer to
-a delegation above its limit (D17); a refusal is the provider's. Authentication, refusal and quota
+a delegation above its server concurrency limit (D17); a refusal is the provider's. When a call
+is admitted and waits in the per-host Antigravity lock queue past its own `timeout_ms` deadline
+(D5), it fails with observed `timeout` rather than `busy`, with a diagnostic noting it waited for
+another `agy` run on this host, and never starts `agy`. Authentication, refusal and quota
 are read from what the provider printed, so they are a classification and not an observation.
 Quota carries the reset time when the provider gives one. A CLI that exits with success without
 having run a turn is a failure.
@@ -433,6 +439,43 @@ These checks cannot make the store lookup atomic with Antigravity's own lookup.
 `PROXENOS_AGY_CONVERSATIONS_DIR` takes precedence over `CLAUDE_DELEGATOR_AGY_CONVERSATIONS_DIR`
 (kept as intentional migration compatibility; see D13) and the default
 `~/.gemini/antigravity-cli/conversations`.
+
+Until concurrent `agy` token-store behaviour is measured across platforms, Proxenos serialises
+Antigravity provider attempts per user per host via an in-process async mutex and an exclusive OS
+advisory file lock (`flock` on Unix via `std::fs::File::lock`, `LockFileEx` on Windows) on
+`<state_dir>/antigravity.lock` (`0600` on Unix, regular non-symlink/non-reparse file inside the
+verified private `<state_dir>` of D10/D19). Placing the lock in `<state_dir>` keeps Proxenos's
+own lock inside a directory it owns and verifies rather than creating files inside Antigravity's
+`~/.gemini/antigravity-cli/` configuration and credential directory; the OS releases the lock
+automatically when a holding process exits or dies. After discovery (`--version`) and Git lookup,
+both foreground (`wait: true`) and background (`wait: false`, after returning its handle)
+Antigravity delegations acquire the lock before taking the initial workspace snapshot and hold it
+until `agy` exits and is reaped (releasing it before D19 session-settings persistence and the
+post-run workspace snapshot). A queued call waits within its own `timeout_ms` deadline and obeys
+cancellation (`cancel`, request cancellation, or connection close): if the deadline expires or
+cancellation arrives while queued, Proxenos records `observed.queued_ms` and fails with observed
+`timeout` or `cancellation` (diagnostic naming the wait for another `agy` run on this host)
+without starting `agy`. If `<state_dir>` is unconfigured (missing, relative, or `..` state
+environment variables), Proxenos logs a diagnostic to standard error and serialises Antigravity
+within the running server process only; if `<state_dir>` or `<state_dir>/antigravity.lock` is
+unsafe or obstructed (wrong mode/owner, symlink, reparse point, or directory), Proxenos fails
+closed with `launch` without starting `agy`. Antigravity (`agy` 1.5.21 measured on macOS)
+chooses its OAuth token store per process from `SSH_*` variables in its environment (file store
+when `SSH_*` is set; OS keyring with file fallback on exit status 36 otherwise); Proxenos
+forwards the caller's environment including `SSH_*` unchanged and never rewrites `SSH_*` without
+a measured reason and an ADR.
+
+What this cannot do: this advisory lock coordinates only Proxenos processes sharing the same
+`<state_dir>`. It has no effect on `agy` processes that Proxenos did not start (such as an
+interactive `agy` session or another tool), so the per-host rule (at most one `agy` process per
+host) still applies to external `agy` runs. Processes with different `<state_dir>` configurations
+(such as differing `XDG_STATE_HOME` values on Linux, or an unconfigured state directory) do not
+share the lock file. If a queued call times out or is cancelled while blocked waiting on a lock
+held by another Proxenos process, its blocking lock worker remains detached until the holder
+releases the lock or the server exits (within `RUNTIME_STOPS_WITHIN`, without holding shutdown
+`Activity`). Forwarding `SSH_*` unchanged means an `agy` process started by Proxenos under an
+SSH session uses the file store while a local non-SSH seat uses the keyring until fallback;
+Proxenos does not unify or inspect Antigravity's token stores.
 
 For Claude Code, Proxenos runs `claude --print --output-format json --disable-slash-commands`
 with `--permission-mode plan --setting-sources user` for `read-only`, `--permission-mode
@@ -1868,6 +1911,11 @@ scope of Iris claims.
   any truncated failed capture) withhold text that may not contain secrets, `reported.content` (of
   turns without `reported.failure`, including `observed.content_file`) is not inspected, and files
   written on disk by provider CLIs remain unchanged.
+- The Antigravity per-host lock (`<state_dir>/antigravity.lock`, D5) serialises only Proxenos
+  processes sharing the same `<state_dir>`; it has no effect on `agy` processes that Proxenos did
+  not start (such as an interactive `agy` session), so the per-host rule still applies to those,
+  and Proxenos forwards `SSH_*` unchanged without reconciling Antigravity's file vs keyring
+  token stores.
 
 ## 5. Not yet known
 

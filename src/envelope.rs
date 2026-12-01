@@ -263,6 +263,11 @@ impl Envelope {
         self.observed["git"][when] = value;
     }
 
+    /// Records milliseconds spent waiting to acquire a per-host provider lock.
+    pub fn queued(&mut self, duration: std::time::Duration) {
+        self.observed["queued_ms"] = json!(duration.as_millis());
+    }
+
     pub fn session_save_failure(&mut self, mut failure: Failure) -> String {
         if redact::redact_session_save_failure(&mut failure) {
             self.redacted = true;
