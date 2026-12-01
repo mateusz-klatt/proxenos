@@ -20,7 +20,6 @@ pub struct Inputs<'a> {
     pub target_arch: &'a str,
     pub version: &'a str,
     pub description: &'a str,
-    pub license: &'a str,
 }
 
 /// Directives for Cargo and files to write under [`Inputs::out_dir`].
@@ -36,6 +35,7 @@ pub fn tracked_inputs() -> &'static [&'static str] {
     &[
         "assets/proxenos.svg",
         "assets/proxenos.ico",
+        "NOTICE",
         "src/winres.rs",
         "src/embed_icons.rs",
         "Cargo.toml",
@@ -44,18 +44,14 @@ pub fn tracked_inputs() -> &'static [&'static str] {
 
 /// Builds the icon plan from already-loaded asset bytes.
 ///
-/// On Windows, `description` and `license` are stored in the version resource. A value the
-/// resource header cannot represent fails the plan, which fails the build.
+/// On Windows, the version resource includes `description` and the copyright line from `NOTICE`.
+/// A value the resource header cannot represent fails the plan, which fails the build.
 pub fn plan(inputs: &Inputs<'_>, svg: &[u8], ico: &[u8]) -> Result<Planned, String> {
     let mut directives = Vec::new();
     for path in tracked_inputs() {
         directives.push(format!("cargo::rerun-if-changed={path}"));
     }
-    for var in [
-        "CARGO_PKG_VERSION",
-        "CARGO_PKG_DESCRIPTION",
-        "CARGO_PKG_LICENSE",
-    ] {
+    for var in ["CARGO_PKG_VERSION", "CARGO_PKG_DESCRIPTION"] {
         directives.push(format!("cargo::rerun-if-env-changed={var}"));
     }
 
@@ -72,6 +68,10 @@ pub fn plan(inputs: &Inputs<'_>, svg: &[u8], ico: &[u8]) -> Result<Planned, Stri
 
     if inputs.windows {
         let arch = CoffArch::from_cargo_arch(inputs.target_arch)?;
+        let legal_copyright = include_str!("../NOTICE")
+            .lines()
+            .find(|line| line.starts_with("Copyright "))
+            .expect("NOTICE must contain a copyright line");
         let info = VersionInfo {
             version: inputs.version,
             product_name: "Proxenos",
@@ -79,7 +79,7 @@ pub fn plan(inputs: &Inputs<'_>, svg: &[u8], ico: &[u8]) -> Result<Planned, Stri
             file_description: inputs.description,
             internal_name: "proxenos",
             original_filename: "proxenos.exe",
-            legal_copyright: inputs.license,
+            legal_copyright,
         };
         let object = winres::build_rsrc_coff(arch, ico, &info)?;
         files.push((inputs.out_dir.join("proxenos-resources.o"), object));
@@ -140,7 +140,6 @@ mod tests {
             target_arch: arch,
             version: "0.1.0",
             description: "MCP delegation between coding-agent CLIs",
-            license: "Apache-2.0",
         }
     }
 
@@ -160,12 +159,12 @@ mod tests {
             vec![
                 "cargo::rerun-if-changed=assets/proxenos.svg".to_string(),
                 "cargo::rerun-if-changed=assets/proxenos.ico".to_string(),
+                "cargo::rerun-if-changed=NOTICE".to_string(),
                 "cargo::rerun-if-changed=src/winres.rs".to_string(),
                 "cargo::rerun-if-changed=src/embed_icons.rs".to_string(),
                 "cargo::rerun-if-changed=Cargo.toml".to_string(),
                 "cargo::rerun-if-env-changed=CARGO_PKG_VERSION".to_string(),
                 "cargo::rerun-if-env-changed=CARGO_PKG_DESCRIPTION".to_string(),
-                "cargo::rerun-if-env-changed=CARGO_PKG_LICENSE".to_string(),
             ]
         );
         assert!(
@@ -219,17 +218,14 @@ mod tests {
 
     #[test]
     fn windows_plan_writes_the_resource_object_for_each_supported_arch() {
-        let description = "MCP delegation between coding-agent CLIs";
-        let license = "Apache-2.0";
+        let legal_copyright = include_str!("../NOTICE").lines().nth(1).unwrap();
         for (arch_name, arch) in [
             ("x86", CoffArch::X86),
             ("x86_64", CoffArch::X86_64),
             ("aarch64", CoffArch::Aarch64),
         ] {
             let out_dir = temp_dir(arch_name);
-            let mut spec = inputs(&out_dir, true, arch_name);
-            spec.description = description;
-            spec.license = license;
+            let spec = inputs(&out_dir, true, arch_name);
             let planned = plan(&spec, SVG, ICO).expect("plan");
             assert_eq!(
                 planned.directives.last().map(String::as_str),
@@ -250,10 +246,10 @@ mod tests {
                 version: "0.1.0",
                 product_name: "Proxenos",
                 company_name: "Mateusz Klatt",
-                file_description: description,
+                file_description: spec.description,
                 internal_name: "proxenos",
                 original_filename: "proxenos.exe",
-                legal_copyright: license,
+                legal_copyright,
             };
             assert_eq!(
                 planned.files[1].1,

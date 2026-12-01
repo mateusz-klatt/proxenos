@@ -818,7 +818,7 @@ mod tests {
             file_description: "MCP delegation between coding-agent CLIs",
             internal_name: "proxenos",
             original_filename: "proxenos.exe",
-            legal_copyright: "Apache-2.0",
+            legal_copyright: "Copyright 2026 Example Owner",
         }
     }
 
@@ -910,7 +910,8 @@ mod tests {
 
     #[test]
     fn build_version_info_encodes_fixed_info_and_utf16_strings() {
-        let release = build_version_info(&sample_version_info("1.2.3")).expect("release version");
+        let info = sample_version_info("1.2.3");
+        let release = build_version_info(&info).expect("release version");
         assert_eq!(read_u16(&release, 0) as usize, release.len());
         assert_eq!(read_u16(&release, 2), 52);
         let pre = build_version_info(&sample_version_info("0.2.0-rc.1")).expect("prerelease");
@@ -940,9 +941,14 @@ mod tests {
         let mut needle = Vec::new();
         push_utf16_nul(&mut needle, "proxenos.exe");
         assert!(release.windows(needle.len()).any(|w| w == needle));
-        let mut company = Vec::new();
-        write_version_string(&mut company, "CompanyName", "Mateusz Klatt").expect("company name");
-        assert!(release.windows(company.len()).any(|w| w == company));
+        for (key, value) in [
+            ("CompanyName", info.company_name),
+            ("LegalCopyright", info.legal_copyright),
+        ] {
+            let mut field = Vec::new();
+            write_version_string(&mut field, key, value).expect("version string");
+            assert!(release.windows(field.len()).any(|w| w == field), "{key}");
+        }
         assert!(build_version_info(&sample_version_info("not-semver")).is_err());
     }
 

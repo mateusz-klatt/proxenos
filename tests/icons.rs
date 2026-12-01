@@ -314,7 +314,7 @@ mod windows_pe {
             "proxenos.exe",
             env!("CARGO_PKG_VERSION"),
             env!("CARGO_PKG_DESCRIPTION"),
-            env!("CARGO_PKG_LICENSE"),
+            include_str!("../NOTICE").lines().nth(1).unwrap(),
         ] {
             let needle = utf16_nul(expected);
             assert!(

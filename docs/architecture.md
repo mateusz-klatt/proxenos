@@ -1127,13 +1127,14 @@ the binary so that Syft 1.54.0 catalogs target-specific Rust crates into each ar
 SBOM. On Windows targets (`windows-msvc`, `windows-gnu` and `windows-gnullvm`), `build.rs` uses
 the pure-Rust COFF writer in `src/winres.rs` (no `rc.exe`, `windres`, or C compiler) to link a
 deterministic `.rsrc` object into `proxenos.exe` only (`RT_ICON` and `RT_GROUP_ICON` from
-`assets/proxenos.ico`, plus `RT_VERSION` `VS_VERSION_INFO` derived from `Cargo.toml`) before
-Authenticode signing. The binary pulls that object in with a `#[link]` attribute compiled only
+`assets/proxenos.ico`, plus `RT_VERSION` `VS_VERSION_INFO` with version and description from
+`Cargo.toml` and `LegalCopyright` from the copyright line in `NOTICE`) before Authenticode signing.
+The binary pulls that object in with a `#[link]` attribute compiled only
 for the real executable (`cfg(not(test))`). `cargo::rustc-link-arg-bin` is not used, because it
 also links the object into the bin's unit-test executable. `proxenos-stub` and `compare_init` do
-not receive it. The build script reruns when `Cargo.toml` changes: Cargo does not treat an edit
-to `description` or `license` as a change to the `CARGO_PKG_*` variables named by
-`rerun-if-env-changed`, so a manifest-only edit would otherwise leave the version resource stale.
+not receive it. The build script tracks `NOTICE` and `Cargo.toml` as input files. Cargo does not
+treat an edit to `description` as a change to the variables named by `rerun-if-env-changed`, so a
+manifest-only description edit would otherwise leave the version resource stale.
 The writer rejects a count, length or offset that does not fit in its field, including more than
 65535 relocations. It checks that count (one relocation per icon image, plus the group and version
 resources) and the COFF sizes before it allocates the `.rsrc` section. It does not emit the COFF

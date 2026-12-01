@@ -23,14 +23,12 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").expect("CARGO_CFG_TARGET_ARCH");
     let version = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
     let description = env::var("CARGO_PKG_DESCRIPTION").expect("CARGO_PKG_DESCRIPTION");
-    let license = env::var("CARGO_PKG_LICENSE").expect("CARGO_PKG_LICENSE");
     let inputs = embed_icons::Inputs {
         out_dir: &out_dir,
         windows: env::var_os("CARGO_CFG_WINDOWS").is_some(),
         target_arch: &target_arch,
         version: &version,
         description: &description,
-        license: &license,
     };
     let planned = embed_icons::plan(&inputs, &svg, &ico).expect("embed Proxenos icons");
     embed_icons::apply(&planned, &mut std::io::stdout().lock()).expect("write icon build outputs");
