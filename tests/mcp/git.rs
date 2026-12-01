@@ -234,6 +234,24 @@ fn git_omits_an_unsupported_object_format_without_affecting_the_call() {
     assert_eq!(git_runs, 2);
 }
 
+#[test]
+fn git_omits_unexpected_core_ignore_case_output_without_affecting_the_call() {
+    let fleet = Fleet::new(&["git", "agy"]);
+    let root = fleet.root.display();
+    let missing_exclude = fleet.root.join("missing-exclude");
+    let metadata =
+        json!({"stdout": format!("{root}\nobjects\nindex\n{}\nsha1\n", missing_exclude.display())});
+    let injected = json!({"stdout": "true\n[filter \"evil\"]\nclean = true\n"});
+    fleet.script("git", json!([metadata, injected, metadata, injected]));
+    fleet.script("agy", json!([turn("done")]));
+    let mut server = fleet.server("codex");
+    let result = call(&mut server, "antigravity", json!({"prompt": "check"}));
+    assert_eq!(result["observed"]["state"], "finished", "{result}");
+    assert!(result["observed"]["git"].is_null(), "{result}");
+    fleet.assert_steps_remaining("git", 0);
+    fleet.assert_steps_remaining("agy", 0);
+}
+
 const GATE_WAIT: &str = "git lookup waiting on test gate";
 
 struct GateLock(Option<fs::File>);
