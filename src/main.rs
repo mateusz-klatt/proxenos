@@ -13,6 +13,7 @@ mod integrate;
 mod mcp;
 mod platform;
 mod providers;
+mod roles;
 mod sessions;
 mod state;
 mod supervise;

@@ -30,6 +30,8 @@ mod kimi;
 mod provider_support;
 #[path = "mcp/redact.rs"]
 mod redact;
+#[path = "mcp/roles.rs"]
+mod roles;
 #[path = "mcp/sessions.rs"]
 mod sessions;
 #[path = "mcp/usage.rs"]
@@ -102,7 +104,6 @@ fn both_pairs_and_shared_tools_are_listed_with_their_own_capabilities() {
         assert_eq!(fields["wait"]["default"], true);
         assert_eq!(fields["memory_limit_bytes"]["type"], "integer");
         assert_eq!(fields["memory_limit_bytes"]["minimum"], 1);
-        assert!(fields["expert"].is_null());
     }
     assert_eq!(provider_count, 4);
     assert_eq!(shared, ["await", "cancel", "usage"]);

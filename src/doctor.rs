@@ -77,6 +77,7 @@ impl Check {
 pub struct Report {
     pub schema_version: u32,
     pub ok: bool,
+    pub roles: [&'static str; 3],
     pub checks: Vec<Check>,
 }
 
@@ -774,6 +775,7 @@ pub fn run(json_output: bool) -> (bool, String) {
     let report = Report {
         schema_version: REPORT_SCHEMA_VERSION,
         ok,
+        roles: crate::roles::names(),
         checks,
     };
 
@@ -791,6 +793,7 @@ pub fn run(json_output: bool) -> (bool, String) {
                 check.message
             ));
         }
+        text.push_str(&format!("Embedded roles: {}\n", report.roles.join(", ")));
         text
     };
 

@@ -119,6 +119,125 @@ fn wait_for_codex_output_removed(fleet: &Fleet, before_records: usize) {
 }
 
 #[test]
+fn replies_keep_the_start_role_across_a_restart_and_read_role_free_records() {
+    let fleet = Fleet::new(&["agy"]);
+    let store = agy_store(&fleet);
+    fs::create_dir_all(&store).unwrap();
+    fs::write(store.join(format!("{AGY_ID}.db")), []).unwrap();
+    fleet.script(
+        "agy",
+        json!([
+            {"stdout": AGY_FINISHED},
+            {"stdout": AGY_FINISHED},
+            {"stdout": AGY_FINISHED},
+            {"stdout": AGY_FINISHED}
+        ]),
+    );
+    let mut server = fleet.server("claude");
+    let start = call(
+        &mut server,
+        "antigravity",
+        json!({
+            "prompt": "Verify this claim.",
+            "model": "fixture-model",
+            "mode": "implementation",
+            "expert": "claim_verifier",
+            "instructions": "Check the process records."
+        }),
+    );
+    assert_eq!(start["observed"]["state"], "finished", "{start}");
+    assert_eq!(start["observed"]["requested"]["expert"], "claim_verifier");
+    assert_eq!(start["observed"]["passed"]["expert"], "claim_verifier");
+    let non_claims = start["not_claimed"].as_array().unwrap();
+    assert!(non_claims.contains(&json!(
+        "The provider followed its expert role or acted independently."
+    )));
+    assert!(non_claims.contains(&json!("Role text restricted writes or commands.")));
+    assert!(server.finish().0.success());
+
+    let file = single_session_file(&sessions_root(&fleet.root).join("antigravity"));
+    let raw = fs::read_to_string(&file).unwrap();
+    let role = include_str!("../../data/roles/claim_verifier.md").trim();
+    let mut saved: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(saved["schema_version"], 2);
+    assert_eq!(saved["settings"]["expert"], "claim_verifier");
+    assert!(!raw.contains(role.lines().next().unwrap()), "{raw}");
+    assert!(!raw.contains("Check the process records."), "{raw}");
+
+    let mut server = fleet.server("claude");
+    let before = fleet.records().len();
+    let changed = call(
+        &mut server,
+        "antigravity-reply",
+        json!({"prompt": "Change roles.", "thread_id": AGY_ID, "expert": "debugger"}),
+    );
+    assert_observed_failure(&changed, "invalid_request", "start a new session");
+    assert_eq!(changed["observed"]["requested"]["expert"], "debugger");
+    assert!(changed["observed"]["passed"].is_null());
+    assert_eq!(fleet.records().len(), before);
+
+    let confirmed = call(
+        &mut server,
+        "antigravity-reply",
+        json!({"prompt": "Check more evidence.", "thread_id": AGY_ID, "expert": "claim_verifier"}),
+    );
+    assert_eq!(confirmed["observed"]["state"], "finished", "{confirmed}");
+    assert_eq!(
+        confirmed["observed"]["requested"]["expert"],
+        "claim_verifier"
+    );
+    assert_eq!(confirmed["observed"]["passed"]["expert"], "claim_verifier");
+    let inherited = call(
+        &mut server,
+        "antigravity-reply",
+        json!({"prompt": "Check the verdict.", "thread_id": AGY_ID}),
+    );
+    assert_eq!(inherited["observed"]["state"], "finished", "{inherited}");
+    assert!(inherited["observed"]["requested"].get("expert").is_none());
+    assert_eq!(inherited["observed"]["passed"]["expert"], "claim_verifier");
+    assert!(server.finish().0.success());
+
+    // Older session records used version 1 and omitted the expert key.
+    saved["schema_version"] = json!(1);
+    saved["settings"].as_object_mut().unwrap().remove("expert");
+    fs::write(file, saved.to_string()).unwrap();
+    let mut server = fleet.server("claude");
+    let before = fleet.records().len();
+    let added = call(
+        &mut server,
+        "antigravity-reply",
+        json!({"prompt": "Add a role.", "thread_id": AGY_ID, "expert": "claim_verifier"}),
+    );
+    assert_observed_failure(&added, "invalid_request", "start a new session");
+    assert_eq!(fleet.records().len(), before);
+    let role_free = call(
+        &mut server,
+        "antigravity-reply",
+        json!({"prompt": "Continue without a role.", "thread_id": AGY_ID}),
+    );
+    assert_eq!(role_free["observed"]["state"], "finished", "{role_free}");
+    assert!(role_free["observed"]["passed"]["expert"].is_null());
+    assert!(server.finish().0.success());
+
+    let records = fleet.records();
+    let prompts: Vec<_> = records
+        .iter()
+        .filter_map(|record| argument(record, "--print"))
+        .collect();
+    let mode = "Carry out the requested changes and describe what you verified.";
+    assert_eq!(
+        prompts,
+        [
+            format!("{mode}\n\n{role}\n\nCheck the process records.\n\nVerify this claim."),
+            format!("{mode}\n\n{role}\n\nCheck more evidence."),
+            format!("{mode}\n\n{role}\n\nCheck the verdict."),
+            format!("{mode}\n\nContinue without a role.")
+        ]
+    );
+    fleet.assert_steps_remaining("agy", 0);
+}
+
+#[test]
 fn reply_after_server_restart_uses_persisted_file_and_stores_no_secrets() {
     let fleet = Fleet::new(&["codex"]);
     let cwd = fleet.root.join("workspace");
@@ -184,7 +303,7 @@ fn reply_after_server_restart_uses_persisted_file_and_stores_no_secrets() {
         );
     }
     let parsed: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["schema_version"], 2);
     assert_eq!(parsed["provider"], "codex");
     assert_eq!(parsed["thread_id"], CODEX_THREAD);
     assert_eq!(parsed["ambiguous"], false);
@@ -599,12 +718,12 @@ fn conflicting_starts_persist_ambiguity_and_detect_cross_restart_conflicts() {
         )["observed"]["state"],
         "finished"
     );
-    // Also seed cross-restart Antigravity session with model m1.
+    // Also seed a cross-restart Antigravity session with a role.
     assert_eq!(
         call(
             &mut server1,
             "antigravity",
-            json!({"prompt": "a1", "model": "m1"})
+            json!({"prompt": "a1", "model": "m1", "expert": "code_reviewer"})
         )["observed"]["state"],
         "finished"
     );
@@ -663,12 +782,12 @@ fn conflicting_starts_persist_ambiguity_and_detect_cross_restart_conflicts() {
             .contains("conflicting")
     );
 
-    // Case B: a conflicting start after a server restart detects the conflict against disk.
+    // Case B: a role change after a server restart detects the conflict against disk.
     assert_eq!(
         call(
             &mut server2,
             "antigravity",
-            json!({"prompt": "a2", "model": "m2"})
+            json!({"prompt": "a2", "model": "m1", "expert": "debugger"})
         )["observed"]["state"],
         "finished"
     );
@@ -1019,6 +1138,17 @@ fn corrupt_or_unreadable_session_file_fails_safely_and_executes_nothing() {
     bad_cwd["settings"]["cwd"] = json!("relative/path");
     fs::write(&session_file, bad_cwd.to_string()).unwrap();
     assert_corrupt(&mut server2, "relative cwd");
+    let mut bad_expert = valid_json.clone();
+    bad_expert["settings"]["expert"] = json!("architect");
+    fs::write(&session_file, bad_expert.to_string()).unwrap();
+    assert_corrupt(&mut server2, "unknown expert");
+    bad_expert["settings"]["expert"] = Value::Null;
+    fs::write(&session_file, bad_expert.to_string()).unwrap();
+    assert_corrupt(&mut server2, "null expert");
+    bad_expert["settings"]["expert"] = json!("debugger");
+    bad_expert["schema_version"] = json!(1);
+    fs::write(&session_file, bad_expert.to_string()).unwrap();
+    assert_corrupt(&mut server2, "expert in a version 1 record");
     let mut bad_ambiguous = valid_json.clone();
     bad_ambiguous["ambiguous"] = json!(true);
     fs::write(&session_file, bad_ambiguous.to_string()).unwrap();
@@ -1294,9 +1424,10 @@ fn concurrent_save_preserves_sticky_tombstone_and_serializes_replies() {
     server_a.start_call(10, "codex", json!({"prompt": "race", "access": "full"}));
     wait_for_codex_output_removed(&fleet_a, before_a);
 
-    // Simulate another server writing an ambiguity tombstone while server_a waits on the lock.
+    // Simulate an older server writing an ambiguity tombstone while server_a waits on the lock.
     let mut tombstone: Value =
         serde_json::from_str(&fs::read_to_string(&session_a).unwrap()).unwrap();
+    tombstone["schema_version"] = json!(1);
     tombstone["ambiguous"] = json!(true);
     tombstone["settings"] = Value::Null;
     tombstone["reported_model"] = Value::Null;

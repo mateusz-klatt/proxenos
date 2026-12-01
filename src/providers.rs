@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::envelope::Failure;
 use crate::mcp::ToolSpec;
+use crate::roles;
 use crate::supervise::Finished;
 
 pub(crate) use codex::SPEC as CODEX;
@@ -148,6 +149,8 @@ pub struct Settings {
     pub cwd: PathBuf,
     pub mode: String,
     pub access: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expert: Option<String>,
     pub instructions: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -283,6 +286,16 @@ impl Provider {
                     json!("The session keeps its starting mode. A change requires a new session.");
             }
         }
+        let expert_description = if reply {
+            "Optional assertion of the remembered role. The name must match the start. Role text is advice and grants no permissions."
+        } else {
+            "Optional role whose embedded text guides the delegate. Role text is advice and grants no permissions."
+        };
+        fields["expert"] = json!({
+            "type": "string",
+            "enum": roles::names(),
+            "description": expert_description,
+        });
         fields
     }
 
@@ -356,10 +369,26 @@ impl Provider {
                 if key == "access" && value.as_str() == Some("read-only") {
                     return Err(format!("{} does not support access: read-only.", self.name));
                 }
+                if key == "expert" {
+                    return Err(format!(
+                        "Unknown expert. Choose one of: {}.",
+                        roles::names().join(", ")
+                    ));
+                }
                 return Err(format!("Unsupported parameter or value for {key}"));
             }
         }
         let text = |key: &str| args.get(key).and_then(Value::as_str);
+        let expert = text("expert");
+        if reply
+            && let Some(expert) = expert
+            && start
+                .as_ref()
+                .and_then(|start| start.settings.expert.as_deref())
+                != Some(expert)
+        {
+            return Err("A reply can only repeat the remembered expert. Omit expert to continue with the session's settings. To choose a role, start a new session.".into());
+        }
         let unknown = reply && start.is_none();
         if unknown
             && ["access", "mode", "cwd"]
@@ -376,6 +405,7 @@ impl Provider {
                     cwd: PathBuf::from("."),
                     mode: "advisory".into(),
                     access: "full".into(),
+                    expert: None,
                     instructions: None,
                     model: None,
                     effort: None,
@@ -413,6 +443,9 @@ impl Provider {
         if let Some(s) = text("effort") {
             settings.effort = Some(s.into());
         }
+        if let Some(expert) = expert {
+            settings.expert = Some(expert.into());
+        }
         if let Some(s) = text("instructions") {
             settings.instructions = Some(s.into());
         }
@@ -432,9 +465,13 @@ impl Provider {
             "advisory" => "Advise the caller and leave the workspace as you found it.".to_owned(),
             _ => "Carry out the requested changes and describe what you verified.".into(),
         };
-        if let Some(instructions) = &settings.instructions {
+        let role_text = settings.expert.as_deref().and_then(roles::text);
+        for text in [role_text, settings.instructions.as_deref()]
+            .into_iter()
+            .flatten()
+        {
             guidance.push_str("\n\n");
-            guidance.push_str(instructions);
+            guidance.push_str(text);
         }
         let mut prompt = text("prompt").unwrap().to_owned();
         if let Some(coord) = args.get("coordination") {

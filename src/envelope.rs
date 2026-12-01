@@ -20,6 +20,8 @@ const AUTHENTICATION_FAILURE_MESSAGE: &str = "The provider reported that it is n
 
 const BASE_NOT_CLAIMED: &[&str] = &[
     "The provider followed its requested mode.",
+    "The provider followed its expert role or acted independently.",
+    "Role text restricted writes or commands.",
     "The CLI loaded particular instruction files.",
     "A review established a verdict.",
     "A git snapshot identifies the author of a change or captures every edit.",
@@ -214,6 +216,7 @@ impl Envelope {
         if reply && provider.fixed_instructions {
             passed.as_object_mut().unwrap().remove("mode");
             passed.as_object_mut().unwrap().remove("instructions");
+            passed.as_object_mut().unwrap().remove("expert");
         }
         if result.spawned {
             if self.observed["passed"].is_null() {

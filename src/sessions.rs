@@ -2,7 +2,7 @@
 //!
 //! Files hold only versioned, validated start settings, an ambiguity marker for conflicting
 //! duplicate thread IDs, the save timestamp, and the model the provider reported at start.
-//! Prompts, instructions text, environment variables, `timeout_ms`, and provider answers are
+//! Prompts, role and instructions text, environment variables, `timeout_ms`, and provider answers are
 //! never stored here.
 
 use std::fs;
@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::providers::{Provider, RememberedStart, Settings, is_valid_model};
 use crate::state;
 
-const SESSION_SCHEMA_VERSION: u32 = 1;
+const SESSION_SCHEMA_VERSION: u32 = 2;
 const SESSION_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_SESSION_BYTES: u64 = 64 * 1024;
 
@@ -53,6 +53,18 @@ struct StoredSettings {
     access: String,
     model: Option<String>,
     effort: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_expert",
+        skip_serializing_if = "Option::is_none"
+    )]
+    expert: Option<String>,
+}
+
+fn present_expert<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 pub enum SessionLookup {
@@ -137,6 +149,7 @@ fn stored_from(start: &RememberedStart) -> io::Result<(StoredSettings, Option<St
         access: start.settings.access.clone(),
         model: start.settings.model.clone(),
         effort: start.settings.effort.clone(),
+        expert: start.settings.expert.clone(),
     };
     let reported_model = start
         .reported_model
@@ -409,7 +422,7 @@ fn validate(
     thread_id: &str,
     record: SessionFile,
 ) -> Result<Option<RememberedStart>, &'static str> {
-    let header_valid = record.schema_version == SESSION_SCHEMA_VERSION
+    let header_valid = matches!(record.schema_version, 1 | SESSION_SCHEMA_VERSION)
         && record.provider == provider.name
         && record.thread_id == thread_id;
     if header_valid
@@ -431,6 +444,9 @@ fn validate(
             .iter()
             .any(|(name, _)| *name == stored.access)
         && stored.model.as_deref().is_none_or(is_valid_model)
+        && stored.expert.as_deref().is_none_or(|name| {
+            record.schema_version == SESSION_SCHEMA_VERSION && crate::roles::text(name).is_some()
+        })
         && stored
             .effort
             .as_deref()
@@ -442,6 +458,7 @@ fn validate(
                 cwd: PathBuf::from(stored.cwd),
                 mode: stored.mode,
                 access: stored.access,
+                expert: stored.expert,
                 instructions: None,
                 model: stored.model,
                 effort: stored.effort,
