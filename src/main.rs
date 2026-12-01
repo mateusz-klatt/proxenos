@@ -113,9 +113,23 @@ fn emit(ok: bool, stdout: &str, stderr: Option<&str>) -> ExitCode {
     }
 }
 
+fn build_runtime() -> tokio::runtime::Runtime {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    #[cfg(feature = "test-tools")]
+    if let Some(limit) = std::env::var("PROXENOS_TEST_MAX_BLOCKING_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        builder.max_blocking_threads(limit);
+    }
+    builder.build().expect("the async runtime starts")
+}
+
 fn serve(client: Client) -> ExitCode {
     eprintln!("proxenos: serving MCP for {}", client.name());
-    let runtime = tokio::runtime::Runtime::new().expect("the async runtime starts");
+    let runtime = build_runtime();
     let served = runtime.block_on(mcp::serve(tools::Registry::new(client)));
     let stopping = Instant::now();
     let code = match served {

@@ -373,6 +373,7 @@ async fn run_command(
         memory_limit_bytes: None,
         capture: CaptureMode::Head(capture_limit),
         temporary_files: scratch.iter().map(DirectoryLease::for_child).collect(),
+        host_lock: None,
     };
     let run = supervise::run_with_interruptible_spawn(
         launch,

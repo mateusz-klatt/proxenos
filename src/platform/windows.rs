@@ -2,9 +2,11 @@
 //! Report the D6 job's totals and apply optional job memory limits for D18.
 #![allow(unsafe_code)]
 
+use std::fs;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::{ChildExt, CommandExt};
+use std::path::Path;
 use std::process::{Child as StdChild, Command, ExitStatus};
 use std::ptr::{NonNull, null, null_mut};
 
@@ -23,6 +25,7 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::SystemServices::JOB_OBJECT_MSG_JOB_MEMORY_LIMIT;
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread};
 
+use crate::delegation::HostLockHold;
 use crate::mcp::Activity;
 use crate::supervise::cleanup::{self, TemporaryFile};
 use crate::supervise::{Accounting, StartError, finish_reap};
@@ -33,6 +36,101 @@ const CAVEATS: &[&str] = &[
     "A memory limit asks Windows to refuse allocations above the job limit; the CLI may fail on allocation failure or carry on.",
     "Job IOCP memory-limit notifications are best effort and may be missed under memory pressure, in which case a memory-limit failure may surface as abnormal_exit.",
 ];
+
+/// Opens `dir` without following reparse points and without delete sharing, verifies it is a
+/// real non-reparse directory, then opens `filename` relative to that verified directory handle
+/// via `NtCreateFile` without following reparse points and without delete sharing.
+pub fn open_private_lock_in_dir(dir: &Path, filename: &str) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_NON_DIRECTORY_FILE, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
+        FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    };
+    use windows_sys::Win32::Foundation::{
+        HANDLE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let dir_handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)?;
+    let dir_meta = dir_handle.metadata()?;
+    if !crate::state::is_private_dir(&dir_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "state directory is not a private directory",
+        ));
+    }
+    #[cfg(feature = "test-tools")]
+    wait_for_windows_dir_verify_gate();
+    let mut utf16: Vec<u16> = filename.encode_utf16().collect();
+    let byte_len = u16::try_from(utf16.len().saturating_mul(2))
+        .expect("host lock filename fits in UNICODE_STRING");
+    let object_name = UNICODE_STRING {
+        Length: byte_len,
+        MaximumLength: byte_len,
+        Buffer: utf16.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: dir_handle.as_raw_handle(),
+        ObjectName: &raw const object_name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: null(),
+        SecurityQualityOfService: null(),
+    };
+    let mut raw_handle: HANDLE = null_mut();
+    let mut io_status = IO_STATUS_BLOCK::default();
+    // SAFETY: `dir_handle` is an open directory handle, `object_name` points to `utf16` which
+    // outlives this call, `attributes` references `object_name`, and `raw_handle`/`io_status`
+    // point to valid writable locals.
+    let status = unsafe {
+        NtCreateFile(
+            &raw mut raw_handle,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | SYNCHRONIZE,
+            &raw const attributes,
+            &raw mut io_status,
+            null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN_IF,
+            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            null(),
+            0,
+        )
+    };
+    if status < 0 {
+        // SAFETY: `RtlNtStatusToDosError` accepts any `NTSTATUS` value and has no side effects.
+        let win32 = unsafe { RtlNtStatusToDosError(status) };
+        return Err(io::Error::from_raw_os_error(win32 as i32));
+    }
+    // SAFETY: `NtCreateFile` succeeded (`status >= 0`) and transferred ownership of `raw_handle`.
+    let file = unsafe { fs::File::from_raw_handle(raw_handle) };
+    drop(dir_handle);
+    crate::state::verify_regular_lock_file(&file, "provider host lock")?;
+    Ok(file)
+}
+
+#[cfg(feature = "test-tools")]
+fn wait_for_windows_dir_verify_gate() {
+    let Some(dir) = std::env::var_os("PROXENOS_TEST_HOST_LOCK_AFTER_DIR_VERIFY") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let _ = fs::write(dir.join("verified"), []);
+    let go = dir.join("go");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !go.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
 
 pub fn empty_accounting(memory_limit_bytes: Option<u64>) -> Accounting {
     Accounting {
@@ -229,6 +327,7 @@ pub fn spawn(
     files: &mut Vec<TemporaryFile>,
     memory_limit_bytes: Option<u64>,
     activity: Activity,
+    host_lock: &mut Option<HostLockHold>,
     check_start: impl Fn() -> Result<(), StartError>,
 ) -> Result<Child, StartError> {
     let job = Group::new(memory_limit_bytes)?;
@@ -270,6 +369,7 @@ pub fn spawn(
     let (report_cleaned, cleaned) = oneshot::channel();
     let (release, released) = oneshot::channel::<()>();
     let files = std::mem::take(files);
+    let host_lock = host_lock.take();
     tokio::task::spawn_blocking(move || {
         let status = process.0.wait();
         drop(process);
@@ -278,6 +378,7 @@ pub fn spawn(
         let _ = done.send(());
         let _ = released.blocking_recv();
         cleanup::remove_files_blocking(files_to_remove.unwrap_or_default());
+        drop(host_lock);
         let _ = report_cleaned.send(());
         drop(activity);
     });

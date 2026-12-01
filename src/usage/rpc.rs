@@ -53,6 +53,7 @@ pub(super) async fn spawn(
             &mut Vec::new(),
             None,
             activity,
+            &mut None,
             || check_start(&queued, deadline),
         )
     });

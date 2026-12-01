@@ -53,6 +53,7 @@ pub(super) const SPEC: Provider = Provider {
         "Claude Code's plan mode enforced an OS sandbox, applied project or local sandbox settings, or prevented user and managed settings or permission allow-lists from interacting with it.",
     ],
     empty_stdout_timeout_hint: None,
+    host_lock: None,
     completion_evidence: CompletionEvidence::Whole,
     interrupted_start_notes: None,
     interrupted_reply_notes: None,

@@ -4,7 +4,7 @@ mod git;
 
 use std::ffi::OsString;
 use std::future::Future;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,6 +32,7 @@ const DEPTH: &[&str] = &[
     "CLAUDE_DELEGATOR_GROK_DEPTH",
     "CLAUDE_DELEGATOR_COPILOT_DEPTH",
 ];
+const HOST_LOCK_POLL: Duration = Duration::from_millis(25);
 
 impl Registry {
     pub async fn delegate(
@@ -279,6 +280,17 @@ impl Registry {
             }
         };
         let git = git::find_git(cancel, call_deadline, activity.clone()).await;
+        let (host_lock, contended) = self
+            .acquire_host_lock(p, call_deadline, cancel, result)
+            .await?;
+        if contended {
+            turn.timeout_ms = u64::try_from(
+                call_deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX);
+        }
         if let Some(snapshot) = git::snapshot(
             git.as_deref(),
             &turn.settings.cwd,
@@ -300,7 +312,16 @@ impl Registry {
             {
                 break Err(error);
             }
-            let attempt = launch(&exe, p, &turn, call_deadline, cancel, activity.clone()).await;
+            let attempt = launch(
+                &exe,
+                p,
+                &turn,
+                call_deadline,
+                cancel,
+                activity.clone(),
+                host_lock.clone(),
+            )
+            .await;
             let attempt = match attempt {
                 Ok(done) => done,
                 Err(error) => {
@@ -444,110 +465,112 @@ impl Registry {
                     "The CLI exited without evidence of a completed turn.",
                 ));
             }
-            if !reply
-                && result.report.completed
-                && result.report.failure.is_none()
-                && let Some(id) = &result.report.thread_id
-            {
-                let remembered = RememberedStart {
-                    settings: turn.settings.clone(),
-                    reported_model: result.report.model.clone(),
-                };
-                // Mark the confirmed start Unverified (or Ambiguous on conflict) synchronously
-                // before attempting persistence. Only a confirmed Saved/Unconfigured write under
-                // `key_lock` (or a matching disk load on reply) can promote Unverified to Known,
-                // so timeouts, cancellations, errors, and panics fail closed without caller-side
-                // reconciliation.
-                self.starts.lock().unwrap().record_unverified(
-                    p.name,
-                    id.clone(),
-                    remembered.clone(),
-                );
-                let key_lock = self.session_locks.for_key(p.name, id);
-                let saved = await_bounded(
-                    async {
-                        // Hold an owned key guard and a shutdown Activity handle inside the
-                        // blocking worker so disk persistence and promotion finish before any
-                        // later reply or start takes the key lock, even after caller timeout or
-                        // cancellation.
-                        let key_guard = key_lock.lock_owned().await;
-                        let starts = Arc::clone(&self.starts);
-                        let saved_id = id.clone();
-                        let save_activity = activity.clone();
-                        tokio::task::spawn_blocking(move || {
-                            #[cfg(feature = "test-tools")]
-                            emit_lock_marker("proxenos test session save: acquired key lock");
-                            let desired = (!starts.lock().unwrap().conflicts_with(
-                                p.name,
-                                &saved_id,
-                                &remembered,
-                            ))
-                            .then(|| remembered.clone());
-                            let outcome = sessions::save(p, &saved_id, desired);
-                            let reconciled = match outcome {
-                                Ok(SaveOutcome::Ambiguous) => {
+            break Ok(());
+        };
+        if outcome.is_ok()
+            && !reply
+            && result.report.completed
+            && result.report.failure.is_none()
+            && let Some(id) = &result.report.thread_id
+        {
+            let remembered = RememberedStart {
+                settings: turn.settings.clone(),
+                reported_model: result.report.model.clone(),
+            };
+            // Mark the confirmed start Unverified (or Ambiguous on conflict) synchronously
+            // before attempting persistence. Only a confirmed Saved/Unconfigured write under
+            // `key_lock` (or a matching disk load on reply) can promote Unverified to Known,
+            // so timeouts, cancellations, errors, and panics fail closed without caller-side
+            // reconciliation.
+            self.starts
+                .lock()
+                .unwrap()
+                .record_unverified(p.name, id.clone(), remembered.clone());
+            let key_lock = self.session_locks.for_key(p.name, id);
+            let saved = await_bounded(
+                async {
+                    // Hold an owned key guard and a shutdown Activity handle inside the
+                    // blocking worker so disk persistence and promotion finish before any
+                    // later reply or start takes the key lock, even after caller timeout or
+                    // cancellation.
+                    let key_guard = key_lock.lock_owned().await;
+                    let starts = Arc::clone(&self.starts);
+                    let saved_id = id.clone();
+                    let save_activity = activity.clone();
+                    tokio::task::spawn_blocking(move || {
+                        #[cfg(feature = "test-tools")]
+                        emit_lock_marker("proxenos test session save: acquired key lock");
+                        let desired = (!starts.lock().unwrap().conflicts_with(
+                            p.name,
+                            &saved_id,
+                            &remembered,
+                        ))
+                        .then(|| remembered.clone());
+                        let outcome = sessions::save(p, &saved_id, desired);
+                        let reconciled = match outcome {
+                            Ok(SaveOutcome::Ambiguous) => {
+                                starts
+                                    .lock()
+                                    .unwrap()
+                                    .set(p.name, saved_id, StartEntry::Ambiguous);
+                                Ok(None::<String>)
+                            }
+                            Ok(SaveOutcome::Saved | SaveOutcome::Unconfigured) => {
+                                starts
+                                    .lock()
+                                    .unwrap()
+                                    .promote(p.name, &saved_id, &remembered);
+                                Ok(None)
+                            }
+                            #[cfg(unix)]
+                            Ok(SaveOutcome::DurabilityUnconfirmed { ambiguous, message }) => {
+                                if ambiguous {
                                     starts.lock().unwrap().set(
                                         p.name,
                                         saved_id,
                                         StartEntry::Ambiguous,
                                     );
-                                    Ok(None::<String>)
                                 }
-                                Ok(SaveOutcome::Saved | SaveOutcome::Unconfigured) => {
-                                    starts
-                                        .lock()
-                                        .unwrap()
-                                        .promote(p.name, &saved_id, &remembered);
-                                    Ok(None)
-                                }
-                                #[cfg(unix)]
-                                Ok(SaveOutcome::DurabilityUnconfirmed { ambiguous, message }) => {
-                                    if ambiguous {
-                                        starts.lock().unwrap().set(
-                                            p.name,
-                                            saved_id,
-                                            StartEntry::Ambiguous,
-                                        );
-                                    }
-                                    Ok(Some(message))
-                                }
-                                Err(error) => {
-                                    Err(Failure::new(FailureKind::Unknown, error.to_string()))
-                                }
-                            };
-                            #[cfg(feature = "test-tools")]
-                            emit_lock_marker("proxenos test session save: releasing key lock");
-                            drop(key_guard);
-                            drop(save_activity);
-                            reconciled
-                        })
-                        .await
-                        .expect("session saver finished")
-                    },
-                    call_deadline,
-                    cancel,
-                    "Saving session settings",
-                )
-                .await;
-                match saved {
-                    Err(failure) => {
-                        let message = result.session_save_failure(failure);
-                        write_diagnostic(format!("could not save session settings: {message}"))
-                            .await;
-                    }
-                    #[cfg(unix)]
-                    Ok(Some(message)) => {
-                        let message = result.session_durability_warning(message);
-                        write_diagnostic(format!(
-                            "could not confirm session settings durability: {message}"
-                        ))
-                        .await;
-                    }
-                    Ok(_) => (),
+                                Ok(Some(message))
+                            }
+                            Err(error) => {
+                                Err(Failure::new(FailureKind::Unknown, error.to_string()))
+                            }
+                        };
+                        #[cfg(feature = "test-tools")]
+                        emit_lock_marker("proxenos test session save: releasing key lock");
+                        drop(key_guard);
+                        drop(save_activity);
+                        reconciled
+                    })
+                    .await
+                    .expect("session saver finished")
+                },
+                call_deadline,
+                cancel,
+                "Saving session settings",
+            )
+            .await;
+            match saved {
+                Err(failure) => {
+                    let message = result.session_save_failure(failure);
+                    self.diagnostics
+                        .write(format!("could not save session settings: {message}"));
                 }
+                #[cfg(unix)]
+                Ok(Some(message)) => {
+                    let message = result.session_durability_warning(message);
+                    self.diagnostics.write(format!(
+                        "could not confirm session settings durability: {message}"
+                    ));
+                }
+                Ok(_) => (),
             }
-            break Ok(());
-        };
+        }
+        // Take the post-run workspace snapshot while still holding the per-host lock so the
+        // next queued turn cannot modify the worktree underneath `observed.git.after`.
+        #[cfg(feature = "test-tools")]
+        wait_for_test_gate("PROXENOS_TEST_GIT_AFTER_GATE").await;
         if let Some(snapshot) = git::snapshot(
             git.as_deref(),
             &turn.settings.cwd,
@@ -559,10 +582,120 @@ impl Registry {
         {
             result.snapshot("after", snapshot);
         }
+        drop(host_lock);
         result.excerpt(&self.answers).await;
         drop(activity);
         outcome
     }
+
+    async fn acquire_host_lock(
+        &self,
+        p: &'static Provider,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        result: &mut Envelope,
+    ) -> Result<(Option<HostLockHold>, bool), Failure> {
+        let Some(lock_key) = p.host_lock else {
+            return Ok((None, false));
+        };
+        let queue_started = Instant::now();
+        let mutex = self.host_locks.for_provider(lock_key);
+        let what = format!("Waiting for another {} run on this host", p.cli);
+        let outcome = await_bounded(
+            async {
+                let mut contended = false;
+                let in_process = match Arc::clone(&mutex).try_lock_owned() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        contended = true;
+                        #[cfg(feature = "test-tools")]
+                        emit_host_lock_marker("proxenos test host lock: waiting for in-process lock");
+                        mutex.lock_owned().await
+                    }
+                };
+                let (in_process, file) =
+                    match lock_host_file(lock_key, in_process, &mut contended).await {
+                        Ok(acquired) => acquired,
+                        Err(error) => {
+                            self.diagnostics
+                                .write(format!("could not acquire {lock_key} host lock: {error}"));
+                            return Err(Failure::new(
+                                FailureKind::Launch,
+                                format!(
+                                    "Could not acquire the {lock_key} host lock: the state directory or lock file is missing, unsafe, or unavailable."
+                                ),
+                            ));
+                        }
+                    };
+                if file.is_none() {
+                    self.diagnostics.write(format!(
+                        "{lock_key} host lock unavailable because no durable state directory is configured; serializing within this process only."
+                    ));
+                }
+                Ok((
+                    Some(Arc::new(HostLockGuard {
+                        _file: file,
+                        _in_process: in_process,
+                    })),
+                    contended,
+                ))
+            },
+            deadline,
+            cancel,
+            &what,
+        )
+        .await;
+        result.queued(queue_started.elapsed());
+        outcome
+    }
+}
+
+async fn lock_host_file(
+    lock_key: &'static str,
+    in_process: tokio::sync::OwnedMutexGuard<()>,
+    contended: &mut bool,
+) -> io::Result<(tokio::sync::OwnedMutexGuard<()>, Option<std::fs::File>)> {
+    // Keep the in-process mutex inside each blocking filesystem call so even a stalled mount
+    // cannot spawn more than one blocking worker per host-locked provider.
+    let (mut in_process, opened) = tokio::task::spawn_blocking(move || {
+        let opened = crate::state::open_provider_host_lock(lock_key);
+        (in_process, opened)
+    })
+    .await
+    .expect("provider host lock opener finished");
+    let Some(mut file) = opened? else {
+        return Ok((in_process, None));
+    };
+    let mut marked = false;
+    loop {
+        let (guard, handle, locked) = tokio::task::spawn_blocking(move || {
+            let locked = crate::state::try_lock_host_file(&file);
+            (in_process, file, locked)
+        })
+        .await
+        .expect("provider host lock probe finished");
+        in_process = guard;
+        file = handle;
+        if locked? {
+            return Ok((in_process, Some(file)));
+        }
+        *contended = true;
+        if !marked {
+            marked = true;
+            #[cfg(feature = "test-tools")]
+            emit_host_lock_marker("proxenos test host lock: waiting for file lock");
+        }
+        tokio::time::sleep(HOST_LOCK_POLL).await;
+    }
+}
+
+pub type HostLockHold = Arc<HostLockGuard>;
+
+/// Holds the per-host provider lock. Field order drops the OS advisory lock before releasing
+/// the in-process mutex.
+pub struct HostLockGuard {
+    _file: Option<std::fs::File>,
+    _in_process: tokio::sync::OwnedMutexGuard<()>,
 }
 
 fn is_memory_limit(finished: &Finished) -> bool {
@@ -590,13 +723,6 @@ fn after_start_timeout(provider: &Provider, finished: &Finished, mut failure: Fa
     failure
 }
 
-async fn write_diagnostic(message: String) {
-    let write = tokio::task::spawn_blocking(move || {
-        let _ = writeln!(std::io::stderr().lock(), "proxenos: {message}");
-    });
-    let _ = tokio::time::timeout(Duration::from_millis(500), write).await;
-}
-
 #[cfg(feature = "test-tools")]
 fn save_lock_markers_enabled() -> bool {
     std::env::var_os("PROXENOS_TEST_SAVE_LOCK_MARKERS").is_some()
@@ -604,7 +730,22 @@ fn save_lock_markers_enabled() -> bool {
 
 #[cfg(feature = "test-tools")]
 fn write_test_marker(marker: &str) {
+    use std::io::Write;
     let _ = writeln!(std::io::stderr().lock(), "{marker}");
+}
+
+#[cfg(feature = "test-tools")]
+async fn wait_for_test_gate(env_var: &str) {
+    let Some(dir) = std::env::var_os(env_var) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let _ = tokio::fs::write(dir.join("entered"), []).await;
+    let go = dir.join("go");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !go.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[cfg(feature = "test-tools")]
@@ -625,6 +766,13 @@ async fn pause_background_handoff(cancel: &CancellationToken, deadline: Instant)
 #[cfg(feature = "test-tools")]
 fn emit_lock_marker(marker: &str) {
     if save_lock_markers_enabled() {
+        write_test_marker(marker);
+    }
+}
+
+#[cfg(feature = "test-tools")]
+fn emit_host_lock_marker(marker: &str) {
+    if std::env::var_os("PROXENOS_TEST_HOST_LOCK_MARKERS").is_some() {
         write_test_marker(marker);
     }
 }
@@ -798,6 +946,7 @@ async fn launch(
     deadline: Instant,
     cancel: &CancellationToken,
     activity: Activity,
+    host_lock: Option<HostLockHold>,
 ) -> io::Result<Attempt> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     let setup_activity = activity.clone();
@@ -832,6 +981,7 @@ async fn launch(
         memory_limit_bytes: turn.memory_limit_bytes,
         capture: CaptureMode::HeadAndTail,
         temporary_files: vec![scratch.for_child()],
+        host_lock,
     };
     let mut done = supervise::run(launch, cancel, activity.clone()).await?;
     let read = if done.spawned

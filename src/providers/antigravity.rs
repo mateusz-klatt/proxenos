@@ -41,6 +41,7 @@ pub(super) const SPEC: Provider = Provider {
     not_claimed: &[],
     read_only_not_claimed: &[],
     empty_stdout_timeout_hint: None,
+    host_lock: Some("antigravity"),
     completion_evidence: CompletionEvidence::Whole,
     interrupted_start_notes: None,
     interrupted_reply_notes: None,

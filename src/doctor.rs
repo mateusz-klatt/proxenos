@@ -529,6 +529,7 @@ async fn run_handshake(
             &mut files,
             None,
             activity,
+            &mut None,
             || {
                 (Instant::now() < deadline)
                     .then_some(())

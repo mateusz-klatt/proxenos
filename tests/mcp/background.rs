@@ -89,6 +89,16 @@ fn await_background(server: &mut Server, id: i64, handles: &[&str]) -> Value {
     body
 }
 
+fn kimi_turn(text: &str) -> Value {
+    json!({
+        "stdout": format!(
+            "{}\n{}\n",
+            json!({"role": "assistant", "content": text}),
+            json!({"role": "meta", "type": "session.resume_hint", "session_id": "session"})
+        )
+    })
+}
+
 #[test]
 fn wait_false_await_before_and_after_completion_and_cancel() {
     let fleet = Fleet::new(&["agy"]);
@@ -414,22 +424,22 @@ fn await_reports_completion_when_its_deadline_and_the_handle_are_ready_together(
 
 #[test]
 fn fourth_concurrent_delegation_is_refused_as_busy_until_a_slot_frees() {
-    let fleet = Fleet::new(&["agy"]);
+    let fleet = Fleet::new(&["kimi"]);
     let mut steps = Vec::new();
     let mut locks = Vec::new();
     let mut releases = Vec::new();
     for i in 0..3 {
         let lock = fleet.root.join(format!("slot-{i}.lock"));
         let go = fleet.root.join(format!("slot-{i}.go"));
-        let mut step = turn(&format!("done-{i}"));
+        let mut step = kimi_turn(&format!("done-{i}"));
         step["hold_file"] = json!(lock);
         step["wait_for"] = json!(go);
         steps.push(step);
         locks.push(lock);
         releases.push(go);
     }
-    steps.push(turn("fourth-after-free"));
-    fleet.script("agy", Value::Array(steps));
+    steps.push(kimi_turn("fourth-after-free"));
+    fleet.script("kimi", Value::Array(steps));
 
     let mut server = fleet.server("claude");
     let mut handles = Vec::new();
@@ -437,7 +447,7 @@ fn fourth_concurrent_delegation_is_refused_as_busy_until_a_slot_frees() {
         let (started, is_error) = raw_call(
             &mut server,
             10 + i as i64,
-            "antigravity",
+            "kimi",
             json!({"prompt": format!("task {i}"), "wait": false}),
         );
         assert!(!is_error, "{started}");
@@ -448,7 +458,7 @@ fn fourth_concurrent_delegation_is_refused_as_busy_until_a_slot_frees() {
     // Both background and foreground 4th delegations fail immediately with busy.
     let busy_bg = call(
         &mut server,
-        "antigravity",
+        "kimi",
         json!({"prompt": "too many bg", "wait": false}),
     );
     assert_eq!(busy_bg["observed"]["state"], "failed");
@@ -458,7 +468,7 @@ fn fourth_concurrent_delegation_is_refused_as_busy_until_a_slot_frees() {
 
     let busy_fg = call(
         &mut server,
-        "antigravity",
+        "kimi",
         json!({"prompt": "too many fg", "wait": true}),
     );
     assert_eq!(busy_fg["observed"]["state"], "failed");
@@ -479,7 +489,7 @@ fn fourth_concurrent_delegation_is_refused_as_busy_until_a_slot_frees() {
     assert_eq!(any_done["results"][0]["state"], "finished");
 
     // Now a new delegation is admitted and finishes.
-    let admitted = call(&mut server, "antigravity", json!({"prompt": "slot free"}));
+    let admitted = call(&mut server, "kimi", json!({"prompt": "slot free"}));
     assert_eq!(admitted["observed"]["state"], "finished");
     assert_eq!(admitted["reported"]["content"], "fourth-after-free");
 
@@ -499,23 +509,23 @@ fn fourth_concurrent_delegation_is_refused_as_busy_until_a_slot_frees() {
 
 #[test]
 fn shutdown_stops_running_background_delegations_within_the_ten_second_limit() {
-    let fleet = Fleet::new(&["agy"]);
+    let fleet = Fleet::new(&["kimi"]);
     let lock_1 = fleet.root.join("bg1.lock");
     let lock_2 = fleet.root.join("bg2.lock");
-    let mut step_1 = turn("never");
+    let mut step_1 = kimi_turn("never");
     step_1["hold_file"] = json!(lock_1);
     step_1["sleep_ms"] = json!(60_000);
-    let mut step_2 = turn("never");
+    let mut step_2 = kimi_turn("never");
     step_2["hold_file"] = json!(lock_2);
     step_2["sleep_ms"] = json!(60_000);
-    fleet.script("agy", json!([step_1, step_2]));
+    fleet.script("kimi", json!([step_1, step_2]));
 
     let mut server = fleet.server("claude");
     for id in [1, 2] {
         let (started, is_error) = raw_call(
             &mut server,
             id,
-            "antigravity",
+            "kimi",
             json!({"prompt": "long background", "wait": false}),
         );
         assert!(!is_error, "{started}");
@@ -1038,16 +1048,16 @@ fn a_background_panic_carrying_sign_in_material_is_withheld() {
 
 #[test]
 fn panicking_background_task_completes_handle_as_failed_and_frees_slot() {
-    let fleet = Fleet::new(&["agy"]);
+    let fleet = Fleet::new(&["kimi"]);
     let release = fleet.root.join("after-panic.go");
     let locks = [1, 2, 3].map(|i| fleet.root.join(format!("after-panic-{i}.lock")));
     let steps = locks.each_ref().map(|lock| {
-        let mut step = turn("completed after panic");
+        let mut step = kimi_turn("completed after panic");
         step["hold_file"] = json!(lock);
         step["wait_for"] = json!(release);
         step
     });
-    fleet.script("agy", json!(steps));
+    fleet.script("kimi", json!(steps));
     let mut server = fleet.server("claude");
 
     let (started, is_error) = raw_call(&mut server, 1, "test_panic", json!({"background": true}));
@@ -1105,7 +1115,7 @@ fn panicking_background_task_completes_handle_as_failed_and_frees_slot() {
         let (bg, is_error) = raw_call(
             &mut server,
             10 + i as i64,
-            "antigravity",
+            "kimi",
             json!({"prompt": format!("after panic {i}"), "wait": false}),
         );
         assert!(!is_error, "{bg}");
@@ -1491,18 +1501,18 @@ fn fourth_reply_is_refused_as_busy_before_blocked_session_load() {
 
 #[test]
 fn preflight_failure_after_admission_releases_capacity() {
-    let fleet = Fleet::new(&["codex", "agy"]);
+    let fleet = Fleet::new(&["codex", "kimi"]);
     let lock_path = seed_codex_session(&fleet);
 
     let locks = [0, 1, 2].map(|i| fleet.root.join(format!("cap-{i}.lock")));
     let releases = [0, 1, 2].map(|i| fleet.root.join(format!("cap-{i}.go")));
     let steps = [0, 1, 2].map(|i| {
-        let mut step = turn(&format!("cap-{i}"));
+        let mut step = kimi_turn(&format!("cap-{i}"));
         step["hold_file"] = json!(locks[i]);
         step["wait_for"] = json!(releases[i]);
         step
     });
-    fleet.script("agy", json!(steps));
+    fleet.script("kimi", json!(steps));
 
     let mut server = fleet.server("claude");
     server.request(1, "tools/list", json!({}));
@@ -1513,7 +1523,7 @@ fn preflight_failure_after_admission_releases_capacity() {
         let (started, is_error) = raw_call(
             &mut server,
             10 + i as i64,
-            "antigravity",
+            "kimi",
             json!({"prompt": format!("hold {i}"), "wait": false}),
         );
         assert!(!is_error, "{started}");
@@ -1556,7 +1566,7 @@ fn preflight_failure_after_admission_releases_capacity() {
     let (third, is_error) = raw_call(
         &mut server,
         12,
-        "antigravity",
+        "kimi",
         json!({"prompt": "third slot", "wait": false}),
     );
     assert!(!is_error, "{third}");
@@ -1566,7 +1576,7 @@ fn preflight_failure_after_admission_releases_capacity() {
 
     let busy = call(
         &mut server,
-        "antigravity",
+        "kimi",
         json!({"prompt": "fourth must be busy", "wait": false}),
     );
     assert_eq!(busy["observed"]["failure"]["kind"], "busy");
