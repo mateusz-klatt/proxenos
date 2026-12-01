@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::discovery::{self, Executable};
 use crate::mcp::{Activity, ToolOutcome, ToolSpec};
 use crate::supervise::cleanup::DirectoryLease;
-use crate::supervise::{self, Ending, Launch};
+use crate::supervise::{self, CaptureMode, Ending, Launch};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const REPORT_LIMIT: usize = 256 << 10;
@@ -338,7 +338,7 @@ async fn read_stdout(
             .collect(),
         deadline,
         memory_limit_bytes: None,
-        capture_limit: REPORT_LIMIT,
+        capture: CaptureMode::Head(REPORT_LIMIT),
         temporary_files: scratch.iter().map(DirectoryLease::for_child).collect(),
     };
     let run = supervise::run_with_interruptible_spawn(

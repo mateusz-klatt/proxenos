@@ -535,18 +535,25 @@ fn altered(field: &str, replacement: Value) -> Value {
 
 #[test]
 fn a_json_object_in_a_truncated_stream_cannot_confirm_a_turn() {
+    const LIMIT: usize = 4 << 20;
     let fleet = Fleet::new(&["grok"]);
-    let stdout = format!("{START}{}\n{{}}\n", " ".repeat(4 << 20));
+    let oversized = altered("text", json!("x".repeat(LIMIT)));
+    let bytes = oversized.to_string().len();
     fleet.script(
         "grok",
-        json!([{"stdout":stdout},{"code":9,"stdout":stdout}]),
+        json!([
+            echo_session(oversized.clone(), "--session-id"),
+            {"code":9,"stdout":oversized.to_string()}
+        ]),
     );
     let mut server = fleet.server("codex");
     let result = call(&mut server, "grok", json!({"prompt":"check"}));
     assert_observed_failure(&result, "capture", "capture limit");
     let attempt = &result["observed"]["attempts"][0];
-    assert_eq!(attempt["stdout_bytes"], stdout.len());
-    assert_eq!(attempt["stdout_captured"], 4 << 20);
+    assert_eq!(attempt["stdout_bytes"], bytes);
+    assert_eq!(attempt["stdout_captured"], LIMIT);
+    assert_eq!(attempt["stdout_middle_elided"], true);
+    assert_eq!(attempt["stdout_elided_bytes"], bytes - LIMIT);
     assert!(result["reported"]["content"].is_null());
     assert!(result["reported"]["thread_id"].is_null());
     let failed = call(&mut server, "grok", json!({"prompt":"check"}));

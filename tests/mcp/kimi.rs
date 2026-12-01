@@ -40,6 +40,65 @@ const CAPTURED_ID: &str = "session_4d58d263-d61a-48ac-88fe-62125c2b86b8";
 const CAPTURED_TOOL_ID: &str = "session_c424299a-1180-4987-a6d2-b69c88835308";
 const SYNTHETIC_ID: &str = "session_11111111-2222-4333-8444-555555555555";
 
+#[test]
+fn only_complete_tail_lines_can_supply_kimi_answers_after_elision() {
+    const HEAD: usize = 1 << 20;
+    const TAIL: usize = 3 << 20;
+    let fleet = Fleet::new(&["kimi"]);
+    let prefix = format!(
+        "{}\n{}\n",
+        json!({"role":"assistant","content":"Earlier step."}),
+        json!({"role":"tool","content":"x".repeat(HEAD)}),
+    );
+    let first = json!({"role":"assistant","content":"First retained answer."}).to_string();
+    let answer = format!(
+        "{}\n",
+        json!({"role":"assistant","content":"Final answer."})
+    );
+    let hint =
+        json!({"role":"meta","type":"session.resume_hint","session_id":SYNTHETIC_ID}).to_string();
+    let tail = |answer: &str| {
+        let padding = " ".repeat(TAIL - first.len() - answer.len() - hint.len() - 3);
+        format!("{first}\n{padding}\n{answer}{hint}\n")
+    };
+    let complete = tail(&answer);
+    assert_eq!(complete.len(), TAIL);
+    fleet.script(
+        "kimi",
+        json!([
+            {"stdout":format!("{prefix}{complete}")},
+            {"stdout":format!("{prefix}log prefix {complete}")},
+            {"stdout":format!("{prefix}log prefix {}", tail(""))}
+        ]),
+    );
+    let mut server = fleet.server("codex");
+
+    for (prompt, expected) in [
+        (
+            "tail begins after a newline",
+            "First retained answer.\n\nFinal answer.",
+        ),
+        ("tail begins inside a line", "Final answer."),
+    ] {
+        let result = call(&mut server, "kimi", json!({"prompt":prompt}));
+        assert_eq!(result["observed"]["state"], "finished", "{result}");
+        assert_eq!(
+            result["observed"]["attempts"][0]["stdout_middle_elided"],
+            true
+        );
+        assert_eq!(result["reported"]["content"], expected);
+        assert_eq!(result["reported"]["thread_id"], SYNTHETIC_ID);
+    }
+
+    let missing = call(
+        &mut server,
+        "kimi",
+        json!({"prompt":"tail has no complete answer line"}),
+    );
+    assert_observed_failure(&missing, "capture", "capture limit");
+    assert!(missing["reported"]["content"].is_null());
+}
+
 fn argument<'a>(record: &'a Value, flag: &str) -> Option<&'a str> {
     record["args"]
         .as_array()

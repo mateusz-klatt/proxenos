@@ -157,6 +157,11 @@ If `await` returns `expired`, the result body is gone. Its tombstone, while avai
 the terminal state and any provider thread ID. After a server restart, old handles return `unknown`.
 The [architecture](docs/architecture.md) describes results, provider permissions and session limits.
 
+For provider turns, Proxenos keeps up to 4 MiB per output stream. Above that limit it keeps the
+first 1 MiB and last 3 MiB and records the omitted bytes in `observed.attempts`. A long JSONL turn
+can still return its answer and thread ID when the required records survive. If a single JSON
+object is cut, Proxenos cannot confirm completion from it.
+
 ### Configure model defaults
 
 The current source includes an offline catalogue and an optional user overlay. Create

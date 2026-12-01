@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{CommandLine, Failure, Provider, Report, Turn, is_valid_model};
+use super::{
+    CommandLine, CompletionEvidence, Failure, Provider, Report, Stdout, Turn, is_valid_model,
+};
 use crate::envelope::FailureKind;
 use crate::supervise::Finished;
 
@@ -33,6 +35,7 @@ pub(super) const SPEC: Provider = Provider {
     not_claimed: &[],
     read_only_not_claimed: &[],
     empty_stdout_timeout_hint: None,
+    completion_evidence: CompletionEvidence::Whole,
     interrupted_start_notes: None,
     interrupted_reply_notes: None,
     prepare,
@@ -191,9 +194,9 @@ fn turn_failure(error: Option<&str>, stderr: &str) -> Option<Failure> {
     None
 }
 
-fn parse(finished: &Finished, _log: &str, expected: Option<&str>) -> Report {
-    let stderr = String::from_utf8_lossy(&finished.stderr.bytes);
-    parse_report(response(&finished.stdout.bytes), &stderr, expected)
+fn parse(finished: &Finished, stdout: Stdout<'_>, _log: &str, expected: Option<&str>) -> Report {
+    let stderr = String::from_utf8_lossy(finished.stderr.head());
+    parse_report(response(stdout.completion), &stderr, expected)
 }
 
 fn parse_report(value: Option<Value>, stderr: &str, expected: Option<&str>) -> Report {

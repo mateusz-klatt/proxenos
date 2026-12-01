@@ -295,7 +295,7 @@ mod test_tools {
 
     use crate::background::Background;
     use crate::mcp::{Activity, ToolOutcome, ToolSpec};
-    use crate::supervise::{self, Finished, Launch};
+    use crate::supervise::{self, CaptureMode, Finished, Launch};
 
     fn spec(name: &str, description: &str, schema: Value) -> ToolSpec {
         ToolSpec {
@@ -417,8 +417,10 @@ mod test_tools {
             deadline: started
                 + Duration::from_millis(millis(arguments, "deadline_ms").unwrap_or(0)),
             memory_limit_bytes: millis(arguments, "memory_limit_bytes"),
-            capture_limit: usize::try_from(millis(arguments, "capture_limit").unwrap_or(0))
-                .unwrap_or(usize::MAX),
+            capture: CaptureMode::Head(
+                usize::try_from(millis(arguments, "capture_limit").unwrap_or(0))
+                    .unwrap_or(usize::MAX),
+            ),
             temporary_files,
         };
         let on_cancel = arguments.get("on_cancel").and_then(Value::as_str);
