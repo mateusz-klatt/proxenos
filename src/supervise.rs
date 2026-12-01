@@ -221,6 +221,10 @@ async fn run_inner(
     accepted: Option<oneshot::Sender<()>>,
 ) -> io::Result<Finished> {
     let started = Instant::now();
+    #[cfg(feature = "test-tools")]
+    let test_failure = std::env::var("PROXENOS_TEST_SUPERVISION_FAILURE").ok();
+    #[cfg(feature = "test-tools")]
+    let version_probe = launch.args.last().is_some_and(|arg| arg == "--version");
     let mut command = Command::new(&launch.program);
     command
         .args(&launch.args)
@@ -281,63 +285,95 @@ async fn run_inner(
     let err = child.stderr.take().expect("stderr was piped");
     let mut stdout = Captured::default();
     let mut stderr = Captured::default();
-    let (ending, read_result) = {
+    let note_error = |error| (Instant::now() >= launch.deadline, error);
+    let ((ending, watch_error), read_error) = {
         let read = async {
             let (out, err) = tokio::join!(
                 stdout.read(out, launch.capture_limit, started),
                 stderr.read(err, launch.capture_limit, started)
             );
-            out.and(err)
+            out.and(err).err().map(note_error)
         };
         let watch = async {
-            let remaining = launch.deadline.saturating_duration_since(Instant::now());
-            #[cfg(unix)]
-            let ending = tokio::select! {
+            let outcome = tokio::select! {
                 biased;
-                result = child.wait_for_exit() => match result? {
-                    Ending::Exited => return Ok(Ending::Exited),
-                    ending => ending,
+                result = child.wait_for_exit() => {
+                    #[cfg(windows)]
+                    let result = result.map(|()| Ending::Exited);
+                    result
                 },
-                () = cancel.cancelled() => Ending::Cancelled,
-                () = tokio::time::sleep(remaining) => Ending::TimedOut,
+                () = cancel.cancelled() => Ok(Ending::Cancelled),
+                () = tokio::time::sleep_until(launch.deadline.into()) => Ok(Ending::TimedOut),
             };
-            #[cfg(windows)]
-            let ending = tokio::select! {
-                biased;
-                result = child.wait_for_exit() => return result.map(|()| Ending::Exited),
-                () = cancel.cancelled() => Ending::Cancelled,
-                () = tokio::time::sleep(remaining) => Ending::TimedOut,
-            };
-            // Tests time this line, which is before D6's grace. A release build prints nothing.
-            #[cfg(feature = "test-tools")]
-            eprintln!("proxenos: supervisor stopping child");
-            child.stop().await?;
-            Ok(ending)
+            if let Ok(ending) = outcome
+                && !matches!(ending, Ending::Exited)
+            {
+                // Tests time this line, which is before D6's grace.
+                #[cfg(feature = "test-tools")]
+                eprintln!("proxenos: supervisor stopping child");
+                let stopped = child.stop().await;
+                #[cfg(feature = "test-tools")]
+                let stopped = if test_failure.as_deref()
+                    == Some(if version_probe {
+                        "version-stop"
+                    } else {
+                        "turn-stop"
+                    }) {
+                    stopped.and(Err(io::Error::other("injected stop failure")))
+                } else {
+                    stopped
+                };
+                (ending, stopped.err().map(note_error))
+            } else {
+                (Ending::Exited, outcome.err().map(note_error))
+            }
         };
         let mut read = pin!(read);
         let mut watch = pin!(watch);
         tokio::select! {
             result = &mut read => (watch.await, result),
-            ending = &mut watch => (ending, tokio::time::timeout(DRAIN, read).await.unwrap_or(Ok(()))),
+            ending = &mut watch => (ending, tokio::time::timeout(DRAIN, read).await.unwrap_or_default()),
         }
     };
     // Close the group or job even when a reader or the stop failed. Preserve the first error
     // alongside the dispatch evidence and accounting that were already observed.
     let (status, accounting) = child.finish().await;
+    #[cfg(feature = "test-tools")]
+    let status = if !version_probe
+        && let Some(failure @ ("turn-reap" | "turn-reap-early")) = test_failure.as_deref()
+    {
+        if failure == "turn-reap" {
+            tokio::time::sleep_until(launch.deadline.into()).await;
+        }
+        status.and(Err(io::ErrorKind::TimedOut.into()))
+    } else {
+        status
+    };
     let code = status.as_ref().ok().and_then(ExitStatus::code);
     let signal = status.as_ref().ok().and_then(platform::exit_signal);
-    let ending_kind = ending.as_ref().copied().unwrap_or(Ending::Exited);
-    let error = ending.err().or(status.err()).or(read_result.err());
+    let stop_failed = watch_error.is_some() && !matches!(ending, Ending::Exited);
+    let error = watch_error
+        .or_else(|| status.err().map(note_error))
+        .or(read_error);
+    // Keep a selected deadline stop even when it fails. For an ordinary exit or a
+    // failed exit wait, distinguish errors observed past the launch deadline from
+    // ones under the supervisor's own budgets.
+    let ending = match ending {
+        Ending::Exited if matches!(error, Some((true, _))) => Ending::TimedOut,
+        Ending::TimedOut => Ending::TimedOut,
+        _ if stop_failed => Ending::Exited,
+        ending => ending,
+    };
     Ok(Finished {
         spawned: true,
-        ending: ending_kind,
+        ending,
         code,
         signal,
         elapsed: started.elapsed(),
         last_output: stdout.last_output.max(stderr.last_output),
         stdout,
         stderr,
-        error,
+        error: error.map(|(_, error)| error),
         accounting,
     })
 }

@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::path::{Component, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -341,7 +342,12 @@ async fn probe(
     };
     let outcome = supervise::run(launch, cancel, activity)
         .await
-        .and_then(|mut done| done.error.take().map_or(Ok(done), Err))
+        .and_then(|mut done| {
+            if matches!(done.ending, Ending::TimedOut) {
+                return Ok(done);
+            }
+            done.error.take().map_or(Ok(done), Err)
+        })
         .map_err(|err| {
             DiscoveryError::from(Failure::new(
                 FailureKind::Launch,
@@ -352,10 +358,23 @@ async fn probe(
             ))
         })?;
     match outcome.ending {
-        Ending::TimedOut => Err(DiscoveryError::from(Failure::new(
-            FailureKind::Timeout,
-            "Version check exceeded its deadline. On macOS, first-run Gatekeeper (AppleSystemPolicy) evaluation can exceed this limit; the next call retries the check.",
-        ))),
+        Ending::TimedOut => {
+            let (kind, reason) = if deadline.is_some_and(|call| call <= limit) {
+                (FailureKind::Timeout, "Version check exceeded its deadline.")
+            } else {
+                (
+                    FailureKind::Launch,
+                    "Version check exceeded the ten-second probe limit.",
+                )
+            };
+            let mut message = format!(
+                "{reason} On macOS, first-run Gatekeeper (AppleSystemPolicy) evaluation can exceed this limit."
+            );
+            if let Some(error) = outcome.error {
+                let _ = write!(message, " Supervision failed: {error}");
+            }
+            Err(DiscoveryError::from(Failure::new(kind, message)))
+        }
         Ending::Cancelled => {
             #[cfg(feature = "test-tools")]
             eprintln!("proxenos: discovery version check cancelled");
