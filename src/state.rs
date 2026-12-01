@@ -301,41 +301,48 @@ pub fn lock_integration(state_dir: &Path) -> io::Result<fs::File> {
 }
 
 fn open_integration_lock(path: &Path) -> io::Result<fs::File> {
-    lock_regular_file(path, "integration lock")
+    let file = open_regular_lock_file(path, "integration lock")?;
+    file.lock()?;
+    Ok(file)
 }
 
-/// Verifies or creates `<state_dir>` as a private directory (D19) and acquires an
-/// exclusive OS advisory lock (`flock` on Unix, `LockFileEx` on Windows) on
-/// `<state_dir>/<name>.lock`.
+/// Verifies or creates `<state_dir>` as a private directory (D19) and opens
+/// `<state_dir>/<name>.lock` without blocking on the advisory lock.
 ///
 /// Returns `Ok(None)` when no durable state directory is configured.
-pub fn lock_provider_host(name: &str) -> io::Result<Option<fs::File>> {
+pub fn open_provider_host_lock(name: &str) -> io::Result<Option<fs::File>> {
     let Some(state_dir) = state_dir() else {
         return Ok(None);
     };
     let base = state_dir.parent().expect("state directory has a parent");
     fs::create_dir_all(base)?;
-    let _ = create_private_dir(&state_dir);
-    let meta = fs::symlink_metadata(&state_dir)?;
-    if !is_private_dir(&meta) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "state directory {} is not a private directory",
-                state_dir.display()
-            ),
-        ));
-    }
-    lock_regular_file(
-        &state_dir.join(format!("{name}.lock")),
-        "provider host lock",
-    )
-    .map(Some)
+    let create_error = create_private_dir(&state_dir).err();
+    let filename = format!("{name}.lock");
+    crate::platform::open_private_lock_in_dir(&state_dir, &filename)
+        .map(Some)
+        .map_err(|open_error| {
+            create_error
+                .filter(|err| err.kind() != io::ErrorKind::AlreadyExists)
+                .unwrap_or(open_error)
+        })
 }
 
-/// Opens `path` without following leaf links, verifies it is a regular file (not a
-/// reparse point on Windows), and acquires an exclusive OS advisory lock.
-pub fn lock_regular_file(path: &Path, label: &str) -> io::Result<fs::File> {
+fn interpret_try_lock(result: Result<(), fs::TryLockError>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// Attempts one non-blocking exclusive OS advisory lock (`flock` on Unix, `LockFileEx` on Windows).
+pub fn try_lock_host_file(file: &fs::File) -> io::Result<bool> {
+    interpret_try_lock(file.try_lock())
+}
+
+/// Opens `path` without following leaf links and verifies it is a regular file (not a
+/// reparse point on Windows). On Windows, delete sharing is denied while the handle is open.
+pub(crate) fn open_regular_lock_file(path: &Path, label: &str) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -345,10 +352,15 @@ pub fn lock_regular_file(path: &Path, label: &str) -> io::Result<fs::File> {
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
     #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::custom_flags(
-        &mut options,
-        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
-    );
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = options.open(path)?;
     let metadata = file.metadata()?;
     let regular = metadata.is_file();
@@ -364,7 +376,6 @@ pub fn lock_regular_file(path: &Path, label: &str) -> io::Result<fs::File> {
             format!("{label} is not a regular file or is a reparse point"),
         ));
     }
-    file.lock()?;
     Ok(file)
 }
 
@@ -466,10 +477,23 @@ pub fn install_atomic(path: &Path, content: &[u8], preserve_mode: Option<u32>) -
     result
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn interpret_try_lock_distinguishes_acquired_contended_and_os_error() {
+        assert!(interpret_try_lock(Ok(())).unwrap());
+        assert!(!interpret_try_lock(Err(fs::TryLockError::WouldBlock)).unwrap());
+        let err = interpret_try_lock(Err(fs::TryLockError::Error(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied",
+        ))))
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn normalize_path_handles_drive_unc_and_other_prefixes() {
         assert_eq!(

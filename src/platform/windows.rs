@@ -2,9 +2,11 @@
 //! Report the D6 job's totals and apply optional job memory limits for D18.
 #![allow(unsafe_code)]
 
+use std::fs;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::{ChildExt, CommandExt};
+use std::path::Path;
 use std::process::{Child as StdChild, Command, ExitStatus};
 use std::ptr::{NonNull, null, null_mut};
 
@@ -23,6 +25,7 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::SystemServices::JOB_OBJECT_MSG_JOB_MEMORY_LIMIT;
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread};
 
+use crate::delegation::HostLockHold;
 use crate::mcp::Activity;
 use crate::supervise::cleanup::{self, TemporaryFile};
 use crate::supervise::{Accounting, StartError, finish_reap};
@@ -33,6 +36,31 @@ const CAVEATS: &[&str] = &[
     "A memory limit asks Windows to refuse allocations above the job limit; the CLI may fail on allocation failure or carry on.",
     "Job IOCP memory-limit notifications are best effort and may be missed under memory pressure, in which case a memory-limit failure may surface as abnormal_exit.",
 ];
+
+/// Opens `dir` without following reparse points and without delete sharing, verifies it is a
+/// real non-reparse directory, then opens `filename` inside it without following reparse points
+/// and without delete sharing.
+pub fn open_private_lock_in_dir(dir: &Path, filename: &str) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let dir_handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)?;
+    let dir_meta = dir_handle.metadata()?;
+    if !crate::state::is_private_dir(&dir_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "state directory is not a private directory",
+        ));
+    }
+    let file = crate::state::open_regular_lock_file(&dir.join(filename), "provider host lock")?;
+    drop(dir_handle);
+    Ok(file)
+}
 
 pub fn empty_accounting(memory_limit_bytes: Option<u64>) -> Accounting {
     Accounting {
@@ -229,6 +257,7 @@ pub fn spawn(
     files: &mut Vec<TemporaryFile>,
     memory_limit_bytes: Option<u64>,
     activity: Activity,
+    host_lock: &mut Option<HostLockHold>,
     check_start: impl Fn() -> Result<(), StartError>,
 ) -> Result<Child, StartError> {
     let job = Group::new(memory_limit_bytes)?;
@@ -270,6 +299,7 @@ pub fn spawn(
     let (report_cleaned, cleaned) = oneshot::channel();
     let (release, released) = oneshot::channel::<()>();
     let files = std::mem::take(files);
+    let host_lock = host_lock.take();
     tokio::task::spawn_blocking(move || {
         let status = process.0.wait();
         drop(process);
@@ -278,6 +308,7 @@ pub fn spawn(
         let _ = done.send(());
         let _ = released.blocking_recv();
         cleanup::remove_files_blocking(files_to_remove.unwrap_or_default());
+        drop(host_lock);
         let _ = report_cleaned.send(());
         drop(activity);
     });

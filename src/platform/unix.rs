@@ -3,10 +3,14 @@
 #![allow(unsafe_code)]
 
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::CString;
+use std::fs;
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
 use std::pin::pin;
 use std::process::{Child as NativeChild, Command, ExitStatus};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -18,6 +22,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::oneshot;
 
 use super::session;
+use crate::delegation::HostLockHold;
 use crate::mcp::Activity;
 use crate::supervise::cleanup::{TemporaryFile, remove_files_blocking};
 use crate::supervise::{Accounting, Ending, StartError, finish_reap};
@@ -55,6 +60,50 @@ const CAVEATS: &[&str] = &[
 pub fn current_uid() -> u32 {
     // SAFETY: geteuid takes no arguments and always succeeds.
     unsafe { libc::geteuid() }
+}
+
+/// Opens `dir` without following a leaf symlink, verifies via `fstat` that it is a private
+/// directory owned by the current effective UID with mode `0700`, then opens `filename`
+/// relative to that directory handle via `openat` without following symlinks and verifies via
+/// `fstat` that it is a regular file owned by the current effective UID with no group or other
+/// permission bits (`mode & 0o077 == 0`).
+pub fn open_private_lock_in_dir(dir: &Path, filename: &str) -> io::Result<fs::File> {
+    let dir_file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    let dir_meta = dir_file.metadata()?;
+    if !crate::state::is_private_dir(&dir_meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "state directory is not a private directory",
+        ));
+    }
+    let name = CString::new(filename).expect("host lock filename contains no interior NUL");
+    // SAFETY: `dir_file` is an open directory fd, `name` is a valid NUL-terminated C string,
+    // and the variadic mode argument `0o600` is passed as `c_uint` per C default argument
+    // promotions on both Linux (`mode_t = u32`) and macOS (`mode_t = u16`).
+    let fd = unsafe {
+        libc::openat(
+            dir_file.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a newly opened owned file descriptor returned by `openat`.
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.uid() != current_uid() || (meta.mode() & 0o077) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "provider host lock is not a private regular file",
+        ));
+    }
+    Ok(file)
 }
 
 pub fn empty_accounting(memory_limit_bytes: Option<u64>) -> Accounting {
@@ -194,6 +243,7 @@ impl UnixAccounting {
 struct Leader {
     process: NativeChild,
     temporary_files: Vec<TemporaryFile>,
+    host_lock: Option<HostLockHold>,
 }
 
 #[cfg(feature = "test-tools")]
@@ -248,6 +298,7 @@ pub fn spawn(
     files: &mut Vec<TemporaryFile>,
     memory_limit_bytes: Option<u64>,
     activity: Activity,
+    host_lock: &mut Option<HostLockHold>,
     before_spawn: impl FnOnce() -> Result<(), StartError>,
 ) -> Result<Child, StartError> {
     // Install the handler before spawn. An inherited SIG_IGN for SIGCHLD would otherwise
@@ -278,6 +329,7 @@ pub fn spawn(
             let files_to_remove = status.is_ok().then_some(leader.temporary_files);
             let _ = report_status.send(status);
             remove_files_blocking(files_to_remove.unwrap_or_default());
+            drop(leader.host_lock);
         }
         let _ = report_cleaned.send(());
         drop(activity);
@@ -308,6 +360,7 @@ pub fn spawn(
         leader: Some(Leader {
             process,
             temporary_files: std::mem::take(files),
+            host_lock: host_lock.take(),
         }),
         reap,
         status,

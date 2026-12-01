@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use crate::delegation::HostLockHold;
 use crate::mcp::Activity;
 use crate::platform;
 
@@ -51,6 +52,8 @@ pub struct Launch {
     pub capture: CaptureMode,
     /// Files created exclusively for this launch. Their ownership passes to the supervisor.
     pub temporary_files: Vec<cleanup::TemporaryFile>,
+    /// Optional per-host provider lock held by the launch worker and reaper through confirmed exit.
+    pub host_lock: Option<HostLockHold>,
 }
 
 #[derive(Clone, Copy)]
@@ -351,12 +354,14 @@ async fn run_inner(
             &mut launch.temporary_files,
             memory_limit_bytes,
             activity.clone(),
+            &mut launch.host_lock,
             || check_start(&queued, launch.deadline),
         );
         let _ = publish.send(child);
         // Only failed or skipped launches have files left here. This worker holds its
         // shutdown handle while removing them, even if a diagnostic blocks on stderr.
         cleanup::remove_files_blocking(launch.temporary_files);
+        drop(launch.host_lock);
     });
     let mut child = match launched.await.map_err(io::Error::other)? {
         Ok(child) => child,

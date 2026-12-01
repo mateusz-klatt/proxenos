@@ -32,6 +32,7 @@ const DEPTH: &[&str] = &[
     "CLAUDE_DELEGATOR_GROK_DEPTH",
     "CLAUDE_DELEGATOR_COPILOT_DEPTH",
 ];
+const HOST_LOCK_POLL: Duration = Duration::from_millis(25);
 
 impl Registry {
     pub async fn delegate(
@@ -279,9 +280,17 @@ impl Registry {
             }
         };
         let git = git::find_git(cancel, call_deadline, activity.clone()).await;
-        let host_lock = self
+        let (host_lock, contended) = self
             .acquire_host_lock(p, call_deadline, cancel, result)
             .await?;
+        if contended {
+            turn.timeout_ms = u64::try_from(
+                call_deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX);
+        }
         if let Some(snapshot) = git::snapshot(
             git.as_deref(),
             &turn.settings.cwd,
@@ -303,7 +312,16 @@ impl Registry {
             {
                 break Err(error);
             }
-            let attempt = launch(&exe, p, &turn, call_deadline, cancel, activity.clone()).await;
+            let attempt = launch(
+                &exe,
+                p,
+                &turn,
+                call_deadline,
+                cancel,
+                activity.clone(),
+                host_lock.clone(),
+            )
+            .await;
             let attempt = match attempt {
                 Ok(done) => done,
                 Err(error) => {
@@ -449,6 +467,19 @@ impl Registry {
             }
             break Ok(());
         };
+        // Take the post-run workspace snapshot while still holding the per-host lock so the
+        // next queued turn cannot modify the worktree underneath `observed.git.after`.
+        if let Some(snapshot) = git::snapshot(
+            git.as_deref(),
+            &turn.settings.cwd,
+            cancel,
+            None,
+            activity.clone(),
+        )
+        .await
+        {
+            result.snapshot("after", snapshot);
+        }
         drop(host_lock);
         if outcome.is_ok()
             && !reply
@@ -550,17 +581,6 @@ impl Registry {
                 Ok(_) => (),
             }
         }
-        if let Some(snapshot) = git::snapshot(
-            git.as_deref(),
-            &turn.settings.cwd,
-            cancel,
-            None,
-            activity.clone(),
-        )
-        .await
-        {
-            result.snapshot("after", snapshot);
-        }
         result.excerpt(&self.answers).await;
         drop(activity);
         outcome
@@ -572,44 +592,54 @@ impl Registry {
         deadline: Instant,
         cancel: &CancellationToken,
         result: &mut Envelope,
-    ) -> Result<HostLockGuard, Failure> {
+    ) -> Result<(Option<HostLockHold>, bool), Failure> {
         let Some(lock_key) = p.host_lock else {
-            return Ok(HostLockGuard {
-                _in_process: None,
-                _file: None,
-            });
+            return Ok((None, false));
         };
         let queue_started = Instant::now();
         let mutex = self.host_locks.for_provider(lock_key);
         let what = format!("Waiting for another {} run on this host", p.cli);
         let outcome = await_bounded(
             async {
-                let in_process = mutex.lock_owned().await;
-                let file = match tokio::task::spawn_blocking(move || {
-                    crate::state::lock_provider_host(lock_key)
-                })
-                .await
-                .expect("provider host lock worker finished")
-                {
-                    Ok(Some(file)) => Some(file),
-                    Ok(None) => {
-                        write_diagnostic(format!(
-                            "{lock_key} host lock unavailable because no durable state directory is configured; serializing within this process only."
-                        ))
-                        .await;
-                        None
-                    }
-                    Err(error) => {
-                        return Err(Failure::new(
-                            FailureKind::Launch,
-                            format!("Could not acquire the {lock_key} host lock: {error}"),
-                        ));
+                let mut contended = false;
+                let in_process = match Arc::clone(&mutex).try_lock_owned() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        contended = true;
+                        #[cfg(feature = "test-tools")]
+                        emit_host_lock_marker("proxenos test host lock: waiting for in-process lock");
+                        mutex.lock_owned().await
                     }
                 };
-                Ok(HostLockGuard {
-                    _in_process: Some(in_process),
-                    _file: file,
-                })
+                let (in_process, file) =
+                    match lock_host_file(lock_key, in_process, &mut contended).await {
+                        Ok(acquired) => acquired,
+                        Err(error) => {
+                            write_diagnostic(format!(
+                                "could not acquire {lock_key} host lock: {error}"
+                            ))
+                            .await;
+                            return Err(Failure::new(
+                                FailureKind::Launch,
+                                format!(
+                                    "Could not acquire the {lock_key} host lock: the state directory or lock file is missing, unsafe, or unavailable."
+                                ),
+                            ));
+                        }
+                    };
+                if file.is_none() {
+                    write_diagnostic(format!(
+                        "{lock_key} host lock unavailable because no durable state directory is configured; serializing within this process only."
+                    ))
+                    .await;
+                }
+                Ok((
+                    Some(Arc::new(HostLockGuard {
+                        _file: file,
+                        _in_process: in_process,
+                    })),
+                    contended,
+                ))
             },
             deadline,
             cancel,
@@ -621,9 +651,42 @@ impl Registry {
     }
 }
 
-struct HostLockGuard {
-    _in_process: Option<tokio::sync::OwnedMutexGuard<()>>,
+async fn lock_host_file(
+    lock_key: &'static str,
+    in_process: tokio::sync::OwnedMutexGuard<()>,
+    contended: &mut bool,
+) -> io::Result<(tokio::sync::OwnedMutexGuard<()>, Option<std::fs::File>)> {
+    // Keep the in-process mutex inside the opener so even a stalled filesystem open cannot
+    // spawn more than one blocking worker per host-locked provider.
+    let (in_process, opened) = tokio::task::spawn_blocking(move || {
+        let opened = crate::state::open_provider_host_lock(lock_key);
+        (in_process, opened)
+    })
+    .await
+    .expect("provider host lock opener finished");
+    let Some(file) = opened? else {
+        return Ok((in_process, None));
+    };
+    let mut marked = false;
+    while !crate::state::try_lock_host_file(&file)? {
+        *contended = true;
+        if !marked {
+            marked = true;
+            #[cfg(feature = "test-tools")]
+            emit_host_lock_marker("proxenos test host lock: waiting for file lock");
+        }
+        tokio::time::sleep(HOST_LOCK_POLL).await;
+    }
+    Ok((in_process, Some(file)))
+}
+
+pub type HostLockHold = Arc<HostLockGuard>;
+
+/// Holds the per-host provider lock. Field order drops the OS advisory lock before releasing
+/// the in-process mutex.
+pub struct HostLockGuard {
     _file: Option<std::fs::File>,
+    _in_process: tokio::sync::OwnedMutexGuard<()>,
 }
 
 fn is_memory_limit(finished: &Finished) -> bool {
@@ -686,6 +749,13 @@ async fn pause_background_handoff(cancel: &CancellationToken, deadline: Instant)
 #[cfg(feature = "test-tools")]
 fn emit_lock_marker(marker: &str) {
     if save_lock_markers_enabled() {
+        write_test_marker(marker);
+    }
+}
+
+#[cfg(feature = "test-tools")]
+fn emit_host_lock_marker(marker: &str) {
+    if std::env::var_os("PROXENOS_TEST_HOST_LOCK_MARKERS").is_some() {
         write_test_marker(marker);
     }
 }
@@ -859,6 +929,7 @@ async fn launch(
     deadline: Instant,
     cancel: &CancellationToken,
     activity: Activity,
+    host_lock: Option<HostLockHold>,
 ) -> io::Result<Attempt> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     let setup_activity = activity.clone();
@@ -893,6 +964,7 @@ async fn launch(
         memory_limit_bytes: turn.memory_limit_bytes,
         capture: CaptureMode::HeadAndTail,
         temporary_files: vec![scratch.for_child()],
+        host_lock,
     };
     let mut done = supervise::run(launch, cancel, activity.clone()).await?;
     let read = if done.spawned

@@ -442,6 +442,7 @@ mod test_tools {
                     .unwrap_or(usize::MAX),
             ),
             temporary_files,
+            host_lock: None,
         };
         let on_cancel = arguments.get("on_cancel").and_then(Value::as_str);
         if on_cancel == Some("start") {

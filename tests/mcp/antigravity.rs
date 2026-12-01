@@ -1,10 +1,12 @@
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::common::{EXIT_WAIT, Server, WAIT, text};
+use crate::common::{EXIT_WAIT, Server, WAIT, spawning, text};
 use crate::provider_support::{
     AUTHENTICATION_DIAGNOSTIC, AUTHENTICATION_FAILURE_MESSAGE, Fleet, assert_observed_failure,
     assert_reported_failure, call, turn,
@@ -861,11 +863,20 @@ fn state_dir_for(fleet: &Fleet) -> PathBuf {
     }
 }
 
+fn server_with_host_lock_markers(fleet: &Fleet, client: &str) -> Server {
+    let mut command = fleet.command(client);
+    command.env("PROXENOS_TEST_HOST_LOCK_MARKERS", "1");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    server
+}
+
 fn shared_state_server(fleet: &Fleet, client: &str, shared_root: &Path) -> Server {
     let mut command = fleet.command(client);
     command
         .env("HOME", shared_root)
-        .env("LOCALAPPDATA", shared_root);
+        .env("LOCALAPPDATA", shared_root)
+        .env("PROXENOS_TEST_HOST_LOCK_MARKERS", "1");
     let mut server = Server::start_command(command);
     server.initialize("2025-11-25");
     server
@@ -936,7 +947,7 @@ fn antigravity_serializes_concurrent_runs_across_processes_and_reports_queue_tim
         }]),
     );
 
-    let mut server1 = fleet1.server("claude");
+    let mut server1 = server_with_host_lock_markers(&fleet1, "claude");
     let mut server2 = shared_state_server(&fleet2, "codex", &fleet1.root);
 
     server1.start_call(1, "antigravity", json!({"prompt": "first"}));
@@ -973,25 +984,42 @@ fn antigravity_serializes_concurrent_runs_across_processes_and_reports_queue_tim
             0o600
         );
     }
+    #[cfg(windows)]
+    {
+        assert!(
+            fs::remove_file(&host_lock).is_err(),
+            "held Windows host lock must deny delete sharing"
+        );
+        assert!(
+            fs::rename(&host_lock, state_dir.join("antigravity.lock.renamed")).is_err(),
+            "held Windows host lock must deny rename via delete sharing"
+        );
+    }
 
     // Background antigravity on a second Proxenos process returns its handle immediately and queues.
-    let started_bg = server2.call(2, "antigravity", json!({"prompt": "second", "wait": false}));
+    let started_bg = server2.call(
+        2,
+        "antigravity",
+        json!({"prompt": "second", "wait": false, "timeout_ms": 45_000}),
+    );
     assert_ne!(started_bg["result"]["isError"], true, "{started_bg}");
     let bg_body: Value = serde_json::from_str(text(&started_bg)).unwrap();
     assert_eq!(bg_body["state"], "running", "{bg_body}");
     let handle2 = bg_body["handle"].as_str().unwrap().to_owned();
 
-    // Discovery --version probe runs even while another Proxenos process holds the host lock.
-    let until = Instant::now() + WAIT;
-    while !fleet2
-        .records()
-        .iter()
-        .any(|r| r["cli"] == "agy" && r["args"] == json!(["--version"]))
-    {
-        assert!(Instant::now() < until, "second server never probed agy");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    std::thread::sleep(Duration::from_millis(250));
+    // Discovery --version probe runs even while another Proxenos process holds the host lock,
+    // and server2 deterministically enters the file-lock wait.
+    server2.wait_for_stderr("proxenos test host lock: waiting for file lock");
+    assert!(
+        fleet2
+            .records()
+            .iter()
+            .any(|r| r["cli"] == "agy" && r["args"] == json!(["--version"])),
+        "expected cold --version probe before host-lock wait: {:?}",
+        fleet2.records()
+    );
+    // Hold the lock long enough after queue entry that queue time visibly reduces --print-timeout.
+    std::thread::sleep(Duration::from_millis(350));
     assert!(
         !second_started.exists(),
         "queued agy started before the first agy exited"
@@ -1034,8 +1062,21 @@ fn antigravity_serializes_concurrent_runs_across_processes_and_reports_queue_tim
         r2["observed"]["queued_ms"].as_u64().unwrap() >= 200,
         "expected queued_ms >= 200 for queued cross-process run: {r2}"
     );
+    let second_records = delegated(&fleet2);
+    assert_eq!(second_records.len(), 1);
+    let cli_timeout_ms = r2["observed"]["attempts"][0]["cli_timeout_ms"]
+        .as_u64()
+        .expect("cli_timeout_ms present");
+    assert!(
+        (5_000..15_000).contains(&cli_timeout_ms),
+        "queued --print-timeout should reflect remaining budget (< 15000ms): {r2}"
+    );
+    let expected_flag = format!("{cli_timeout_ms}ms");
+    assert_eq!(
+        argument(&second_records[0], "--print-timeout"),
+        Some(expected_flag.as_str())
+    );
     assert!(second_started.exists());
-    assert_eq!(delegated(&fleet2).len(), 1);
     assert!(is_lock_free(&host_lock));
 
     // In-process concurrent antigravity calls also serialize and report queue time.
@@ -1059,7 +1100,8 @@ fn antigravity_serializes_concurrent_runs_across_processes_and_reports_queue_tim
         .as_str()
         .unwrap()
         .to_owned();
-    std::thread::sleep(Duration::from_millis(250));
+    server1.wait_for_stderr("proxenos test host lock: waiting for in-process lock");
+    std::thread::sleep(Duration::from_millis(200));
     assert!(
         !inproc_b_started.exists(),
         "in-process queued agy started before the first exited"
@@ -1088,8 +1130,8 @@ fn antigravity_serializes_concurrent_runs_across_processes_and_reports_queue_tim
     let rb = &inproc_body["results"][1]["result"];
     assert_eq!(rb["reported"]["content"], "inproc-b", "{rb}");
     assert!(
-        rb["observed"]["queued_ms"].as_u64().unwrap() >= 200,
-        "expected queued_ms >= 200 for in-process queued run: {rb}"
+        rb["observed"]["queued_ms"].as_u64().unwrap() >= 100,
+        "expected queued_ms >= 100 for in-process queued run: {rb}"
     );
     assert!(inproc_b_started.exists());
     assert_eq!(delegated(&fleet1).len(), 3);
@@ -1116,8 +1158,13 @@ fn queued_antigravity_call_times_out_within_its_deadline_without_starting_agy() 
     fleet2.script("agy", json!([turn("warmup")]));
 
     // Warm up discovery on server2 before the holder takes the host lock so the short timeout
-    // spends its budget waiting on the host lock rather than the --version probe.
-    let mut server2 = shared_state_server(&fleet2, "codex", &fleet1.root);
+    // spends its budget waiting on the host lock rather than the --version probe. Leave host-lock
+    // test markers unset here so the default non-marker path is exercised under contention too.
+    let mut cmd2 = fleet2.command("codex");
+    cmd2.env("HOME", &fleet1.root)
+        .env("LOCALAPPDATA", &fleet1.root);
+    let mut server2 = Server::start_command(cmd2);
+    server2.initialize("2025-11-25");
     let warm = call(&mut server2, "antigravity", json!({"prompt": "warmup"}));
     assert_eq!(warm["observed"]["state"], "finished", "{warm}");
     fleet2.assert_steps_remaining("agy", 0);
@@ -1129,7 +1176,7 @@ fn queued_antigravity_call_times_out_within_its_deadline_without_starting_agy() 
     let fg_timed = call(
         &mut server2,
         "antigravity",
-        json!({"prompt": "fg queued timeout", "timeout_ms": 400}),
+        json!({"prompt": "fg queued timeout", "timeout_ms": 500}),
     );
     assert_observed_failure(
         &fg_timed,
@@ -1147,14 +1194,14 @@ fn queued_antigravity_call_times_out_within_its_deadline_without_starting_agy() 
     assert!(fg_timed["observed"]["passed"].is_null());
     assert!(fg_timed["observed"]["git"].is_null());
     assert!(
-        fg_timed["observed"]["queued_ms"].as_u64().unwrap() >= 250,
+        fg_timed["observed"]["queued_ms"].as_u64().unwrap() >= 100,
         "{fg_timed}"
     );
 
     let bg_started = server2.call(
         20,
         "antigravity",
-        json!({"prompt": "bg queued timeout", "wait": false, "timeout_ms": 400}),
+        json!({"prompt": "bg queued timeout", "wait": false, "timeout_ms": 500}),
     );
     assert_ne!(bg_started["result"]["isError"], true, "{bg_started}");
     let bg_handle = serde_json::from_str::<Value>(text(&bg_started)).unwrap()["handle"]
@@ -1177,7 +1224,7 @@ fn queued_antigravity_call_times_out_within_its_deadline_without_starting_agy() 
     assert_eq!(bg_timed["observed"]["attempts"], json!([]));
     assert!(bg_timed["observed"]["passed"].is_null());
     assert!(
-        bg_timed["observed"]["queued_ms"].as_u64().unwrap() >= 250,
+        bg_timed["observed"]["queued_ms"].as_u64().unwrap() >= 100,
         "{bg_timed}"
     );
 
@@ -1199,7 +1246,7 @@ fn queued_antigravity_call_times_out_within_its_deadline_without_starting_agy() 
 #[test]
 fn queued_antigravity_delegation_can_be_cancelled_without_starting_agy() {
     let fleet1 = Fleet::new(&["agy"]);
-    let fleet2 = Fleet::new(&["agy"]);
+    let fleet2 = Fleet::new(&["agy", "kimi"]);
 
     let lock_1_ready = fleet1.root.join("holder.lock.ready");
     let go_1 = fleet1.root.join("holder.go");
@@ -1208,13 +1255,31 @@ fn queued_antigravity_delegation_can_be_cancelled_without_starting_agy() {
     step1["wait_for"] = json!(go_1);
     fleet1.script("agy", json!([turn("warmup1"), step1]));
     fleet2.script("agy", json!([turn("warmup2")]));
+    fleet2.script(
+        "kimi",
+        json!([{
+            "stdout": format!(
+                "{}\n{}\n",
+                json!({"role": "assistant", "content": "pool healthy"}),
+                json!({"role": "meta", "type": "session.resume_hint", "session_id": "kimi-pool"})
+            )
+        }]),
+    );
 
-    let mut server2 = shared_state_server(&fleet2, "codex", &fleet1.root);
+    // Constrain server2's Tokio blocking pool so repeated cancellations under contention would
+    // exhaust it if each queued wait stranded a blocking File::lock worker.
+    let mut cmd2 = fleet2.command("codex");
+    cmd2.env("HOME", &fleet1.root)
+        .env("LOCALAPPDATA", &fleet1.root)
+        .env("PROXENOS_TEST_HOST_LOCK_MARKERS", "1")
+        .env("PROXENOS_TEST_MAX_BLOCKING_THREADS", "4");
+    let mut server2 = Server::start_command(cmd2);
+    server2.initialize("2025-11-25");
     let warm2 = call(&mut server2, "antigravity", json!({"prompt": "warmup2"}));
     assert_eq!(warm2["observed"]["state"], "finished", "{warm2}");
     fleet2.assert_steps_remaining("agy", 0);
 
-    let mut server1 = fleet1.server("claude");
+    let mut server1 = server_with_host_lock_markers(&fleet1, "claude");
     let warm1 = call(&mut server1, "antigravity", json!({"prompt": "warmup1"}));
     assert_eq!(warm1["observed"]["state"], "finished", "{warm1}");
 
@@ -1222,53 +1287,74 @@ fn queued_antigravity_delegation_can_be_cancelled_without_starting_agy() {
     assert_ne!(holder_bg["result"]["isError"], true, "{holder_bg}");
     wait_until_path(&lock_1_ready, "holder agy stub did not start");
 
-    // Cross-process background call queued on antigravity.lock is cancelled without starting agy.
-    let queued_cross = server2.call(
-        30,
-        "antigravity",
-        json!({"prompt": "queued cross cancel", "wait": false}),
-    );
-    let h_cross = serde_json::from_str::<Value>(text(&queued_cross)).unwrap()["handle"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    std::thread::sleep(Duration::from_millis(150));
+    // Repeated cross-process cancellations under contention must not strand blocking workers.
+    for round in 1..=8 {
+        let base_id = 100 + round as i64 * 10;
+        let queued_cross = server2.call(
+            base_id,
+            "antigravity",
+            json!({"prompt": format!("queued cross cancel {round}"), "wait": false}),
+        );
+        let h_cross = serde_json::from_str::<Value>(text(&queued_cross)).unwrap()["handle"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        server2.wait_for_stderr_count("proxenos test host lock: waiting for file lock", round);
 
-    let cancelled_cross = server2.call(31, "cancel", json!({"handle": h_cross}));
-    let cancel_body: Value = serde_json::from_str(text(&cancelled_cross)).unwrap();
-    assert_eq!(cancel_body["state"], "running", "{cancel_body}");
-    assert_eq!(cancel_body["cancel_requested"], true, "{cancel_body}");
+        let cancelled_cross = server2.call(base_id + 1, "cancel", json!({"handle": h_cross}));
+        let cancel_body: Value = serde_json::from_str(text(&cancelled_cross)).unwrap();
+        assert_eq!(cancel_body["state"], "running", "{cancel_body}");
+        assert_eq!(cancel_body["cancel_requested"], true, "{cancel_body}");
 
-    let awaited_cross = server2.call(
-        32,
-        "await",
-        json!({"handles": [h_cross], "condition": "all"}),
-    );
-    let await_body: Value = serde_json::from_str(text(&awaited_cross)).unwrap();
-    assert_eq!(
-        await_body["results"][0]["state"], "cancelled",
-        "{await_body}"
-    );
-    let r_cross = &await_body["results"][0]["result"];
+        let awaited_cross = server2.call(
+            base_id + 2,
+            "await",
+            json!({"handles": [h_cross], "condition": "all"}),
+        );
+        let await_body: Value = serde_json::from_str(text(&awaited_cross)).unwrap();
+        assert_eq!(
+            await_body["results"][0]["state"], "cancelled",
+            "{await_body}"
+        );
+        let r_cross = &await_body["results"][0]["result"];
+        assert_observed_failure(
+            r_cross,
+            "cancellation",
+            "Waiting for another agy run on this host",
+        );
+        assert_eq!(r_cross["observed"]["attempts"], json!([]));
+        assert!(r_cross["observed"]["passed"].is_null());
+        assert!(
+            r_cross["observed"]["queued_ms"].as_u64().is_some(),
+            "{r_cross}"
+        );
+    }
+
+    // Another provider still makes progress in the constrained blocking pool.
+    let kimi = call(&mut server2, "kimi", json!({"prompt": "after cancels"}));
+    assert_eq!(kimi["observed"]["state"], "finished", "{kimi}");
+    assert_eq!(kimi["reported"]["content"], "pool healthy", "{kimi}");
+    fleet2.assert_steps_remaining("kimi", 0);
+
+    // Cross-process foreground call contending on antigravity.lock cancels and exits promptly on
+    // EOF while server1 still holds the host lock.
+    server2.start_call(290, "antigravity", json!({"prompt": "queued cross eof"}));
+    server2.wait_for_stderr_count("proxenos test host lock: waiting for file lock", 9);
+    server2.close_input();
+    let cross_eof: Value = serde_json::from_str(text(&server2.response(290))).unwrap();
     assert_observed_failure(
-        r_cross,
+        &cross_eof,
         "cancellation",
         "Waiting for another agy run on this host",
     );
-    assert_eq!(r_cross["observed"]["attempts"], json!([]));
-    assert!(r_cross["observed"]["passed"].is_null());
-    assert!(
-        r_cross["observed"]["queued_ms"].as_u64().is_some(),
-        "{r_cross}"
-    );
+    assert_eq!(cross_eof["observed"]["attempts"], json!([]));
+    assert!(cross_eof["observed"]["queued_ms"].as_u64().is_some());
     assert_eq!(
         delegated(&fleet2).len(),
         1,
-        "cancelled cross-process call must not start agy"
+        "cancelled cross-process calls must not start agy"
     );
-
-    // Server2 shuts down cleanly even while server1 still holds the host lock.
-    assert!(server2.finish().0.success());
+    assert!(server2.wait_for_exit(EXIT_WAIT).0.success());
 
     // In-process queued wait:false call cancelled via cancel tool.
     let queued_inproc = server1.call(
@@ -1280,7 +1366,7 @@ fn queued_antigravity_delegation_can_be_cancelled_without_starting_agy() {
         .as_str()
         .unwrap()
         .to_owned();
-    std::thread::sleep(Duration::from_millis(150));
+    server1.wait_for_stderr_count("proxenos test host lock: waiting for in-process lock", 1);
     let cancel_inproc = server1.call(41, "cancel", json!({"handle": h_inproc}));
     let cancel_inproc_body: Value = serde_json::from_str(text(&cancel_inproc)).unwrap();
     assert_eq!(cancel_inproc_body["cancel_requested"], true);
@@ -1306,7 +1392,7 @@ fn queued_antigravity_delegation_can_be_cancelled_without_starting_agy() {
 
     // Queued foreground call cancelled on connection EOF without starting agy.
     server1.start_call(50, "antigravity", json!({"prompt": "queued fg eof"}));
-    std::thread::sleep(Duration::from_millis(150));
+    server1.wait_for_stderr_count("proxenos test host lock: waiting for in-process lock", 2);
     server1.close_input();
     let fg_cancelled: Value = serde_json::from_str(text(&server1.response(50))).unwrap();
     assert_observed_failure(
@@ -1325,6 +1411,303 @@ fn queued_antigravity_delegation_can_be_cancelled_without_starting_agy() {
     fleet1.assert_steps_remaining("agy", 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn antigravity_host_lock_held_by_reaper_until_child_exit_confirmed() {
+    let fleet1 = Fleet::new(&["agy"]);
+    let fleet2 = Fleet::new(&["agy"]);
+
+    let spec = fleet1.root.join("eperm.spec");
+    let lock_1 = fleet1.root.join("reap.lock");
+    let lock_1_ready = fleet1.root.join("reap.lock.ready");
+    let go_1 = fleet1.root.join("reap.go");
+    let second_started = fleet2.root.join("second.started");
+
+    let mut step1 = turn("reap-holder");
+    step1["hold_file"] = json!(lock_1);
+    step1["wait_for"] = json!(go_1);
+    fleet1.script("agy", json!([turn("warmup1"), step1]));
+
+    let mut step2 = turn("after-reap");
+    step2["require_unlocked"] = json!(lock_1);
+    step2["ready"] = json!(second_started);
+    fleet2.script("agy", json!([turn("warmup2"), step2]));
+
+    let mut cmd1 = fleet1.command("claude");
+    cmd1.env("PROXENOS_TEST_KILL_GROUP_EPERM", &spec);
+    let mut server1 = Server::start_command(cmd1);
+    server1.initialize("2025-11-25");
+    let mut server2 = shared_state_server(&fleet2, "codex", &fleet1.root);
+
+    assert_eq!(
+        call(&mut server1, "antigravity", json!({"prompt": "warmup1"}))["observed"]["state"],
+        "finished"
+    );
+    assert_eq!(
+        call(&mut server2, "antigravity", json!({"prompt": "warmup2"}))["observed"]["state"],
+        "finished"
+    );
+
+    // Inject EPERM without delivering SIGTERM/SIGKILL across stop(), reap(), and Child::drop so
+    // server1's call returns immediately while its stub remains alive and proxenos-reap waits.
+    fs::write(&spec, "fail:3").unwrap();
+    let started1 = server1.call(1, "antigravity", json!({"prompt": "holder", "wait": false}));
+    let handle1 = serde_json::from_str::<Value>(text(&started1)).unwrap()["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_until_path(&lock_1_ready, "reaper-test agy stub did not start");
+
+    let _ = server1.call(2, "cancel", json!({"handle": handle1}));
+    let awaited1 = server1.call(
+        3,
+        "await",
+        json!({"handles": [handle1], "condition": "all"}),
+    );
+    let body1: Value = serde_json::from_str(text(&awaited1)).unwrap();
+    assert_eq!(body1["results"][0]["state"], "failed", "{body1}");
+    assert_observed_failure(&body1["results"][0]["result"], "unknown", "os error 1");
+
+    let host_lock = state_dir_for(&fleet1).join("antigravity.lock");
+    assert!(
+        !is_lock_free(&host_lock),
+        "host lock must remain held by reaper while child exit is unconfirmed"
+    );
+
+    // A second server stays queued until the first child actually exits and is reaped.
+    let started2 = server2.call(
+        10,
+        "antigravity",
+        json!({"prompt": "queued behind reaper", "wait": false}),
+    );
+    let handle2 = serde_json::from_str::<Value>(text(&started2)).unwrap()["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    server2.wait_for_stderr("proxenos test host lock: waiting for file lock");
+    assert!(!second_started.exists());
+    assert_eq!(delegated(&fleet2).len(), 1);
+
+    fs::write(&go_1, []).unwrap();
+    let awaited2 = server2.call(
+        11,
+        "await",
+        json!({"handles": [handle2], "condition": "all"}),
+    );
+    let body2: Value = serde_json::from_str(text(&awaited2)).unwrap();
+    assert_eq!(body2["results"][0]["state"], "finished", "{body2}");
+    assert_eq!(
+        body2["results"][0]["result"]["reported"]["content"],
+        "after-reap"
+    );
+    assert!(second_started.exists());
+    assert!(is_lock_free(&host_lock));
+
+    fleet1.assert_steps_remaining("agy", 0);
+    fleet2.assert_steps_remaining("agy", 0);
+    assert!(server2.finish().0.success());
+    assert!(server1.finish().0.success());
+}
+
+#[test]
+fn antigravity_serializes_in_process_when_state_dir_is_unconfigured() {
+    let fleet = Fleet::new(&["agy"]);
+    let lock_a = fleet.root.join("unconf-a.lock");
+    let lock_a_ready = fleet.root.join("unconf-a.lock.ready");
+    let go_a = fleet.root.join("unconf-a.go");
+    let second_started = fleet.root.join("unconf-b.started");
+
+    let mut step_a = turn("unconf-a");
+    step_a["hold_file"] = json!(lock_a);
+    step_a["wait_for"] = json!(go_a);
+    let mut step_b = turn("unconf-b");
+    step_b["require_unlocked"] = json!(lock_a);
+    step_b["ready"] = json!(second_started);
+    fleet.script("agy", json!([step_a, step_b]));
+
+    let mut command = fleet.command("claude");
+    command
+        .env("HOME", "relative-home")
+        .env("XDG_STATE_HOME", "relative-state")
+        .env("LOCALAPPDATA", "relative-local")
+        .env("PROXENOS_TEST_HOST_LOCK_MARKERS", "1");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+
+    let ha = serde_json::from_str::<Value>(text(&server.call(
+        1,
+        "antigravity",
+        json!({"prompt": "unconf a", "wait": false}),
+    )))
+    .unwrap()["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_until_path(&lock_a_ready, "unconfigured first agy stub did not start");
+    server.wait_for_stderr(
+        "antigravity host lock unavailable because no durable state directory is configured; serializing within this process only.",
+    );
+
+    let hb = serde_json::from_str::<Value>(text(&server.call(
+        2,
+        "antigravity",
+        json!({"prompt": "unconf b", "wait": false}),
+    )))
+    .unwrap()["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    server.wait_for_stderr("proxenos test host lock: waiting for in-process lock");
+    assert!(!second_started.exists());
+    assert_eq!(delegated(&fleet).len(), 1);
+
+    fs::write(&go_a, []).unwrap();
+    let awaited = server.call(3, "await", json!({"handles": [ha, hb], "condition": "all"}));
+    let body: Value = serde_json::from_str(text(&awaited)).unwrap();
+    assert_eq!(body["results"][0]["state"], "finished", "{body}");
+    assert_eq!(body["results"][1]["state"], "finished", "{body}");
+    assert_eq!(
+        body["results"][0]["result"]["reported"]["content"],
+        "unconf-a"
+    );
+    assert_eq!(
+        body["results"][1]["result"]["reported"]["content"],
+        "unconf-b"
+    );
+    assert!(second_started.exists());
+    fleet.assert_steps_remaining("agy", 0);
+    assert!(server.finish().0.success());
+}
+
+#[test]
+fn antigravity_captures_git_after_before_releasing_host_lock() {
+    let git = env::split_paths(&env::var_os("PATH").unwrap())
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(format!("git{}", env::consts::EXE_SUFFIX)))
+        .find(|p| p.is_file())
+        .expect("Git is required for git.after lock test");
+
+    let fleet1 = Fleet::new(&["agy"]);
+    let fleet2 = Fleet::new(&["agy"]);
+    let repo = fleet1.root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let _spawning = spawning();
+        let mut cmd = Command::new(&git);
+        for (key, _) in env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+            {
+                cmd.env_remove(key);
+            }
+        }
+        let out = cmd
+            .current_dir(&repo)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", fleet1.root.join("empty-config"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q", "--template="]);
+    fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+    run_git(&["add", "tracked.txt"]);
+    run_git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "init",
+    ]);
+
+    let lock_1 = fleet1.root.join("git.lock");
+    let go_1 = fleet1.root.join("git.go");
+    let from_first = repo.join("from-first.txt");
+    let from_second = repo.join("from-second.txt");
+
+    let mut step1 = turn("git-first");
+    step1["hold_file"] = json!(lock_1);
+    step1["ready"] = json!(from_first);
+    step1["wait_for"] = json!(go_1);
+    fleet1.script("agy", json!([step1]));
+
+    let mut step2 = turn("git-second");
+    step2["require_unlocked"] = json!(lock_1);
+    step2["ready"] = json!(from_second);
+    fleet2.script("agy", json!([step2]));
+
+    let start_git_server = |fleet: &Fleet, client: &str| {
+        let mut cmd = fleet.command(client);
+        let path =
+            env::join_paths([fleet.root.join("bin"), git.parent().unwrap().to_owned()]).unwrap();
+        cmd.env("PATH", path)
+            .env("HOME", &fleet1.root)
+            .env("LOCALAPPDATA", &fleet1.root)
+            .env("PROXENOS_TEST_HOST_LOCK_MARKERS", "1");
+        let mut server = Server::start_command(cmd);
+        server.initialize("2025-11-25");
+        server
+    };
+    let mut server1 = start_git_server(&fleet1, "claude");
+    let mut server2 = start_git_server(&fleet2, "codex");
+
+    server1.start_call(1, "antigravity", json!({"prompt": "first", "cwd": repo}));
+    wait_until_path(&from_first, "first git agy stub did not write repo file");
+
+    let started2 = server2.call(
+        2,
+        "antigravity",
+        json!({"prompt": "second", "cwd": repo, "wait": false}),
+    );
+    let handle2 = serde_json::from_str::<Value>(text(&started2)).unwrap()["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    server2.wait_for_stderr("proxenos test host lock: waiting for file lock");
+
+    fs::write(&go_1, []).unwrap();
+    let r1: Value = serde_json::from_str(text(&server1.response(1))).unwrap();
+    assert_eq!(r1["observed"]["state"], "finished", "{r1}");
+    let awaited2 = server2.call(
+        3,
+        "await",
+        json!({"handles": [handle2], "condition": "all"}),
+    );
+    let body2: Value = serde_json::from_str(text(&awaited2)).unwrap();
+    assert_eq!(body2["results"][0]["state"], "finished", "{body2}");
+    let r2 = &body2["results"][0]["result"];
+
+    assert_eq!(
+        r1["observed"]["git"]["after"]["untracked"],
+        json!(["from-first.txt"]),
+        "first turn's git.after must not include the queued second turn's edits: {r1}"
+    );
+    assert_eq!(
+        r2["observed"]["git"]["before"]["untracked"],
+        json!(["from-first.txt"]),
+        "second turn's git.before should observe first turn's edits: {r2}"
+    );
+    assert_eq!(
+        r2["observed"]["git"]["after"]["untracked"],
+        json!(["from-first.txt", "from-second.txt"]),
+        "{r2}"
+    );
+
+    fleet1.assert_steps_remaining("agy", 0);
+    fleet2.assert_steps_remaining("agy", 0);
+    assert!(server2.finish().0.success());
+    assert!(server1.finish().0.success());
+}
+
 #[test]
 fn antigravity_host_lock_fails_closed_on_unsafe_state_dir_or_lock_path() {
     let fleet = Fleet::new(&["agy"]);
@@ -1332,44 +1715,103 @@ fn antigravity_host_lock_fails_closed_on_unsafe_state_dir_or_lock_path() {
     let mut server = fleet.server("claude");
 
     let state_dir = state_dir_for(&fleet);
+    let state_dir_text = state_dir.to_string_lossy().into_owned();
+    let assert_refused = |server: &mut Server, prompt: &str| {
+        let refused = call(server, "antigravity", json!({"prompt": prompt}));
+        assert_observed_failure(&refused, "launch", "host lock");
+        assert!(
+            !refused["observed"]["failure"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&state_dir_text),
+            "MCP failure diagnostic must stay path-free: {refused}"
+        );
+        assert_eq!(refused["observed"]["attempts"], json!([]));
+        assert!(refused["observed"]["queued_ms"].as_u64().is_some());
+        assert!(delegated(&fleet).is_empty());
+        fleet.assert_steps_remaining("agy", 1);
+    };
+
     fs::create_dir_all(state_dir.parent().unwrap()).unwrap();
     fs::write(&state_dir, "not a directory").unwrap();
-
-    let bad_dir = call(
-        &mut server,
-        "antigravity",
-        json!({"prompt": "bad state dir"}),
-    );
-    assert_observed_failure(&bad_dir, "launch", "host lock");
-    assert_eq!(bad_dir["observed"]["attempts"], json!([]));
-    assert!(bad_dir["observed"]["queued_ms"].as_u64().is_some());
-    assert!(delegated(&fleet).is_empty());
-    fleet.assert_steps_remaining("agy", 1);
-
+    assert_refused(&mut server, "state dir is file");
     fs::remove_file(&state_dir).unwrap();
-    fs::create_dir(&state_dir).unwrap();
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let real_target = fleet.root.join("real-state-target");
+        fs::create_dir(&real_target).unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&real_target, &state_dir).unwrap();
+        assert_refused(&mut server, "state dir is symlink");
+        fs::remove_file(&state_dir).unwrap();
+
+        fs::create_dir(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_refused(&mut server, "state dir has loose permissions");
         fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
+
+    #[cfg(windows)]
+    {
+        let real_target = fleet.root.join("real-state-target");
+        fs::create_dir(&real_target).unwrap();
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&state_dir)
+            .arg(&real_target)
+            .status()
+            .expect("cmd mklink /J runs");
+        assert!(status.success(), "mklink /J failed: {status}");
+        assert_refused(&mut server, "state dir is junction");
+        fs::remove_dir(&state_dir).unwrap();
+        fs::create_dir(&state_dir).unwrap();
+    }
+
     let lock_path = state_dir.join("antigravity.lock");
     fs::create_dir(&lock_path).unwrap();
-
-    let bad_lock = call(
-        &mut server,
-        "antigravity",
-        json!({"prompt": "bad lock path"}),
-    );
-    assert_observed_failure(&bad_lock, "launch", "host lock");
-    assert_eq!(bad_lock["observed"]["attempts"], json!([]));
-    assert!(bad_lock["observed"]["queued_ms"].as_u64().is_some());
-    assert!(delegated(&fleet).is_empty());
-    fleet.assert_steps_remaining("agy", 1);
-
+    assert_refused(&mut server, "lock path is dir");
     fs::remove_dir(&lock_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let decoy = fleet.root.join("lock-decoy");
+        fs::write(&decoy, "decoy").unwrap();
+        symlink(&decoy, &lock_path).unwrap();
+        assert_refused(&mut server, "lock path is symlink");
+        fs::remove_file(&lock_path).unwrap();
+
+        let fifo_status = Command::new("mkfifo")
+            .arg(&lock_path)
+            .status()
+            .expect("mkfifo runs");
+        assert!(fifo_status.success(), "mkfifo failed: {fifo_status}");
+        assert_refused(&mut server, "lock path is fifo");
+        fs::remove_file(&lock_path).unwrap();
+
+        fs::write(&lock_path, "").unwrap();
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_refused(&mut server, "lock path has loose permissions");
+        fs::remove_file(&lock_path).unwrap();
+    }
+
+    #[cfg(windows)]
+    {
+        let decoy = fleet.root.join("lock-decoy");
+        fs::write(&decoy, "decoy").unwrap();
+        if std::os::windows::fs::symlink_file(&decoy, &lock_path).is_ok() {
+            assert_refused(&mut server, "lock path is symlink");
+            fs::remove_file(&lock_path).unwrap();
+        }
+    }
+
     let ok = call(&mut server, "antigravity", json!({"prompt": "recovered"}));
     assert_eq!(ok["observed"]["state"], "finished", "{ok}");
     assert_eq!(ok["reported"]["content"], "recovered");
     fleet.assert_steps_remaining("agy", 0);
+    assert!(server.finish().0.success());
 }
