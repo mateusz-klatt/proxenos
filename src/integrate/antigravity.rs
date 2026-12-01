@@ -277,26 +277,25 @@ fn ensure_config_unchanged(
 }
 
 #[cfg(feature = "test-tools")]
-fn apply_test_concurrent_edit(env_var: &str, target: &Path) -> Result<(), IntegrateError> {
+fn apply_test_concurrent_edit(env_var: &str, target: &Path) {
     let Some(action) = std::env::var_os(env_var) else {
-        return Ok(());
+        return;
     };
     let action = action.to_string_lossy();
     if action == "DELETE" {
-        remove_if_exists(target)?;
+        remove_if_exists(target).expect("remove concurrent edit target");
     } else if let Some(pair) = action.strip_prefix("SWAP:") {
         let (link_path, replacement) = pair
             .split_once('|')
             .expect("SWAP test action uses <link>|<replacement>");
         let parked = format!("{link_path}.parked");
-        std::fs::rename(link_path, &parked).map_err(io_err(link_path))?;
-        std::fs::rename(replacement, link_path).map_err(io_err(replacement))?;
+        std::fs::rename(link_path, &parked).expect("park concurrent symlink");
+        std::fs::rename(replacement, link_path).expect("swap concurrent symlink");
     } else {
         let parent = target.parent().expect("settings target has a parent");
-        std::fs::create_dir_all(parent).map_err(io_err(parent))?;
-        std::fs::write(target, action.as_bytes()).map_err(io_err(target))?;
+        std::fs::create_dir_all(parent).expect("create concurrent edit parent");
+        std::fs::write(target, action.as_bytes()).expect("write concurrent edit");
     }
-    Ok(())
 }
 
 fn rollback_pending_install(
@@ -647,7 +646,7 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
             apply_test_concurrent_edit(
                 "PROXENOS_TEST_ANTIGRAVITY_CONCURRENT_EDIT",
                 &ctx.resolved.target,
-            )?;
+            );
             ensure_config_unchanged(
                 config_path,
                 &ctx.path,
@@ -661,7 +660,7 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
             apply_test_concurrent_edit(
                 "PROXENOS_TEST_ANTIGRAVITY_CLI_CONCURRENT_EDIT",
                 &cli_resolved.target,
-            )?;
+            );
             ensure_config_unchanged(
                 cli_settings_path,
                 &cli_path,
@@ -877,7 +876,7 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
         apply_test_concurrent_edit(
             "PROXENOS_TEST_ANTIGRAVITY_CONCURRENT_EDIT",
             &plan.resolved.target,
-        )?;
+        );
         ensure_config_unchanged(
             config_path,
             &plan.path,
@@ -891,7 +890,7 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
         apply_test_concurrent_edit(
             "PROXENOS_TEST_ANTIGRAVITY_CLI_CONCURRENT_EDIT",
             &plan.resolved.target,
-        )?;
+        );
         ensure_config_unchanged(
             cli_settings_path,
             &plan.path,

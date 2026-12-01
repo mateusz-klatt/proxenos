@@ -1235,7 +1235,7 @@ pub fn integrate_claude_code() -> Result<String, IntegrateError> {
     let plugin_meta_dir = plugin_dir.join(".claude-plugin");
 
     let bfile = backup_path(&state_dir);
-    let bfile_exists = bfile.exists();
+    let bfile_exists = symlink_metadata_optional(&bfile)?.is_some();
     let need_backup = !bfile_exists
         && existing
             .as_ref()
@@ -1253,9 +1253,13 @@ pub fn integrate_claude_code() -> Result<String, IntegrateError> {
                 .expect("backup requires existing settings"),
         ))
     } else if bfile_exists {
-        existing
-            .as_ref()
-            .and_then(|record| record.backup_sha256.clone())
+        match &existing {
+            Some(record) => record.backup_sha256.clone(),
+            None => {
+                let (bytes, _) = read_regular_file(&bfile, None, true)?;
+                Some(sha256_hex(&bytes))
+            }
+        }
     } else {
         None
     };
