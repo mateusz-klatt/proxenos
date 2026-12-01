@@ -56,6 +56,21 @@ impl Repository {
         );
         String::from_utf8(out.stdout).unwrap()
     }
+    fn commit_file(&self, name: &str, content: &str) -> String {
+        fs::write(self.repo.join(name), content).unwrap();
+        self.git(&["add", name]);
+        self.git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "Initial",
+        ]);
+        self.git(&["rev-parse", "HEAD"])
+    }
     fn server(&self, temp_dir: &Path) -> Server {
         let mut command = self.fleet.command("codex");
         // Only the provider stand-ins precede git; codex is hidden from its own client.
@@ -77,19 +92,7 @@ impl Repository {
 #[test]
 fn git_records_commit_and_paths_before_and_after_a_provider_timeout() {
     let repo = Repository::new();
-    fs::write(repo.repo.join("tracked file"), "first").unwrap();
-    repo.git(&["add", "tracked file"]);
-    repo.git(&[
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=test@example.invalid",
-        "commit",
-        "--no-gpg-sign",
-        "-qm",
-        "Initial",
-    ]);
-    let oid = repo.git(&["rev-parse", "HEAD"]);
+    let oid = repo.commit_file("tracked file", "first");
     let subdir = repo.repo.join("nested");
     fs::create_dir(&subdir).unwrap();
     fs::write(subdir.join("new file"), "temporary").unwrap();
@@ -211,7 +214,7 @@ fn unavailable_scratch_space_omits_git_observations_and_prevents_dispatch() {
 #[test]
 fn git_omits_an_unsupported_object_format_without_affecting_the_call() {
     let fleet = Fleet::new(&["git", "agy"]);
-    let metadata = "worktree\nobjects\nindex\nunsupported-hash\n";
+    let metadata = "worktree\nobjects\nindex\nexclude\nunsupported-hash\n";
     fleet.script("git", json!([{"stdout":metadata},{"stdout":metadata}]));
     fleet.script("agy", json!([turn("done")]));
     let mut server = fleet.server("codex");
@@ -291,7 +294,9 @@ fn assert_no_dispatch_or_git(result: &Value) {
 fn stalled_git_lookup_can_be_cancelled_or_timed_out_and_is_reused_after_release() {
     let mut gated = GatedServer::new(&["git", "agy"]);
     let root = gated.fleet.root.display();
-    let metadata = json!({"stdout": format!("{root}\nobjects\nindex\nsha1\n")});
+    let missing_exclude = gated.fleet.root.join("missing-exclude");
+    let metadata =
+        json!({"stdout": format!("{root}\nobjects\nindex\n{}\nsha1\n", missing_exclude.display())});
     let status = json!({"stdout": "?? recovered.txt\u{0}"});
     let git_steps = json!([metadata, status, metadata, status]);
     let agy_steps = json!([turn("without Git"), turn("with Git")]);
@@ -428,4 +433,192 @@ fn stalled_git_lookup_holds_shutdown_until_watchdog_after_call_times_out() {
     );
     assert_eq!(stderr.matches(GATE_WAIT).count(), 1);
     assert_only_version_probe(&gated.fleet);
+}
+
+fn wait_for_file(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn run_turn_with_mid_turn_edit(repo: &Repository, cwd: &Path, on_ready: impl FnOnce()) -> Value {
+    let ready = repo.fleet.root.join("agy.ready");
+    let release = repo.fleet.root.join("agy.release");
+    let mut step = turn("done");
+    step["ready"] = json!(ready);
+    step["wait_for"] = json!(release);
+    repo.fleet.script("agy", json!([step]));
+    let mut server = repo.server(&repo.fleet.root);
+    server.request(1, "tools/list", json!({}));
+    server.start_call(7, "antigravity", json!({"cwd": cwd, "prompt": "check"}));
+    wait_for_file(&ready);
+    on_ready();
+    fs::write(&release, []).unwrap();
+    let result: Value = serde_json::from_str(text(&server.response(7))).unwrap();
+    assert_eq!(result["observed"]["state"], "finished", "{result}");
+    assert!(result["failure"].is_null(), "{result}");
+    repo.fleet.assert_steps_remaining("agy", 0);
+    result
+}
+
+#[test]
+fn git_honours_info_exclude_and_ignore_precedence_before_and_after() {
+    let repo = Repository::new();
+    let oid = repo.commit_file("tracked.txt", "first\n");
+
+    let xdg_git = repo.fleet.root.join("config").join("git");
+    fs::create_dir_all(&xdg_git).unwrap();
+    fs::write(
+        xdg_git.join("ignore"),
+        "global-ignored.txt\nunignored-by-info.txt\n",
+    )
+    .unwrap();
+
+    let info_dir = repo.repo.join(".git").join("info");
+    fs::create_dir_all(&info_dir).unwrap();
+    let exclude_content =
+        ".local/\nunignored-by-gitignore.txt\n!unignored-by-info.txt\nignored-during-turn.txt\n";
+    fs::write(info_dir.join("exclude"), exclude_content).unwrap();
+
+    fs::write(
+        repo.repo.join(".gitignore"),
+        "!unignored-by-gitignore.txt\nignored-by-gitignore.txt\n",
+    )
+    .unwrap();
+
+    let local_dir = repo.repo.join(".local");
+    fs::create_dir(&local_dir).unwrap();
+    fs::write(local_dir.join("secret.txt"), "private\n").unwrap();
+    for name in [
+        "global-ignored.txt",
+        "unignored-by-info.txt",
+        "unignored-by-gitignore.txt",
+        "ignored-by-gitignore.txt",
+        "visible-before.txt",
+    ] {
+        fs::write(repo.repo.join(name), "content\n").unwrap();
+    }
+
+    let result = run_turn_with_mid_turn_edit(&repo, &repo.repo, || {
+        fs::write(local_dir.join("during-turn.txt"), "private\n").unwrap();
+        fs::write(repo.repo.join("ignored-during-turn.txt"), "private\n").unwrap();
+        fs::write(repo.repo.join("visible-after.txt"), "public\n").unwrap();
+    });
+
+    assert_eq!(
+        result["observed"]["git"]["before"],
+        json!({
+            "commit": oid.trim(),
+            "changed": [],
+            "untracked": [
+                ".gitignore",
+                "unignored-by-gitignore.txt",
+                "unignored-by-info.txt",
+                "visible-before.txt",
+            ],
+        }),
+        "{result}"
+    );
+    assert_eq!(
+        result["observed"]["git"]["after"],
+        json!({
+            "commit": oid.trim(),
+            "changed": [],
+            "untracked": [
+                ".gitignore",
+                "unignored-by-gitignore.txt",
+                "unignored-by-info.txt",
+                "visible-after.txt",
+                "visible-before.txt",
+            ],
+        }),
+        "{result}"
+    );
+    let info_entries: Vec<_> = fs::read_dir(&info_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(info_entries, [std::ffi::OsString::from("exclude")]);
+    assert_eq!(
+        fs::read_to_string(info_dir.join("exclude")).unwrap(),
+        exclude_content
+    );
+}
+
+#[test]
+fn git_honours_common_info_exclude_in_a_linked_worktree() {
+    let repo = Repository::new();
+    let oid = repo.commit_file("tracked.txt", "first\n");
+
+    let worktree = repo.fleet.root.join("linked-worktree");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feature",
+        worktree.to_str().unwrap(),
+    ]);
+
+    let info_dir = repo.repo.join(".git").join("info");
+    fs::create_dir_all(&info_dir).unwrap();
+    fs::write(info_dir.join("exclude"), ".local/\n").unwrap();
+
+    let local_dir = worktree.join(".local");
+    fs::create_dir(&local_dir).unwrap();
+    fs::write(local_dir.join("private.txt"), "secret\n").unwrap();
+    fs::write(worktree.join("visible-before.txt"), "public\n").unwrap();
+
+    let result = run_turn_with_mid_turn_edit(&repo, &worktree, || {
+        fs::write(local_dir.join("during-turn.txt"), "secret\n").unwrap();
+        fs::write(worktree.join("visible-after.txt"), "public\n").unwrap();
+    });
+
+    assert_eq!(
+        result["observed"]["git"]["before"],
+        json!({
+            "commit": oid.trim(),
+            "changed": [],
+            "untracked": ["visible-before.txt"],
+        }),
+        "{result}"
+    );
+    assert_eq!(
+        result["observed"]["git"]["after"],
+        json!({
+            "commit": oid.trim(),
+            "changed": [],
+            "untracked": ["visible-after.txt", "visible-before.txt"],
+        }),
+        "{result}"
+    );
+}
+
+#[test]
+fn git_omits_snapshot_when_info_exclude_is_a_directory() {
+    let repo = Repository::new();
+    repo.commit_file("tracked.txt", "first\n");
+
+    fs::create_dir_all(repo.repo.join(".git").join("info").join("exclude")).unwrap();
+    let local_dir = repo.repo.join(".local");
+    fs::create_dir(&local_dir).unwrap();
+    fs::write(local_dir.join("secret.txt"), "private\n").unwrap();
+    fs::write(repo.repo.join("visible.txt"), "public\n").unwrap();
+
+    repo.fleet.script("agy", json!([turn("done")]));
+    let mut server = repo.server(&repo.fleet.root);
+    let result = call(
+        &mut server,
+        "antigravity",
+        json!({"cwd": repo.repo, "prompt": "check"}),
+    );
+    assert_eq!(result["observed"]["state"], "finished", "{result}");
+    assert!(result["observed"]["git"].is_null(), "{result}");
+    repo.fleet.assert_steps_remaining("agy", 0);
 }

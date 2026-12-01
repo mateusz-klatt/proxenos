@@ -304,11 +304,15 @@ them behind. Unix directories use mode 0700 and answer files 0600. Windows inher
 temporary directory permissions. A caller inside another sandbox may only be able to read the
 excerpt. This is the current implementation, pending a durable retention decision.
 
-Git observations use a private configuration with the worktree, index and object database.
-This avoids executing repository-configured filters and hooks. The two samples can differ from
-the user's own status, including its configured filters, excludes and submodule changes. Paths
-are relative to the worktree root. If Git is unavailable, the directory is outside a worktree,
-or a bounded, UTF-8 listing cannot be obtained, that sample is absent. The server searches
+Git observations use a private configuration with the worktree, index, object database, and,
+when present, a copy of the repository's `info/exclude` (resolved through `--git-path`, so
+from the common directory in a linked worktree). This avoids executing repository-configured
+filters and hooks while honouring worktree `.gitignore` files and `info/exclude` with Git's
+normal precedence. The two samples can still differ from the user's own status, including
+configured filters, configured `core.excludesFile` entries, and submodule changes. Paths are
+relative to the worktree root. If Git is unavailable, the directory is outside a worktree, an
+existing `info/exclude` cannot be read, or a bounded, UTF-8 listing cannot be obtained, that
+sample is absent. The server searches
 `PATH` for Git once, on a blocking worker. Each delegation waits for the search for up to two
 seconds, within its call deadline, and stops waiting on cancellation. It uses that result for
 both snapshots. A stalled filesystem lookup can outlive the caller. The worker remains tracked

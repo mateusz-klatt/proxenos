@@ -1,6 +1,7 @@
 //! Best-effort observations from Git, with private configuration for the worktree scan.
 use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -146,6 +147,8 @@ pub(super) async fn snapshot(
             "objects",
             "--git-path",
             "index",
+            "--git-path",
+            "info/exclude",
             "--show-object-format",
             "--verify",
             "--quiet",
@@ -159,6 +162,7 @@ pub(super) async fn snapshot(
     let root = Path::new(fields.next()?);
     let objects = fields.next()?;
     let index = fields.next()?;
+    let exclude = Path::new(fields.next()?);
     let format = fields.next()?;
     let commit = fields.next();
     if !matches!(format, "sha1" | "sha256")
@@ -170,17 +174,27 @@ pub(super) async fn snapshot(
         return None;
     }
     // git status can invoke arbitrary clean filters from repository config. Give it the real
-    // objects, index and worktree, but our own Git directory with no hooks, filters or remotes.
+    // objects, index, worktree and (when present) info/exclude in our own Git directory with
+    // no hooks, filters or remotes.
     let config =
         format!("[core]\nrepositoryformatversion=1\n[extensions]\nobjectformat={format}\n");
     let head = format!("{}\n", commit.unwrap_or("ref: refs/heads/unborn"));
     let root_owned = root.to_path_buf();
+    let exclude_owned = exclude.to_path_buf();
     let setup_activity = activity.clone();
     let (view, relative) = tokio::task::spawn_blocking(move || {
         let view = DirectoryLease::create_blocking(setup_activity).ok()?;
         fs::create_dir(view.path().join("refs")).ok()?;
         fs::write(view.path().join("config"), config).ok()?;
         fs::write(view.path().join("HEAD"), head).ok()?;
+        match fs::read(&exclude_owned) {
+            Ok(bytes) => {
+                fs::create_dir(view.path().join("info")).ok()?;
+                fs::write(view.path().join("info").join("exclude"), bytes).ok()?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(_) => return None,
+        }
         let physical = view.path().canonicalize().ok()?;
         let relative = physical
             .strip_prefix(root_owned.canonicalize().ok()?)
