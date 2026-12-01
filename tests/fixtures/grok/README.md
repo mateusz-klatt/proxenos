@@ -2,6 +2,13 @@
 
 Behavioural tests use the compiled Proxenos stub to replay captured streams and synthetic output.
 
+## Provider version probe
+
+A second `grok --version` capture on macOS x86_64 on 2026-12-01 matched
+`captured-usage-version-macos-2026-11-30.stdout.txt` byte for byte, including the
+`[unified]` suffix. The command exited 0 with empty stderr. The doctor tests also
+check the earlier `grok 1.0.92 (b06756fd6256)` format.
+
 ## Subscription usage on macOS
 
 The following captures are from macOS x86_64 on 2026-11-30 UTC. The commands ran

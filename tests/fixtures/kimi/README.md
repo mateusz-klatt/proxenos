@@ -3,6 +3,12 @@
 Captured fixtures below are raw stdout and stderr bytes saved 1:1 from the real CLI.
 Synthetic fixtures are kept in separate `synthetic-*` files.
 
+## Provider version probe
+
+A second `kimi --version` capture on macOS x86_64 on 2026-12-01 matched
+`captured-usage-version-macos-2026-11-30.stdout.txt` byte for byte. The command
+exited 0 with empty stderr.
+
 ## Subscription usage on macOS
 
 The following byte-for-byte stdout captures are from Kimi Code 2.8.1 on

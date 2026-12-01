@@ -196,6 +196,89 @@ fn failed_version_check_stays_listed_and_recovers_on_call() {
 }
 
 #[test]
+fn a_version_from_another_provider_refuses_the_call_and_is_retried() {
+    let fleet = Fleet::new(&["cursor-agent"]);
+    let hijacked =
+        include_str!("../fixtures/cursor/captured-version-hijacked-macos-2026-12-01.stdout.txt");
+    version(&fleet, "cursor-agent", json!({"stdout": hijacked}));
+    fleet.script(
+        "cursor-agent",
+        json!([{"stdout": include_str!("../fixtures/cursor/synthetic-start.stdout.json")}]),
+    );
+
+    let mut server = fleet.server("claude");
+    assert_eq!(listed(&mut server), ["cursor", "cursor-reply"]);
+    let rejected = call(&mut server, "cursor", json!({"prompt":"wrong product"}));
+    assert_observed_failure(&rejected, "launch", "cursor-agent answered");
+    let message = rejected["failure"]["message"].as_str().unwrap();
+    assert!(message.contains("looks like Grok"), "{rejected}");
+    assert!(message.contains(hijacked.trim()), "{rejected}");
+    assert_eq!(version_probes(&fleet), 1);
+    fleet.assert_steps_remaining("cursor-agent", 1);
+
+    version(
+        &fleet,
+        "cursor-agent",
+        json!({"stdout": include_str!("../fixtures/cursor/captured-version-macos-2026-12-01.stdout.txt")}),
+    );
+    let repaired = call(&mut server, "cursor", json!({"prompt":"after repair"}));
+    assert_eq!(repaired["observed"]["state"], "finished", "{repaired}");
+    assert_eq!(repaired["reported"]["content"], "Stored the sample word.");
+    assert_eq!(version_probes(&fleet), 2, "the mismatch was cached");
+    fleet.assert_steps_remaining("cursor-agent", 0);
+}
+
+#[test]
+fn bare_version_providers_refuse_distinctive_versions_and_accept_shared_semver() {
+    let fleet = Fleet::new(&["agy", "kimi"]);
+    fleet.script("agy", json!([turn("after upgrade")]));
+    fleet.script(
+        "kimi",
+        json!([{"stdout": include_str!("../fixtures/kimi/captured-start.stdout.jsonl")}]),
+    );
+    let mut server = fleet.server("claude");
+    let versions = [
+        ("Codex", "codex-cli 5.6.7"),
+        ("Claude Code", "5.6.7 (Claude Code)"),
+        ("GitHub Copilot CLI", "GitHub Copilot CLI 5.6.7."),
+        ("Grok", "grok 5.6.7 (abcdef012345)"),
+        ("Cursor", "2026.12.01-abcdef0"),
+    ];
+    for (cli, provider) in [("agy", "antigravity"), ("kimi", "kimi")] {
+        for (product, answer) in versions {
+            version(&fleet, cli, json!({"stdout": answer}));
+            let rejected = call(&mut server, provider, json!({"prompt":"wrong product"}));
+            assert_observed_failure(&rejected, "launch", &format!("looks like {product}"));
+        }
+        fleet.assert_steps_remaining(cli, 1);
+        version(&fleet, cli, json!({"stdout": "90.101.200-rc.3+build.9"}));
+        let accepted = call(&mut server, provider, json!({"prompt":"after upgrade"}));
+        assert_eq!(accepted["observed"]["state"], "finished", "{accepted}");
+        fleet.assert_steps_remaining(cli, 0);
+    }
+    assert_eq!(version_probes(&fleet), 2 * (versions.len() + 1));
+}
+
+#[test]
+fn empty_and_unrecognised_versions_refuse_the_call() {
+    let fleet = Fleet::new(&["cursor-agent"]);
+    let mut server = fleet.server("claude");
+    for (stdout, expected) in [
+        (" \n", "cursor-agent did not report a version"),
+        (
+            "Other Product 9.9.9",
+            "unrecognised format: \"Other Product 9.9.9\"",
+        ),
+    ] {
+        version(&fleet, "cursor-agent", json!({"stdout": stdout}));
+        let rejected = call(&mut server, "cursor", json!({"prompt":"should not run"}));
+        assert_observed_failure(&rejected, "launch", expected);
+    }
+    assert_eq!(version_probes(&fleet), 2);
+    assert_eq!(fleet.records().len(), 2);
+}
+
+#[test]
 fn version_probe_cap_is_a_launch_failure_and_is_not_cached() {
     let fleet = Fleet::new(&["codex"]);
     version(
@@ -277,7 +360,7 @@ fn tool_list_returns_without_starting_version_probes() {
     version(
         &fleet,
         "codex",
-        json!({"ready": &codex_ready, "wait_for": &release, "stdout": "9.9.9"}),
+        json!({"ready": &codex_ready, "wait_for": &release, "stdout": "codex-cli 9.9.9"}),
     );
     version(
         &fleet,
@@ -624,7 +707,7 @@ fn resolve_waits_only_for_its_own_provider_probe() {
     version(
         &fleet,
         "codex",
-        json!({"ready": ready, "wait_for": release, "stdout": "1.2.3"}),
+        json!({"ready": ready, "wait_for": release, "stdout": "codex-cli 1.2.3"}),
     );
     fleet.script("agy", json!([turn("fast path")]));
     let mut server = fleet.server("claude");
@@ -714,6 +797,7 @@ mod windows {
         let second = fleet.root.join("second");
         install(&second.join("codex.exe"));
         install(&bin.join("other/runner.exe"));
+        version(&fleet, "runner", json!({"stdout": "codex-cli 1.2.3"}));
         fs::write(
             bin.join("codex.bat"),
             "@echo off\r\n@setlocal\r\n@set \"loader=%~dp0\"\r\n@\"%loader%other\\runner.exe\" %*\r\n",
@@ -800,6 +884,9 @@ mod windows {
         let path_node = other_dir.join("node.exe");
         let sibling = shim_dir.join("node.exe");
         let custom = fleet.root.join("preferred.exe");
+        for runtime in ["node", "preferred"] {
+            version(&fleet, runtime, json!({"stdout": "codex-cli 1.2.3"}));
+        }
         for choice in [
             None,
             Some(&stable_node),
@@ -910,6 +997,7 @@ mod windows {
         fs::create_dir_all(script.parent().unwrap()).unwrap();
         fs::write(&script, []).unwrap();
         install(&bin.join("node.exe"));
+        version(&fleet, "node", json!({"stdout": "codex-cli 1.2.3"}));
         fs::write(
             bin.join("codex.cmd"),
             concat!(

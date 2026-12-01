@@ -4,6 +4,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use super::version::{VersionFormat, VersionSignature};
 use super::{
     CommandLine, CompletionEvidence, Failure, Provider, Report, Stdout, Turn, is_canonical_uuid,
     jsonl_events,
@@ -14,6 +15,11 @@ use crate::supervise::Finished;
 pub(crate) const SPEC: Provider = Provider {
     name: "codex",
     cli: "codex",
+    version: VersionFormat {
+        product: "Codex",
+        signature: Some(VersionSignature::Prefixes(&["codex-cli ", "codex "])),
+        bare_semver: false,
+    },
     #[cfg(unix)]
     install_dirs: &[("HOME", ".local/bin")],
     #[cfg(windows)]

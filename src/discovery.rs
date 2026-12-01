@@ -20,7 +20,7 @@ use crate::client::Client;
 use crate::envelope::{Failure, FailureKind};
 use crate::mcp::Activity;
 use crate::providers::{self, Provider};
-use crate::supervise::{self, CAPTURE_LIMIT, CaptureMode, Ending, Launch};
+use crate::supervise::{self, CAPTURE_LIMIT, CaptureMode, Captured, Ending, Launch};
 
 /// Own limit of a version probe. A caller's deadline may be sooner; the probe stops at the
 /// earlier of the two. The result is cached only when the probe succeeds.
@@ -86,7 +86,7 @@ pub async fn inspect(
             return CliStatus::NotFound(failure);
         }
     };
-    match probe(&exe, cancel, None, activity).await {
+    match probe(provider, &exe, cancel, None, activity).await {
         Ok(version) => CliStatus::Ready {
             program: exe.program,
             version,
@@ -187,8 +187,8 @@ pub async fn locate_for_usage(
 
 struct Located {
     executable: Result<Executable, Failure>,
-    /// Set only after a probe exits successfully. A failure, timeout, or cancellation is not
-    /// stored, so the next call probes again. Concurrent callers may each probe.
+    /// Set only after the probe succeeds and its output matches the provider. The next call
+    /// retries a failed probe. Concurrent callers may each probe.
     verified: AtomicBool,
 }
 
@@ -276,7 +276,7 @@ impl Discovery {
         if entry.verified.load(Ordering::Acquire) {
             return Ok(executable);
         }
-        match probe(&executable, cancel, Some(deadline), activity).await {
+        match probe(provider, &executable, cancel, Some(deadline), activity).await {
             Ok(_) => {
                 entry.verified.store(true, Ordering::Release);
                 Ok(executable)
@@ -331,6 +331,7 @@ async fn wait_for<T>(
 }
 
 async fn probe(
+    provider: &Provider,
     exe: &Executable,
     cancel: &CancellationToken,
     deadline: Option<Instant>,
@@ -393,18 +394,8 @@ async fn probe(
                 "Version check was cancelled.",
             )))
         }
-        Ending::Exited
-            if outcome.code == Some(0) && outcome.stdout.total + outcome.stderr.total > 0 =>
-        {
-            let version = [&outcome.stdout, &outcome.stderr]
-                .into_iter()
-                .filter_map(|stream| {
-                    let raw = String::from_utf8_lossy(&stream.bytes);
-                    crate::envelope::probe_version_excerpt(&raw, 2048, stream.truncated())
-                })
-                .next()
-                .unwrap_or_default();
-            Ok(version)
+        Ending::Exited if outcome.code == Some(0) => {
+            verify_version(provider, &outcome.stdout, &outcome.stderr)
         }
         _ => {
             let detail = if outcome.stderr.bytes.is_empty() {
@@ -428,6 +419,65 @@ async fn probe(
             })
         }
     }
+}
+
+fn verify_version(
+    provider: &Provider,
+    stdout: &Captured,
+    stderr: &Captured,
+) -> Result<String, DiscoveryError> {
+    for stream in [stdout, stderr] {
+        let raw = String::from_utf8_lossy(&stream.bytes);
+        let Some(line) = raw.lines().map(str::trim).find(|line| !line.is_empty()) else {
+            continue;
+        };
+        let identity = providers::identify_version(provider, line);
+        let (version, redacted) =
+            crate::envelope::probe_version_excerpt(&raw, line, 2048, stream.truncated());
+        let Err(product) = identity else {
+            return Ok(version);
+        };
+        let hint = product.map_or_else(
+            || "unrecognised format".to_owned(),
+            |product| format!("looks like {product}"),
+        );
+        return Err(DiscoveryError {
+            failure: Failure::new(
+                FailureKind::Launch,
+                format!(
+                    "{} answered with a version that is not {}'s ({hint}: {version:?}).",
+                    provider.cli, provider.version.product,
+                ),
+            ),
+            diagnostic: Some(version),
+            redacted,
+            scanned: true,
+        });
+    }
+    Err(Failure::new(
+        FailureKind::Launch,
+        format!("{} did not report a version.", provider.cli),
+    )
+    .into())
+}
+
+fn strip_ansi_csi(mut text: &str) -> String {
+    let mut plain = String::new();
+    while let Some((before, after_escape)) = text.split_once("\x1b[") {
+        plain.push_str(before);
+        // A CSI sequence has optional parameter and intermediate bytes, then one final byte.
+        let suffix = after_escape
+            .trim_start_matches(|c| matches!(c, '\x30'..='\x3f'))
+            .trim_start_matches(|c| matches!(c, '\x20'..='\x2f'));
+        text = if let Some(after_csi) = suffix.strip_prefix(|c| matches!(c, '\x40'..='\x7e')) {
+            after_csi
+        } else {
+            plain.push_str("\x1b[");
+            after_escape
+        };
+    }
+    plain.push_str(text);
+    plain
 }
 
 pub(crate) fn exit_description(code: Option<i32>, signal: Option<i32>) -> String {

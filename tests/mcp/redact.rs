@@ -1802,6 +1802,7 @@ fn doctor_withholds_sign_in_prompts_from_zero_exit_probes() {
             .env("XDG_CONFIG_HOME", fleet.root.join("config"))
             .env_remove("XDG_STATE_HOME");
         let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         for forbidden in [
@@ -1817,8 +1818,63 @@ fn doctor_withholds_sign_in_prompts_from_zero_exit_probes() {
                 "doctor ({args:?}) leaked {forbidden:?}:\nstdout: {stdout}\nstderr: {stderr}"
             );
         }
-        assert!(stdout.contains(WITHHELD_PROBE_VERSION), "{stdout}");
+        let checks = [
+            ("cli.codex", "fail"),
+            ("cli.antigravity", "fail"),
+            ("cli.kimi", "ok"),
+        ];
+        if args.contains(&"--json") {
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            for (name, status) in checks {
+                let check = report["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|check| check["name"] == name)
+                    .unwrap();
+                assert_eq!(check["status"], status, "{check}");
+                assert!(
+                    check["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains(WITHHELD_PROBE_VERSION),
+                    "{check}"
+                );
+            }
+        } else {
+            for (name, status) in checks {
+                assert!(
+                    stdout.lines().any(|line| {
+                        line.starts_with(&format!("[{status}] {name}:"))
+                            && line.contains(WITHHELD_PROBE_VERSION)
+                    }),
+                    "{stdout}"
+                );
+            }
+        }
     }
+}
+
+#[test]
+fn a_version_identity_refusal_withholds_sign_in_material_from_the_entire_stream() {
+    let fleet = Fleet::new(&["codex"]);
+    fs::write(
+        fleet.root.join("codex.version"),
+        json!({
+            "stdout": "grok 1.0.92 (b06756fd6256)\nVisit https://probe.example.invalid/oauth?code=PROBE-1\n",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut server = fleet.server("claude");
+    let refused = call(&mut server, "codex", json!({"prompt": "probe"}));
+    assert_observed_failure(&refused, "launch", WITHHELD_PROBE_VERSION);
+    assert_eq!(refused["observed"]["redacted"], true, "{refused}");
+    assert_eq!(refused["reported"]["diagnostic"], WITHHELD_DIAGNOSTIC);
+    let wire = refused.to_string();
+    assert!(!wire.contains("probe.example.invalid"), "{refused}");
+    assert!(!wire.contains("PROBE-1"), "{refused}");
+    assert!(!wire.contains("b06756fd6256"), "{refused}");
 }
 
 #[test]

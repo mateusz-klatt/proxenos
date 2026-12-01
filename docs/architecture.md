@@ -162,8 +162,8 @@ delegation succeeded. `tombstone.thread_id` is copied from the original `reporte
 Before any envelope is serialized (and before `reported.failure.message` is excerpted or archived
 to `observed.failure_file`), a shared all-or-nothing redaction pass (`envelope::redact`) runs
 centrally over `Report` (after `diagnostic_excerpt` inspects failed version-probe diagnostics before
-their 2 KiB truncation; `observed.failure.message`, `observed.session_save_failure`, and `doctor`
-zero-exit version-probe output are decided as single fields):
+their 2 KiB truncation. The detector also applies to `observed.failure.message`,
+`observed.session_save_failure`, and zero-exit version-probe excerpts as single fields):
 
 - When `reported.failure.kind` is `authentication`, both `reported.failure.message` and top-level
   `failure.message` (when `source` is `"reported"`) become the fixed sentence `"The provider
@@ -232,9 +232,10 @@ zero-exit version-probe output are decided as single fields):
     in the stderr diagnostic become `"Session-save failure details were withheld because they may
     contain sign-in or secret material; inspect the state directory directly."` and
     `observed.redacted` becomes `true`;
-  - if a `doctor` zero-exit version-probe stream was truncated at the capture limit or matches the
-    detector anywhere in the stream, the version output becomes `"Provider version output was
-    withheld because it may contain sign-in material; run the CLI directly to see it."`.
+  - if the selected zero-exit version-probe stream was truncated at the capture limit or matches
+    the detector anywhere in the stream, the version excerpt becomes `"Provider version output was
+    withheld because it may contain sign-in material; run the CLI directly to see it."`. This
+    applies to versions shown by `doctor` and to the excerpt in an identity failure message.
 - When a `Report` or single field is **not** tainted, its original failure text, clean text-derived
   `reset_at`, diagnostics, and `>16 KiB` failure archive (`observed.failure_file`) pass through
   verbatim with `observed.redacted` equal to `false`.
@@ -781,6 +782,35 @@ shell, a line break among them, and every real prompt has one. When the loader i
 `node` is looked for in this order: an explicit override, beside the shim, on `PATH`, then stable
 install locations.
 
+Delegation and `doctor` run `--version` on the located executable. After exit 0 they check the
+first non-empty trimmed line of stdout, falling back to stderr if stdout has no such line. Later
+lines can carry update notices and are ignored for identity. The signatures are case-sensitive
+and match a shape across releases.
+
+| Provider | Recognised version line |
+|---|---|
+| Codex | `codex-cli ` or the `codex ` prefix exercised by the doctor tests, followed by a digit |
+| Antigravity | Three dot-separated decimal components with optional prerelease and build suffixes, or the `agy ` prefix exercised by the doctor tests, followed by a digit |
+| Kimi | Three dot-separated decimal components with optional prerelease and build suffixes |
+| Claude Code | A version triplet with optional prerelease and build suffixes followed by ` (Claude Code)` |
+| GitHub Copilot CLI | `GitHub Copilot CLI ` followed by a digit |
+| Grok | `grok ` followed by a digit, including the 1.0.92 and 2.0.5 build annotations |
+| Cursor | `YYYY.MM.DD-` followed by a hexadecimal hash in the first token, allowing a suffix after the hash |
+
+A match for another provider's distinctive signature takes priority over an ambiguous bare
+version. For example, Cursor's date-hash also resembles a version with a prerelease suffix.
+A missing or unrecognised version fails with kind `launch`, as does a version identified as
+another provider. The failure names the expected CLI and identifies the other product when
+its signature matches, with an excerpt subject to D2 redaction. Delegation does not remember
+the failed probe. Doctor reports the same reason as `[fail]`.
+
+The check relies on self-reported text. A bare version cannot distinguish Antigravity from Kimi
+or from another program printing the same shape. A program can copy any of the signatures, and
+a valid response cannot authenticate the executable or detect replacement after the check. The
+recognisers check text shapes without validating calendar dates or semantic version syntax.
+A release that changes the first version line to a new shape needs a recogniser update.
+The separate usage version gates are described in D9.
+
 What this cannot do: on macOS, a newly installed or updated CLI binary can incur first-run
 Gatekeeper (`AppleSystemPolicy`) verification on its initial `exec`, which may take several
 seconds or exceed the ten-second version-probe deadline. A failed probe is not remembered, so
@@ -1057,8 +1087,8 @@ implement the Claude Code registration and health check:
   `state::is_private_dir` predicate as D19 (via `fs::symlink_metadata`: a real directory and not a
   symlink, owned by the current effective UID with exact mode `0700` on Unix; a real directory and
   not a reparse point on Windows), warning when it does not exist yet and failing otherwise;
-  inspects each provider CLI using
-  D7 discovery and reports its version; and runs an MCP stdio handshake (`initialize`,
+  inspects each provider CLI using D7 discovery and reports the recognised version or the
+  probe failure; and runs an MCP stdio handshake (`initialize`,
   `notifications/initialized`, `tools/list`) against the registered command and args. The handshake
   spawns the child via D6's platform layer (Unix session/process group, Windows kill-on-close job)
   and caps each response line at 1 MiB, with spawn and exchange bounded by one deadline (10 seconds

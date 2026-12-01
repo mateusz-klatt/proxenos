@@ -2459,6 +2459,104 @@ mod with_stubs {
     }
 
     #[test]
+    fn doctor_accepts_each_providers_captured_version() {
+        let sb = Sandbox::new();
+        let bin_dir = sb.root.join("stub-bin");
+        let captures = [
+            (
+                "codex",
+                "codex",
+                include_str!("fixtures/codex/captured-version-macos-2026-12-01.stdout.txt"),
+            ),
+            (
+                "antigravity",
+                "agy",
+                include_str!("fixtures/antigravity/captured-version-macos-2026-11-30.stdout.txt"),
+            ),
+            (
+                "kimi",
+                "kimi",
+                include_str!("fixtures/kimi/captured-usage-version-macos-2026-11-30.stdout.txt"),
+            ),
+            (
+                "claude",
+                "claude",
+                include_str!("fixtures/claude/captured-usage-version-macos-2026-11-30.stdout.txt"),
+            ),
+            (
+                "copilot",
+                "copilot",
+                include_str!("fixtures/copilot/captured-usage-macos-copilot-version.stdout.txt"),
+            ),
+            (
+                "grok",
+                "grok",
+                include_str!("fixtures/grok/captured-usage-version-macos-2026-11-30.stdout.txt"),
+            ),
+            (
+                "cursor",
+                "cursor-agent",
+                include_str!("fixtures/cursor/captured-version-macos-2026-12-01.stdout.txt"),
+            ),
+        ];
+        for (_, cli, stdout) in captures {
+            install_stub(&bin_dir, cli);
+            fs::write(
+                sb.root.join(format!("{cli}.version")),
+                json!({"stdout": stdout}).to_string(),
+            )
+            .unwrap();
+        }
+
+        assert!(sb.run(&["integrate", "claude-code"]).status.success());
+        let out = sb
+            .command(&["doctor", "--json"])
+            .env("PATH", &bin_dir)
+            .env("PROXENOS_STUB_DIR", &sb.root)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{report}");
+        for (provider, _, stdout) in captures {
+            let check = find_check(&report, &format!("cli.{provider}"));
+            assert_eq!(check["status"], "ok", "{check}");
+            assert_eq!(check["details"]["version"], stdout.lines().next().unwrap());
+        }
+    }
+
+    #[test]
+    fn doctor_reports_grok_answering_as_cursor() {
+        let sb = Sandbox::new();
+        let bin_dir = sb.root.join("stub-bin");
+        install_stub(&bin_dir, "cursor-agent");
+        let stdout =
+            include_str!("fixtures/cursor/captured-version-hijacked-macos-2026-12-01.stdout.txt");
+        fs::write(
+            sb.root.join("cursor-agent.version"),
+            json!({"stdout": stdout}).to_string(),
+        )
+        .unwrap();
+
+        assert!(sb.run(&["integrate", "claude-code"]).status.success());
+        let out = sb
+            .command(&["doctor"])
+            .env("PATH", &bin_dir)
+            .env("PROXENOS_STUB_DIR", &sb.root)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(
+            text.lines().any(|line| {
+                line.starts_with("[fail] cli.cursor: cursor-agent answered")
+                    && line.contains("looks like Grok")
+                    && line.contains(stdout.trim())
+            }),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn doctor_fails_when_a_discovered_provider_cli_fails_version_check() {
         let sb = Sandbox::new();
         let bin_dir = sb.root.join("stub-bin");
@@ -2561,10 +2659,10 @@ mod with_stubs {
             "{empty_report}"
         );
 
-        // 1b. Same 0-tools stub response when a provider CLI *is* on PATH -> warns without
-        // claiming no provider CLI was found. Hard-linking the proxenos binary under the name
-        // `codex` gives a self-contained `--version` responder without setting PROXENOS_STUB_DIR
-        // (which would put the MCP stub into replay mode).
+        // 1b. A discovered executable whose version is refused still counts as found when
+        // the handshake returns 0 tools. Proxenos under the name `codex` answers `--version`
+        // with its own version and does not need PROXENOS_STUB_DIR, which would affect the
+        // MCP handshake stub.
         let stub_dir = sb.root.join("one-provider");
         fs::create_dir_all(&stub_dir).unwrap();
         fs::hard_link(
@@ -2576,7 +2674,8 @@ mod with_stubs {
         with_cli.env("PATH", &stub_dir);
         let with_cli_out = with_cli.output().unwrap();
         let with_cli_report: Value = serde_json::from_slice(&with_cli_out.stdout).unwrap();
-        assert!(with_cli_out.status.success(), "{with_cli_report}");
+        assert_eq!(with_cli_out.status.code(), Some(1), "{with_cli_report}");
+        assert_eq!(find_check(&with_cli_report, "cli.codex")["status"], "fail");
         let with_cli_msg = find_check(&with_cli_report, "claude-code.handshake")["message"]
             .as_str()
             .unwrap();

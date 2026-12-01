@@ -215,7 +215,15 @@ fn replay(root: &Path) -> Result<ExitCode, Box<dyn Error>> {
         if version.exists() {
             serde_json::from_slice(&fs::read(version)?)?
         } else {
-            json!({"stdout": "1.2.3"})
+            let stdout = match cli.as_ref() {
+                "codex" => "codex-cli 0.172.0",
+                "claude" => "2.1.333 (Claude Code)",
+                "copilot" => "GitHub Copilot CLI 1.0.117.",
+                "grok" => "grok 2.0.5 (d7d7ffad0170, public 1.0.96) [unified]",
+                "cursor-agent" => "2026.11.22-e9042b2",
+                _ => "1.2.3",
+            };
+            json!({"stdout": stdout})
         }
     } else {
         let script = root.join(format!("{cli}.steps"));
