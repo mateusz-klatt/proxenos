@@ -1,4 +1,4 @@
-# <img src="assets/proxenos.svg" alt="Proxenos icon" width="32" height="32" align="absmiddle" /> Proxenos
+# <img src="assets/proxenos-256.png" alt="Proxenos icon" width="32" height="32" align="absmiddle" /> Proxenos
 
 Proxenos lets one coding agent consult another. An agent working in Claude Code, Codex CLI,
 Antigravity CLI, Kimi Code, Grok CLI or GitHub Copilot CLI hands a task to one of
@@ -6,6 +6,30 @@ the available providers over MCP and gets the answer back in the same conversati
 
 In a Greek city, a proxenos was a citizen who looked after the envoys of another city. This one
 looks after other agents.
+
+## How it works
+
+An MCP client, such as Claude Code or Codex CLI, starts one `proxenos mcp --client <client>`
+process. That process offers a start tool and a `-reply` tool for every provider CLI it finds
+except the client's own, plus `await`, `cancel` and `usage`. On a delegation call with the default
+`wait: true`, it starts the provider CLI, supervises its process tree with a deadline,
+cancellation and cleanup, and returns one result envelope to the same conversation. With `wait:
+false`, once the call is admitted and its checks pass, it runs the delegation in the background
+and returns a handle that the client checks with `await` or asks to stop with `cancel`. The
+envelope carries a top-level `failure` (`null` on success), separates what Proxenos `observed`
+(exit status, timings, resource use, git changes) from what the provider `reported` (its answer
+and thread ID), and lists what it does not claim (`not_claimed`).
+
+```mermaid
+sequenceDiagram
+  participant C as MCP client<br>(e.g. Claude Code)
+  participant P as proxenos mcp --client …
+  participant X as provider CLI<br>(codex, agy, copilot, …)
+  C->>P: codex: prompt
+  P->>X: start and supervise the process tree
+  X-->>P: answer and thread ID
+  P-->>C: envelope: failure, observed, reported, not_claimed
+```
 
 ## Development status
 
@@ -108,6 +132,22 @@ It should print `proxenos 0.1.2`. Then [connect a client](#connect-a-client).
 [macos-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.2/proxenos_0.1.2_darwin_arm64.tar.gz
 [windows-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.2/proxenos_0.1.2_windows_amd64.zip
 [windows-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.2/proxenos_0.1.2_windows_arm64.zip
+
+## Install with Cargo
+
+Proxenos is also published on [crates.io](https://crates.io/crates/proxenos). Cargo builds it from
+source, so it needs Rust 1.100 or newer, and the resulting binary does not carry the release
+signatures. In the [GitHub release](#install-a-release) above, the macOS binaries are signed and
+notarized, the Windows binaries are Authenticode-signed, and the Linux binaries are unsigned
+(covered by the Cosign-signed checksums and build provenance attestations).
+
+Put Cargo's bin directory on your `PATH` (normally `~/.cargo/bin` on Unix or
+`%USERPROFILE%\.cargo\bin` on Windows) before running `proxenos --version`.
+
+```sh
+cargo install proxenos --locked
+proxenos --version
+```
 
 ## Install from source
 

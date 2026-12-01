@@ -2,6 +2,7 @@
 
 - `proxenos.svg` — canonical 64×64 vector mark (interlocking amber `#ecb157` and teal `#4ab8af` Greek capital Π on `#0d1929` rounded square `rx="14"`).
 - `proxenos.ico` — multi-resolution Windows icon containing 16×16, 24×24, 32×32, and 48×48 32-bit BGRA BMP DIB frames (with 1-bit AND masks) plus 64×64 and 256×256 lossless RGBA PNG frames, deterministically rasterized from `proxenos.svg`.
+- `proxenos-256.png` — the 256×256 PNG frame of `proxenos.ico`, copied byte for byte, used as the README header image. The README links it by the relative path `assets/proxenos-256.png`.
 
 At build time, `build.rs` uses the pure-Rust writer in `src/winres.rs` to:
 
