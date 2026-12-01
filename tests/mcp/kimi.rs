@@ -114,6 +114,11 @@ fn kimi_schema_self_exclusion_and_discovery() {
         let name = tool["name"].as_str().unwrap();
         let props = &tool["inputSchema"]["properties"];
         assert_eq!(props["thread_id"].is_object(), name == "kimi-reply");
+        assert_eq!(props["model"]["examples"], json!(["kimi-code/k3"]));
+        assert_eq!(
+            props["model"]["description"],
+            "Example model IDs include kimi-code/k3. The CLI may accept other IDs."
+        );
         assert!(props.get("effort").is_none());
         assert_eq!(props["access"]["enum"], json!(["full"]));
         let desc = props["access"]["description"].as_str().unwrap();

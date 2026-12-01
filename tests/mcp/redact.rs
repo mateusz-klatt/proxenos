@@ -1791,7 +1791,8 @@ fn doctor_withholds_sign_in_prompts_from_zero_exit_probes() {
             .env("HOME", &fleet.root)
             .env("USERPROFILE", &fleet.root)
             .env("LOCALAPPDATA", &fleet.root)
-            .env("APPDATA", &fleet.root)
+            .env("APPDATA", fleet.root.join("appdata"))
+            .env("XDG_CONFIG_HOME", fleet.root.join("config"))
             .env_remove("XDG_STATE_HOME");
         let out = cmd.output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);

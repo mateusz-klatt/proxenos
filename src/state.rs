@@ -48,6 +48,18 @@ pub fn require_state_dir() -> Result<PathBuf, String> {
     state_dir().ok_or_else(|| STATE_DIR_ERROR.to_owned())
 }
 
+/// Resolves the user configuration root independently of the private state directory.
+pub fn config_dir() -> Option<PathBuf> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = absolute_env("XDG_CONFIG_HOME")
+        .or_else(|| absolute_env("HOME").map(|home| home.join(".config")));
+    #[cfg(target_os = "macos")]
+    let base = absolute_env("HOME").map(|home| home.join("Library/Preferences"));
+    #[cfg(windows)]
+    let base = absolute_env("APPDATA");
+    base.map(|dir| dir.join("proxenos"))
+}
+
 /// Returns Claude Code's user `settings.json` path (D10).
 ///
 /// Honours `CLAUDE_CONFIG_DIR` when set and non-empty (`<CLAUDE_CONFIG_DIR>/settings.json`),

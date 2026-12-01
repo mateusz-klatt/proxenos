@@ -1,5 +1,7 @@
 //! Behavioural tests for `proxenos integrate claude-code [--remove]` and `proxenos doctor` (D10).
 
+#[path = "integrate/catalog.rs"]
+mod catalog;
 #[path = "integrate/codex.rs"]
 mod codex;
 
@@ -95,11 +97,12 @@ impl Sandbox {
         }
         command
             .env_remove("XDG_STATE_HOME")
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env_remove("CLAUDE_CONFIG_DIR")
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("LOCALAPPDATA", &self.local_app_data)
-            .env("APPDATA", &self.local_app_data)
+            .env("APPDATA", self.root.join("appdata"))
             .env("PATH", &self.absent_path)
             .env("TOKIO_WORKER_THREADS", "2")
             .args(args);
@@ -1180,6 +1183,7 @@ fn doctor_json_shape_and_real_binary_handshake_and_usage_errors() {
         [
             "claude-code.registration",
             "state_dir.permissions",
+            "catalog.overlay",
             "cli.codex",
             "cli.antigravity",
             "cli.kimi",

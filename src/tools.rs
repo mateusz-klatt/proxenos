@@ -4,9 +4,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use serde_json::{Map, Value};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::background::{self, Background};
+use crate::catalog::{self, Catalog, OverlayStatus};
 use crate::client::Client;
 use crate::discovery::Discovery;
 use crate::mcp::{Activity, Service, ToolOutcome, ToolSpec, UnknownTool};
@@ -135,6 +137,8 @@ impl SessionLocks {
     }
 }
 
+type CatalogWatch = watch::Receiver<Option<Arc<Catalog>>>;
+
 pub struct Registry {
     client: Client,
     pub discovery: Discovery,
@@ -142,6 +146,7 @@ pub struct Registry {
     pub starts: Arc<Mutex<StartStore>>,
     pub session_locks: SessionLocks,
     pub background: Arc<Background>,
+    catalogue: Mutex<Option<CatalogWatch>>,
 }
 
 impl Registry {
@@ -153,7 +158,37 @@ impl Registry {
             starts: Arc::new(Mutex::new(StartStore::new())),
             session_locks: SessionLocks::default(),
             background: Background::new(),
+            catalogue: Mutex::new(None),
         }
+    }
+
+    pub async fn catalogue(&self, activity: Activity) -> Arc<Catalog> {
+        let mut done = self.catalogue_watch(activity);
+        done.wait_for(Option::is_some)
+            .await
+            .expect("catalogue loader completed")
+            .clone()
+            .expect("catalogue snapshot published")
+    }
+
+    fn catalogue_watch(&self, activity: Activity) -> CatalogWatch {
+        let mut stored = self.catalogue.lock().unwrap();
+        stored
+            .get_or_insert_with(|| {
+                let (publish, done) = watch::channel(None);
+                tokio::task::spawn_blocking(move || {
+                    let (snapshot, status) = catalog::load();
+                    if let OverlayStatus::Invalid(reason) = status {
+                        eprintln!(
+                            "proxenos: catalog.overlay: {reason} Using the embedded catalogue."
+                        );
+                    }
+                    let _ = publish.send(Some(snapshot));
+                    drop(activity);
+                });
+                done
+            })
+            .clone()
     }
 
     fn provider_for(&self, name: &str) -> Option<(&'static providers::Provider, bool)> {
@@ -167,13 +202,19 @@ impl Registry {
 
 impl Service for Registry {
     async fn tools(&self, cancel: &CancellationToken, activity: Activity) -> Vec<ToolSpec> {
-        let installed = self.discovery.listed(cancel, activity).await;
+        let installed = self.discovery.listed(cancel, activity.clone()).await;
         let mut tools = extra_tools();
-        for provider in providers::ALL
-            .iter()
-            .filter(|p| installed.contains(&p.name))
-        {
-            tools.extend([provider.tool(false), provider.tool(true)]);
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                #[cfg(feature = "test-tools")]
+                eprintln!("proxenos: catalogue list wait cancelled");
+            }
+            catalogue = self.catalogue(activity) => {
+                for provider in providers::ALL.iter().filter(|p| installed.contains(&p.name)) {
+                    tools.extend([provider.tool(false, &catalogue), provider.tool(true, &catalogue)]);
+                }
+            }
         }
         tools.extend(background::tool_specs());
         tools.push(crate::usage::tool());

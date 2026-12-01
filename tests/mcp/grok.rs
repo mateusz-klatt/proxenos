@@ -392,10 +392,17 @@ fn grok_is_hidden_from_itself_and_validates_access_and_session_before_dispatch()
             .iter()
             .find(|t| t["name"] == name)
             .unwrap();
+        let props = &tool["inputSchema"]["properties"];
+        assert_eq!(props["access"]["enum"], json!(["full"]));
         assert_eq!(
-            tool["inputSchema"]["properties"]["access"]["enum"],
-            json!(["full"])
+            props["model"]["examples"],
+            json!(["grok-4.7", "grok-4.7-build-fast"])
         );
+        assert_eq!(
+            props["model"]["description"],
+            "Example model IDs include grok-4.7, grok-4.7-build-fast. The CLI may accept other IDs."
+        );
+        assert!(props["effort"].get("description").is_none());
     }
     let denied = call(
         &mut server,

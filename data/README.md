@@ -20,13 +20,13 @@ is part of the native model ID.
 | Claude Code | `claude-sonnet-5-5` | low, medium, high, xhigh, max | 2.1.332 (capture), 2.1.333 (local) | 2026-11-26 (capture), 2026-11-30 (docs) | [Start capture][claude-capture] reports the ID. [Claude Code effort table][claude-effort] documents the levels. |
 | Codex | `gpt-6-luna` | high, max | 0.172.0 | 2026-11-30 | [Codex CLI model guide][codex-ids] gives the ID and documents High and Max for Luna. |
 | Codex | `gpt-6.2-astra` | medium, xhigh | 0.172.0 | 2026-11-30 | [Codex CLI model guide][codex-ids] gives the ID. The [model selection guide][codex-levels] lists Medium and Extra High, with CLI spelling in the [config reference][codex-config]. |
-| Codex | `gpt-6.2-sol` | medium, xhigh | 0.172.0 | 2026-11-30 | [Codex CLI model guide][codex-ids] gives the ID. The [model selection guide][codex-levels] lists Medium and Extra High, with CLI spelling in the [config reference][codex-config]. |
+| Codex | `gpt-6.2-sol` | medium, high, xhigh, ultra | 0.172.0 | 2026-11-30 | [Codex CLI model guide][codex-ids] gives the ID. The [model selection guide][codex-levels] lists Medium and Extra High, with CLI spelling in the [config reference][codex-config]. High and Ultra were measured via Proxenos delegations 2026-11-30. |
 | GitHub Copilot CLI | `gpt-5.6-sol` | — | 1.0.117 | 2026-11-30 | Local `copilot --help` gives a `--model` example. |
 | Cursor Agent | `claude-opus-5-5-high` | — | 2026.11.22-e9042b2 | 2026-11-30 | Local `cursor-agent models` with a signed-in profile |
 | Cursor Agent | `composer-2.5` | — | 2026.11.22-e9042b2 | 2026-11-30 | Local `cursor-agent models` with a signed-in profile |
 | Cursor Agent | `gemini-4-neon-high` | — | 2026.11.22-e9042b2 | 2026-11-30 | Local `cursor-agent models` with a signed-in profile |
 | Cursor Agent | `gpt-5.6-sol-high` | — | 2026.11.22-e9042b2 | 2026-11-30 | Local `cursor-agent models` with a signed-in profile |
-| Cursor Agent | `grok-4.7-low-fast` | — | 2026.11.22-e9042b2 | 2026-11-30 | Local `cursor-agent models` with a signed-in profile |
+| Cursor Agent | `grok-4.7-low-fast` | — | 2026.11.22-e9042b2 | 2026-11-30 | Local `cursor-agent models` with a signed-in profile and the [native Cursor captures][cursor-capture] |
 | Grok Build | `grok-4.7` | — | 1.0.96 (d7d7ffad0170) | 2026-11-30 | Local `grok models` |
 | Grok Build | `grok-4.7-build-fast` | — | 1.0.92 (b06756fd6256), 1.0.96 (d7d7ffad0170) | 2026-11-30 | [Hosted start capture][grok-capture] and local `grok models` |
 | Kimi Code | `kimi-code/k3` | — | 2.8.0 | 2026-11-26 | [Start, reply and tool-turn captures][kimi-capture] |
@@ -40,5 +40,6 @@ Versions on documentation rows identify the local CLI at the time the documentat
 [codex-ids]: https://learn.chatgpt.com/docs/models?surface=cli
 [codex-levels]: https://learn.chatgpt.com/docs/model-selection#how-to-think-about-models-and-reasoning-effort
 [codex-config]: https://learn.chatgpt.com/docs/config-file/config-reference
+[cursor-capture]: ../tests/fixtures/cursor/README.md#native-macos-print-mode-runs
 [grok-capture]: ../tests/fixtures/grok/README.md#chosen-session-id-with-a-hosted-model
 [kimi-capture]: ../tests/fixtures/kimi/README.md#real-model-turns-3-successful-model-turns-total

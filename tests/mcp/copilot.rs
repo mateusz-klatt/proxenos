@@ -107,6 +107,12 @@ fn listing_and_access_validation_match_copilots_available_interface() {
             .find(|t| t["name"] == name)
             .unwrap();
         let props = &tool["inputSchema"]["properties"];
+        assert_eq!(props["model"]["examples"], json!(["gpt-5.6-sol"]));
+        assert_eq!(
+            props["model"]["description"],
+            "Example model IDs include gpt-5.6-sol. The CLI may accept other IDs."
+        );
+        assert!(props["effort"].get("description").is_none());
         assert_eq!(props["access"]["enum"], json!(["full"]));
         assert!(
             props["effort"]["enum"]

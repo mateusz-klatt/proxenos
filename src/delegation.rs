@@ -242,9 +242,19 @@ impl Registry {
             .turn(args, reply, start)
             .map_err(|message| Failure::new(FailureKind::InvalidRequest, message))?;
         let call_deadline = started + Duration::from_millis(turn.timeout_ms);
-        prepare(p, &mut turn, call_deadline, cancel, activity).await?;
+        prepare(p, &mut turn, call_deadline, cancel, activity.clone()).await?;
         if missing_reply_session && let Some(message) = p.missing_reply_session {
             return Err(Failure::new(FailureKind::InvalidRequest, message));
+        }
+        if !reply && turn.settings.model.is_none() {
+            let catalogue = await_bounded(
+                async { Ok(self.catalogue(activity).await) },
+                call_deadline,
+                cancel,
+                "Loading the model catalogue",
+            )
+            .await?;
+            turn.settings.model = catalogue.default_model(p.name).map(str::to_owned);
         }
         Ok((turn, call_deadline))
     }

@@ -19,10 +19,10 @@ looks after other agents.
 - `integrate` and `doctor` for Claude Code and Codex CLI;
 - `usage` accepts all seven providers. Codex, Claude, Antigravity, Copilot, and Grok can report
   subscription windows. Cursor reports the plan tier, and Kimi reports that quota is unavailable.
-- model and effort hints from an offline catalogue in the tool schemas; unlisted models are still accepted.
+- model and effort hints from an offline catalogue in the tool schemas, with an [optional user overlay](#configure-model-defaults); unlisted models are still accepted.
 
 **Still planned:**
-- role texts and the `expert` parameter, and a user overlay for the model catalogue, both described in the [architecture](docs/architecture.md) ([#80](https://github.com/mateusz-klatt/proxenos/issues/80));
+- role texts and the `expert` parameter described in the [architecture](docs/architecture.md) ([#80](https://github.com/mateusz-klatt/proxenos/issues/80));
 - a read-only mode for Grok ([#44](https://github.com/mateusz-klatt/proxenos/issues/44));
 - re-supplying instructions on a reply after a server restart ([#36](https://github.com/mateusz-klatt/proxenos/issues/36)).
 
@@ -163,6 +163,30 @@ waits up to 20 seconds. If the task is still running, call `await` again on the 
 If `await` returns `expired`, the result body is gone. Its tombstone, while available, includes
 the terminal state and any provider thread ID. After a server restart, old handles return `unknown`.
 The [architecture](docs/architecture.md) describes results, provider permissions and session limits.
+
+### Configure model defaults
+
+The current source includes an offline catalogue and an optional user overlay. Create
+`catalog.json` in the configuration directory for your platform.
+
+| Platform | Configuration directory |
+|---|---|
+| Linux and other non-macOS Unix | `$XDG_CONFIG_HOME/proxenos` or `~/.config/proxenos` |
+| macOS | `~/Library/Preferences/proxenos` |
+| Windows | `%APPDATA%\proxenos` |
+
+Use an absolute root without `..` components and a regular `catalog.json` file of at most
+64 KiB. Proxenos refuses symlinks and reparse points at the file itself. This directory is
+separate from private session state. The following file supplies a default for Codex starts.
+
+```json
+{"schema_version":1,"providers":[{"id":"codex","default_model":"gpt-6.2-sol"}]}
+```
+
+An explicit `model` takes precedence. Restart the MCP server to pick up changes for new
+starts. Replies can reuse the model passed at the original start when their provider
+accepts it. Run `proxenos doctor` to check the file. The CLI decides which models and effort
+levels it accepts. [Architecture D8](docs/architecture.md#d8-data-ships-inside-the-binary-and-can-be-overlaid)
 
 ## Licence
 

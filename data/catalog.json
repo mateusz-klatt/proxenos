@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at_epoch_s": 1796080994,
+  "generated_at_epoch_s": 1796082887,
   "providers": [
     {"id": "antigravity", "models": [
       {"id": "claude-opus-5-5-high"},
@@ -20,7 +20,7 @@
     {"id": "codex", "models": [
       {"id": "gpt-6-luna", "efforts": ["high", "max"]},
       {"id": "gpt-6.2-astra", "efforts": ["medium", "xhigh"]},
-      {"id": "gpt-6.2-sol", "efforts": ["medium", "xhigh"]}
+      {"id": "gpt-6.2-sol", "efforts": ["medium", "high", "xhigh", "ultra"]}
     ]},
     {"id": "copilot", "models": [
       {"id": "gpt-5.6-sol"}
