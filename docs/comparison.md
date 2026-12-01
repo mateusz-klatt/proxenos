@@ -291,23 +291,25 @@ located and runs a provider's probe on that provider's first call (see the footp
 
 These numbers come from Linux under WSL2, not from a bare-metal Linux host: Ubuntu 26.04.1 LTS
 on kernel `6.6.87.2-microsoft-standard-WSL2` x86_64 with 16 logical CPUs, inside the same
-Windows 11 machine as the Windows results above. The Windows verifier ran the `footprint` mode
-from main `1ab47a1` between 06:46 and 06:52 UTC. No Cargo build or other benchmark ran on Windows
-or WSL during the measurement, apart from the release build of `compare_init` itself, which
-finished before the first session. The one-minute load average was 4.05 when the run started.
-It was still falling after another project's build ended at 06:46. No process was busy when
-the run started.
+Windows 11 machine as the Windows results above. Between 06:46 and 06:52 UTC the Windows
+verifier built `compare_init` in release mode from main `1ab47a1` (rustc 1.100.0, binary
+`ec107e4db99ee3fe07b2c4b848e6f5620ec21845430e0e6b2cdbd2f576b85bdb`), then ran its `footprint`
+mode. That build and another project's build, which ended at 06:46, both finished before the
+first session. No Cargo build or other benchmark ran on Windows or WSL during the sessions.
+Inside WSL2 the one-minute load average was 4.05 when the run started, and `ps` there listed no
+busy process. Windows host CPU load was not recorded.
 
 The verifier ran 21 sessions per target (1 cold and 20 warm) with the real `PATH` and home
 directory, from the home directory. The installed provider CLIs were `codex` 0.172.0, `agy`
 1.5.20, `kimi` 2.8.1, `claude` 2.1.333, `copilot` 1.0.117 and `grok` 1.0.96. A `cursor-agent`
 executable was also on `PATH`. On this host it reports the same version string as `grok`.
-All targets completed 21 of 21 sessions with one process per target. Timing percentiles use
-the 20 warm runs, and idle memory values are medians of 3 samples taken after 60 s idle.
+All targets completed 21 of 21 sessions with one process per target. Timings start at process
+launch, so the first `tools/list` time, warm and cold, includes `initialize`. Timing percentiles
+use the 20 warm runs, and idle memory values are medians of 3 samples taken after 60 s idle.
 
 Both Proxenos binaries are the release `proxenos` from the `linux_amd64` archive of their
-version. The v0.1.2 archive matched the release `checksums.txt`, and the binary extracted from
-it has the hash below. The v0.1.1 archive matched its release checksum
+version, and each archive matched its release `checksums.txt`: v0.1.2
+`245d085e06136698f2bff9435ed81c96f99c7a8e2f168a6e9ae000f24692d4c5`, v0.1.1
 `5c97a31a8ddabcfa6c49936e8ade753a641619a0fda5d6faaff275ed56cf8dcb`.
 
 | input | identity | SHA-256 |
@@ -317,10 +319,13 @@ it has the hash below. The v0.1.1 archive matched its release checksum
 | claude-delegator | 3.5.1 `server/codex/index.js` | `69e23b467ed5fd539d3804cd9a0108c80a2093bd8d0a985fdad547183bcb44cc` |
 | claude-delegator | 3.5.1 `server/agy/index.js` | `22b87ed762db04d34e90f25d6f090a352d51cfd3208b06337d9bf9f97e80053d` |
 | claude-delegator | 3.5.1 `package.json` | `a7aebf7467194df8d7b50c45b98b4c3dd400969322541dbb01b54a6043f99bea` |
+| claude-delegator | 3.5.1 `package-lock.json` | `b3aa819edd0a18da578e8edef4a44c6534394ea45e59ee5e5693466f0e3fcc97` |
 | Node | v26.13.1 | `d931c649850ffa7155b8ceffb400dc916ef325866e509cc52ae36e33e8fbb9a9` |
 
-The claude-delegator files are the copies installed on this host. Their hashes differ from the
-Windows copies listed above; this run did not compare their contents.
+The claude-delegator files are the copies in this host's Claude Code plugin cache. That
+directory is not a git checkout, so no commit is recorded. "3.5.1" is the version its
+`package.json` declares, and D12 names 3.5.0 as the baseline. Their hashes differ from the
+Windows copies listed above. This run did not compare their contents.
 
 | target | tools | initialize p50 / p95 | first `tools/list` p50 / p95 | cold init / list | private p50 | RSS p50 | idle 60 s private / RSS |
 |---|---|---|---|---|---|---|---|
@@ -338,16 +343,22 @@ such process per provider. The rows compare one process with one process and are
 multiplied.
 
 As described above, RSS sums `VmRSS` from `/proc/<pid>/status`, and private memory sums
-`Private_Clean` and `Private_Dirty` from `/proc/<pid>/smaps_rollup`. For the v0.1.1 control the
+`Private_Clean` and `Private_Dirty` from `/proc/<pid>/smaps_rollup`. Both count resident pages.
+The RSS column carries the same JSON field, `rss_bytes`, as the working set column of the
+Windows tables. The private column has the same name as in the Windows tables but measures
+something different: Windows private bytes are committed memory. Compare private memory within
+one OS only. For the v0.1.1 control the
 private figure (5.1 MiB) is above its RSS (4.5 MiB) and above the v0.1.2 private figure
 (1.4 MiB). The run records these values as read. Why they differ was not investigated.
 
-The Antigravity bridge took about 554 ms to answer `initialize` in every warm session, against
-about 36 ms for the Codex bridge on the same Node. This run measures the delay and not its
-cause.
+At warm p50 the Antigravity bridge took 554.1 ms to answer `initialize` (p95 573.5 ms, cold
+627.7 ms). The Codex bridge on the same Node took 35.6 ms (p95 37.7 ms, cold 79.4 ms). This run
+measures the delay and not its cause.
 
 ## What these results do not measure
 
 Provider turns, result quality, token cost, steady-state throughput, the first-call `--version`
-probe of v0.1.1 and later, or the cost of running several providers at once. The Linux results
-come from WSL2 on one machine. No bare-metal Linux and no macOS host was measured.
+probe of v0.1.1 and later, or the cost of running several providers at once. Only the server
+footprint was measured on Linux, under WSL2 on one machine. Paired initialization and
+process-tree cleanup were measured on Windows only. No bare-metal Linux and no macOS host was
+measured.
