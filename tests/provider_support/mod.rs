@@ -51,8 +51,11 @@ impl Fleet {
             .env("TEMP", &self.root)
             .env("TMPDIR", &self.root)
             .env("TMP", &self.root);
-        command.env_remove("XDG_STATE_HOME");
-        for key in ["HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"] {
+        command
+            .env_remove("XDG_STATE_HOME")
+            .env("APPDATA", self.root.join("appdata"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"));
+        for key in ["HOME", "USERPROFILE", "LOCALAPPDATA"] {
             command.env(key, &self.root);
         }
         command

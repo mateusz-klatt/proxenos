@@ -12,8 +12,8 @@ run through the D6 supervisor. They support D17 background delegations (`wait: f
 memory limits, and D19 persisted session settings. The shared `usage` MCP tool (D9) accepts all
 seven providers and reports where their subscription windows can be read. `proxenos
 integrate` (currently `claude-code` and `codex`) and `proxenos doctor` (D10) are implemented.
-Provider tool schemas include offline model and effort hints (D8, D13). The catalogue overlay,
-`proxenos catalog refresh` and `expert` (D15) are future work.
+Provider tool schemas include offline model and effort hints and support a user catalogue
+overlay (D8, D13). `proxenos catalog refresh` and `expert` (D15) are future work.
 Behavioural tests install the crate’s stub in a private search path. Native Cursor start and reply
 have been recorded on macOS. The full comparison with claude-delegator (beyond the `compare_init`
 initialization benchmark) remains in this milestone. Remaining client integrations, releases
@@ -755,24 +755,49 @@ the next call runs the check again and can succeed once macOS caches the verific
 The binary embeds a model catalogue with [source records](../data/README.md). In `tools/list`,
 schemas with a `model` field include sorted IDs in `examples` and `description` when the
 snapshot has an entry for the provider. Cursor accepts a model only on starts. Descriptions
-also carry the known model and effort pairings for tools that accept effort. The list needs
-no additional CLI invocation or network request. Clients that strip `examples` can still
-read the descriptions. A client that rejects the annotation may omit the tool.
+also carry the known model and effort pairings for tools that accept effort. The list needs no
+additional CLI invocation or network request. Clients may ignore hints or strip `examples`
+while keeping the descriptions. A client that rejects the annotation may omit the tool.
+Embedded snapshots can age between CLI releases.
+
+The optional `catalog.json` lives under the user's configuration directory. On Linux and
+other non-macOS Unix systems this is `$XDG_CONFIG_HOME/proxenos`, falling back to
+`~/.config/proxenos`. On macOS it is `~/Library/Preferences/proxenos`. On Windows it is
+`%APPDATA%\proxenos`. Roots must be absolute and free of `..` components. The directory
+is separate from D19 state, so the state directory's private permissions do not apply.
+`catalog.json` must be a regular file of at most 64 KiB. The reader rejects a symlink or
+reparse point at the file itself.
+
+The overlay has `schema_version: 1`, a `providers` array, and an optional nonnegative
+`generated_at_epoch_s`. Each provider row names a known `id` and may include `default_model`
+and `models`. Each model row contains an `id` and optional `efforts`. An omitted effort
+list leaves the pairing unknown. An empty list records that no effort applies. Model IDs
+follow the tool's syntax and have no surrounding whitespace. Duplicate IDs or effort levels,
+unknown keys or schema versions, and levels outside the provider's enum invalidate the file.
+Overlay rows add or replace whole model rows, and built-in models cannot be removed. The
+merged roster holds at most 32 models per provider. Each schema field gets up to 2 KiB of
+added description. Longer lists omit whole entries from the end of the sorted list and say
+that entries were omitted.
 
 - Validation checks model syntax and membership in the provider's effort enum independently
   of the catalogue. The CLI decides which models and model-effort combinations it accepts, and
   may accept IDs outside the snapshot. The catalogue cannot establish account entitlements,
   quota, compatibility with the installed CLI version, or live availability (section 4).
-- Proxenos chooses no model. A start passes an explicitly named model or omits the model flag.
-  The CLI then chooses what to run or refuses the request. A reply follows D19. The result shows
-  what was passed and, where the provider reports it, which model ran (D2).
+- On a start, an explicit model takes precedence over the user's configured default, which
+  can be outside the catalogue. When both are absent, Proxenos omits the model flag and the
+  CLI decides what to run. The start schema names a configured default in its description.
+  Replies follow D19. The result shows what was passed and, where the provider reports it,
+  which model ran (D2).
 - A catalogue entry never widens what a provider is declared to enforce (D5).
 
-The user overlay and diagnostics are proposed for the next stage (D13). The overlay would let
-the user supply a default for starts that omit a model and let `doctor` flag an older snapshot.
+Listing tools or starting a delegation without a model first loads the overlay on a shared
+worker. A cancelled or timed-out request leaves that read running for other callers.
+Initialization and discovery require no overlay I/O. Invalid or unreadable files fall back
+to the embedded catalogue and cause one warning on MCP standard error. Older valid files
+still apply and warn only in `doctor` (D10). Restart the server to pick up edits.
+
 A later `proxenos catalog refresh` would collect models from CLIs that can list them without
-inference. It would keep generated data apart from user-written data. Role texts and file-backed
-roles are separate work (D15).
+inference and keep generated data apart from user-written data. Roles are separate work (D15).
 
 The point on the model is [ADR 002](adr/002-proxenos-chooses-no-model.md), which the owner accepted
 on 2026-11-25. Until vote 6 it read "the default model of each provider is the strongest one it
@@ -1015,6 +1040,12 @@ implement the Claude Code registration and health check:
   signals and `finish_reap`'s 2-second reap limit so the child and its descendants are stopped. Output is text by default or
   schema-versioned JSON with `--json`, with each check reported as `ok`, `warn`, or `fail`; exit
   status is 0 when no check fails and 1 otherwise.
+
+After `state_dir.permissions`, `catalog.overlay` checks the separate user configuration
+file (D8). It reports `ok` for a missing, current or undated valid file. It reports `warn`
+for an unavailable configuration root, an invalid or unreadable file, or a valid file older
+than the embedded snapshot. Older valid files still apply. The diagnostic explains that
+`catalog.json` must be a regular file when the leaf is a symlink or reparse point.
 
 Codex CLI registration uses `proxenos integrate codex [--remove]`. It works on the user
 `config.toml` under `CODEX_HOME` or the default `~/.codex` directory. Proxenos registers the
@@ -1359,8 +1390,8 @@ The order of work:
    the Codex and Antigravity providers; the Claude Code registration. All of it through the
    compiled binary against stub CLIs, at full coverage on three platforms.
 2. The other five providers, and the comparison with claude-delegator.
-3. `usage` and the catalogue. The embedded catalogue now supplies provider schema hints. The
-   staging of the user overlay with diagnostics, then embedded roles with persisted replies, is
+3. `usage` and the catalogue. The embedded catalogue and user overlay supply provider schema
+   hints, optional user defaults and diagnostics. The staging of embedded roles with persisted replies is
    proposed pending owner acceptance under [ADR 001](adr/001-decisions-by-the-families-that-can-answer.md).
    Catalogue refresh follows once no-cost CLI discovery has been measured.
 4. Registration for the other six clients, and `doctor`.
@@ -1529,7 +1560,9 @@ No memory limit applies unless the caller sets `memory_limit_bytes`.
 
 A reply is started with those settings of its start that the provider's reply command accepts
 (D5): model, effort, directory, access, role and mode, unless the reply says otherwise. Proxenos
-reapplies what it passed at the start. Which model actually ran is what the provider reports.
+reapplies what it passed at the start, including a model supplied by the overlay (D8).
+Changing the overlay after a restart affects new starts. Which model actually ran is
+what the provider reports.
 With claude-delegator each provider needed different settings repeated, and a forgotten one
 silently changed the model.
 
@@ -1686,9 +1719,10 @@ scope of Iris claims.
   its arguments. A nested Proxenos started that way sees no marker and accepts the call. Nor can
   the guard stop a nested call made through a different delegator that does not check these
   variables.
-- A start without a model leaves selection to the provider's CLI (D8). The CLI may run its own
-  default or refuse to start. A CLI update or configuration change can change the default.
-  Replies follow D19. A named model is a request, and the result identifies the model that ran
+- A start without an explicit model or a user-configured default leaves selection to the
+  provider's CLI (D8). The CLI may run its own default or refuse to start. A CLI update or
+  configuration change can change the default. Replies follow D19. A named model is a request,
+  and the result identifies the model that ran
   only where the provider reports it. The offline catalogue can't tell which models or effort
   levels are available to a particular account, CLI version or quota window.
 - A call with `wait: true` lasts as long as its delegation. A client that limits the time of one

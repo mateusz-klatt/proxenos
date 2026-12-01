@@ -301,9 +301,9 @@ impl Provider {
         }
     }
 
-    pub fn tool(&self, reply: bool) -> ToolSpec {
+    pub fn tool(&self, reply: bool, catalogue: &crate::catalog::Catalog) -> ToolSpec {
         let mut fields = self.fields(reply);
-        crate::catalog::annotate(self.name, &mut fields);
+        catalogue.annotate(self.name, reply, &mut fields);
         let schema = json!({"type":"object","properties":fields,"required":Self::required(reply),"additionalProperties":false});
         ToolSpec {
             name: if reply {

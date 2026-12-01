@@ -330,7 +330,7 @@ fn require_regular(meta: &fs::Metadata) -> io::Result<()> {
     if !is_regular_file(meta) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "session path is not a regular file",
+            "path is not a regular file",
         ));
     }
     Ok(())
@@ -393,9 +393,14 @@ fn read_provider_session(state_dir: &Path, provider: &str, thread_id: &str) -> i
 }
 
 fn read_session_file(path: &Path) -> io::Result<Vec<u8>> {
+    read_regular_bounded(path, MAX_SESSION_BYTES)
+}
+
+/// Read a regular file without following leaf links. One extra byte detects oversize input.
+pub fn read_regular_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let file = open_regular_read(path)?;
     let mut bytes = Vec::new();
-    file.take(MAX_SESSION_BYTES + 1).read_to_end(&mut bytes)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 

@@ -145,6 +145,7 @@ fn fresh_registration_round_trips_through_doctor_and_remove() {
         [
             "codex.registration",
             "state_dir.permissions",
+            "catalog.overlay",
             "codex.handshake"
         ]
     );
@@ -598,6 +599,7 @@ fn old_manifest_and_claude_only_report_survive_codex_install_and_remove() {
         [
             "claude-code.registration",
             "state_dir.permissions",
+            "catalog.overlay",
             "claude-code.handshake"
         ]
     );
@@ -620,6 +622,7 @@ fn old_manifest_and_claude_only_report_survive_codex_install_and_remove() {
             "claude-code.registration",
             "codex.registration",
             "state_dir.permissions",
+            "catalog.overlay",
             "claude-code.handshake",
             "codex.handshake"
         ]

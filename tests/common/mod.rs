@@ -60,12 +60,14 @@ impl Server {
             "PATH",
             "HOME",
             "USERPROFILE",
-            "APPDATA",
             "LOCALAPPDATA",
             "XDG_STATE_HOME",
         ] {
             command.env(key, &absent);
         }
+        command
+            .env("APPDATA", absent.join("appdata"))
+            .env("XDG_CONFIG_HOME", absent.join("config"));
         for (key, _) in std::env::vars_os() {
             let name = key.to_string_lossy().to_ascii_uppercase();
             if name.starts_with("PROXENOS_")

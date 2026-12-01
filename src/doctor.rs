@@ -87,6 +87,28 @@ struct RegisteredCommand {
     args: Vec<String>,
 }
 
+fn check_catalog_overlay() -> Check {
+    use crate::catalog::OverlayStatus;
+    let (_, overlay) = crate::catalog::load();
+    let (status, message) = match overlay {
+        OverlayStatus::Missing => (
+            Status::Ok,
+            "No catalog.json overlay. Using the embedded catalogue.",
+        ),
+        OverlayStatus::Current => (Status::Ok, "The catalog.json overlay is valid."),
+        OverlayStatus::Stale => (
+            Status::Warn,
+            "The catalog.json overlay is older than the embedded snapshot. It still applies.",
+        ),
+        OverlayStatus::Unconfigured => (
+            Status::Warn,
+            "No clean absolute configuration root is available for catalog.json.",
+        ),
+        OverlayStatus::Invalid(reason) => (Status::Warn, reason),
+    };
+    Check::new("catalog.overlay", status, message, None)
+}
+
 #[derive(Clone, Copy)]
 enum IntegrationClient<'a> {
     ClaudeCode,
@@ -701,6 +723,7 @@ pub fn run(json_output: bool) -> (bool, String) {
         )),
     }
     let state_check = check_state_dir();
+    let catalogue_check = check_catalog_overlay();
 
     let runtime = tokio::runtime::Runtime::new().expect("the async runtime starts");
     let (cli_checks, handshake_checks) = runtime.block_on(async {
@@ -743,6 +766,7 @@ pub fn run(json_output: bool) -> (bool, String) {
     runtime.shutdown_timeout(Duration::from_millis(500));
 
     checks.push(state_check);
+    checks.push(catalogue_check);
     checks.extend(cli_checks);
     checks.extend(handshake_checks);
 

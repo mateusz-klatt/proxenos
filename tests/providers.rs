@@ -7,6 +7,8 @@ mod accounting;
 mod antigravity;
 #[path = "mcp/background.rs"]
 mod background;
+#[path = "mcp/catalog.rs"]
+mod catalog;
 #[path = "mcp/claude.rs"]
 mod claude;
 #[path = "mcp/codex.rs"]
@@ -88,7 +90,7 @@ fn both_pairs_and_shared_tools_are_listed_with_their_own_capabilities() {
             );
             assert_eq!(
                 fields["effort"]["description"],
-                "Catalogue effort hints include gpt-6-luna (high, max), gpt-6.2-astra (medium, xhigh), gpt-6.2-sol (medium, xhigh). The CLI decides compatibility."
+                "Catalogue effort hints include gpt-6-luna (high, max), gpt-6.2-astra (medium, xhigh), gpt-6.2-sol (medium, high, xhigh, ultra). The CLI decides compatibility."
             );
         }
         assert!(fields["access"]["description"].as_str().unwrap().contains(
