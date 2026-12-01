@@ -13,7 +13,7 @@ fn overlay_path(sb: &Sandbox) -> PathBuf {
     let base = sb.home.join("Library/Preferences");
     #[cfg(windows)]
     let base = sb.root.join("appdata");
-    base.join("proxenos/catalog.json")
+    base.join("proxenos").join("catalog.json")
 }
 
 fn check(mut command: Command, status: &str, message: &str) -> Value {

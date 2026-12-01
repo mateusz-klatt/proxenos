@@ -19,7 +19,7 @@ fn overlay_path(fleet: &Fleet) -> PathBuf {
     let base = fleet.root.join("Library/Preferences");
     #[cfg(windows)]
     let base = fleet.root.join("appdata");
-    base.join("proxenos/catalog.json")
+    base.join("proxenos").join("catalog.json")
 }
 
 fn write_overlay(fleet: &Fleet, overlay: Value) {
