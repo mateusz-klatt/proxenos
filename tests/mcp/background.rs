@@ -1726,7 +1726,7 @@ fn antigravity_wait_bound_returns_result_when_fast_and_hands_off_when_slow() {
     cancel_server.initialize("2025-11-25");
 
     let started = Instant::now();
-    cancel_server.send_call(10, "kimi", json!({"prompt": "cancel before bound"}));
+    cancel_server.start_call(10, "kimi", json!({"prompt": "cancel before bound"}));
     let cancel_lock = lock_file(&cancel_lock_path);
     assert!(!is_free(&cancel_lock));
     cancel_server.send(&json!({
