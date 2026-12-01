@@ -12,7 +12,7 @@ looks after other agents.
 **What works:**
 - seven provider adapters, including Cursor Agent with a recorded native start and reply on macOS;
 - start and reply tools for each, with remembered sessions;
-- background delegations with `await` and `cancel`; a finished result whose body has been evicted reports `expired` with a tombstone, and `unknown` is kept for handles this server never issued;
+- background delegations with `await` and `cancel`; a finished result whose body has been evicted reports `expired`, with a tombstone while the tombstone is retained (then `tombstone: null`), and `unknown` is kept for handles the current server process never issued;
 - process-tree supervision with resource accounting;
 - a result envelope with one top-level `failure`;
 - withholding of sign-in material from failure text;
