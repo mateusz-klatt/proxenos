@@ -17,3 +17,10 @@ upstream service availability failures reported by a CLI, and surface the provid
 error text in `reported.diagnostic`. This records what the provider CLI reported; it cannot
 establish whether a retry will succeed, whether other providers or endpoints are reachable, or
 whether tool calls ran earlier in the session before the transport failure.
+
+Compatibility: the envelope keeps `schema_version: 1`. A client that matches `failure.kind`
+exhaustively sees a value it did not know before; runs that used to report `unknown` or
+`abnormal_exit` for these errors now report `transport`. A client that branches only on whether
+the top-level `failure` is `null` is unaffected. In the same change, a Copilot run that completed
+its final answer and then exited non-zero now reports success instead of `abnormal_exit`, with the
+exit code kept in `observed`.
