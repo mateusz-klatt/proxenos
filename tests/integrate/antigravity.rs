@@ -1049,7 +1049,12 @@ fn parent_directory_link_is_bound_and_retargeted_or_dangling_parent_refused() {
     fs::write(sb_file.home.join(".gemini"), "not-a-directory").unwrap();
     let file_parent = run(&sb_file, INSTALL);
     assert_eq!(file_parent.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&file_parent.stderr).contains("is not a directory"));
+    let file_parent_stderr = String::from_utf8_lossy(&file_parent.stderr);
+    assert!(
+        file_parent_stderr.contains("Antigravity MCP configuration path")
+            && file_parent_stderr.contains("is not a directory."),
+        "{file_parent_stderr}"
+    );
     assert!(!sb_file.manifest_path().exists());
 }
 

@@ -16,8 +16,8 @@ use serde_json::{Map, Value, json};
 use crate::state;
 
 pub use antigravity::{
-    AntigravityPermissionsReport, check_antigravity_permissions, integrate_antigravity,
-    read_antigravity_registration, remove_antigravity,
+    check_antigravity_permissions, integrate_antigravity, read_antigravity_registration,
+    remove_antigravity,
 };
 pub use codex::{integrate_codex, read_codex_registration, remove_codex};
 

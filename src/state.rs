@@ -115,8 +115,12 @@ fn resolve_config_directory(path: &Path, source: &str) -> Result<PathBuf, String
     // so a dangling directory alias is refused instead of treated as another missing component.
     let mut ancestor = path;
     while let Some(parent) = ancestor.parent()
-        && fs::symlink_metadata(ancestor)
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        && fs::symlink_metadata(ancestor).is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            )
+        })
     {
         ancestor = parent;
     }
