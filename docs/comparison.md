@@ -287,8 +287,67 @@ probe of each found CLI before it returned the list. v0.1.1 returns the list onc
 located and runs a provider's probe on that provider's first call (see the footprint notes of
 2026-11-27 above). The probe cost moves to the first call; this run does not measure it.
 
+## Results: Linux (WSL2), 2026-12-01, v0.1.2
+
+These numbers come from Linux under WSL2, not from a bare-metal Linux host: Ubuntu 26.04.1 LTS
+on kernel `6.6.87.2-microsoft-standard-WSL2` x86_64 with 16 logical CPUs, inside the same
+Windows 11 machine as the Windows results above. The Windows verifier ran the `footprint` mode
+from main `1ab47a1` between 06:46 and 06:52 UTC. No Cargo build or other benchmark ran on Windows
+or WSL during the measurement, apart from the release build of `compare_init` itself, which
+finished before the first session. The one-minute load average was 4.05 when the run started.
+It was still falling after another project's build ended at 06:46. No process was busy when
+the run started.
+
+The verifier ran 21 sessions per target (1 cold and 20 warm) with the real `PATH` and home
+directory, from the home directory. The installed provider CLIs were `codex` 0.172.0, `agy`
+1.5.20, `kimi` 2.8.1, `claude` 2.1.333, `copilot` 1.0.117 and `grok` 1.0.96. A `cursor-agent`
+executable was also on `PATH`. On this host it reports the same version string as `grok`.
+All targets completed 21 of 21 sessions with one process per target. Timing percentiles use
+the 20 warm runs, and idle memory values are medians of 3 samples taken after 60 s idle.
+
+Both Proxenos binaries are the release `proxenos` from the `linux_amd64` archive of their
+version. The v0.1.2 archive matched the release `checksums.txt`, and the binary extracted from
+it has the hash below. The v0.1.1 archive matched its release checksum
+`5c97a31a8ddabcfa6c49936e8ade753a641619a0fda5d6faaff275ed56cf8dcb`.
+
+| input | identity | SHA-256 |
+|---|---|---|
+| Proxenos | v0.1.2 release `proxenos` (linux_amd64) | `6bde22f78b983394518ea8c2701b90c81ed1eff28dc192c308a102f3aaa3ccbd` |
+| Proxenos control | v0.1.1 release `proxenos` (linux_amd64) | `4981f6352c0c46ee4afaef82ea073342cb7fbc6c03247d7cb756f497d63810fb` |
+| claude-delegator | 3.5.1 `server/codex/index.js` | `69e23b467ed5fd539d3804cd9a0108c80a2093bd8d0a985fdad547183bcb44cc` |
+| claude-delegator | 3.5.1 `server/agy/index.js` | `22b87ed762db04d34e90f25d6f090a352d51cfd3208b06337d9bf9f97e80053d` |
+| claude-delegator | 3.5.1 `package.json` | `a7aebf7467194df8d7b50c45b98b4c3dd400969322541dbb01b54a6043f99bea` |
+| Node | v26.13.1 | `d931c649850ffa7155b8ceffb400dc916ef325866e509cc52ae36e33e8fbb9a9` |
+
+The claude-delegator files are the copies installed on this host. Their hashes differ from the
+Windows copies listed above; this run did not compare their contents.
+
+| target | tools | initialize p50 / p95 | first `tools/list` p50 / p95 | cold init / list | private p50 | RSS p50 | idle 60 s private / RSS |
+|---|---|---|---|---|---|---|---|
+| Proxenos 0.1.2 | 15 | 1.8 / 2.0 ms | 2.8 / 3.0 ms | 2.7 / 8.9 ms | 1.4 MiB | 4.9 MiB | 1.4 / 4.9 MiB |
+| Proxenos 0.1.1 (control) | 13 | 1.7 / 2.1 ms | 2.5 / 3.1 ms | 2.5 / 3.6 ms | 5.1 MiB | 4.5 MiB | 5.1 / 4.5 MiB |
+| claude-delegator Codex server | 2 | 35.6 / 37.7 ms | 35.9 / 38.0 ms | 79.4 / 79.7 ms | 11.6 MiB | 51.2 MiB | 11.5 / 51.2 MiB |
+| claude-delegator Antigravity server | 2 | 554.1 / 573.5 ms | 554.3 / 573.8 ms | 627.7 / 628.0 ms | 11.5 MiB | 51.2 MiB | 11.5 / 51.2 MiB |
+
+Each row is one server process. Started for Claude Code, a Proxenos process lists a start and a
+reply tool for each provider it locates other than the client's own, plus `await`, `cancel` and
+`usage`. v0.1.2 found six such providers (15 tools), including Cursor, because a `cursor-agent`
+executable is on `PATH`. v0.1.1 has no Cursor provider and found five (13 tools). A
+claude-delegator process is one bridge for one provider, with 2 tools, so that design runs one
+such process per provider. The rows compare one process with one process and are not
+multiplied.
+
+As described above, RSS sums `VmRSS` from `/proc/<pid>/status`, and private memory sums
+`Private_Clean` and `Private_Dirty` from `/proc/<pid>/smaps_rollup`. For the v0.1.1 control the
+private figure (5.1 MiB) is above its RSS (4.5 MiB) and above the v0.1.2 private figure
+(1.4 MiB). The run records these values as read. Why they differ was not investigated.
+
+The Antigravity bridge took about 554 ms to answer `initialize` in every warm session, against
+about 36 ms for the Codex bridge on the same Node. This run measures the delay and not its
+cause.
+
 ## What these results do not measure
 
 Provider turns, result quality, token cost, steady-state throughput, the first-call `--version`
-probe of v0.1.1, or the cost of running several providers at once. All result tables in this
-document cover Windows only.
+probe of v0.1.1 and later, or the cost of running several providers at once. The Linux results
+come from WSL2 on one machine. No bare-metal Linux and no macOS host was measured.
