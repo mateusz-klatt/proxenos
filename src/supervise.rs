@@ -232,8 +232,10 @@ async fn run_inner(
 ) -> io::Result<Finished> {
     let started = Instant::now();
     #[cfg(feature = "test-tools")]
-    let test_failure = std::env::var_os("PROXENOS_TEST_SUPERVISION_FAILURE_FILE")
-        .and_then(|path| std::fs::read_to_string(path).ok());
+    let test_failure = match std::env::var_os("PROXENOS_TEST_SUPERVISION_FAILURE_FILE") {
+        Some(path) => tokio::fs::read_to_string(path).await.ok(),
+        None => None,
+    };
     #[cfg(feature = "test-tools")]
     let test_failure = test_failure.as_deref().filter(|mode| {
         mode.starts_with("version-") == launch.args.last().is_some_and(|arg| arg == "--version")
