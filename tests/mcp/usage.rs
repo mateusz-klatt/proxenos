@@ -866,6 +866,34 @@ fn codex_requires_a_matching_rpc_response_and_keeps_account_errors_private() {
 }
 
 #[test]
+fn codex_reports_unavailable_when_the_app_server_closes_stdin_after_initialize() {
+    let fleet = Fleet::new(&["codex"]);
+    fleet.script(
+        "codex",
+        json!([{
+            "rpc": [{
+                "expect": "initialize",
+                "close_input": true,
+                "send": format!("{}\n", json!({"id":1,"result":{"userAgent":"synthetic-fixture"}}))
+            }]
+        }]),
+    );
+    let mut server = fleet.server("claude");
+    assert_eq!(
+        usage(&mut server, json!({"providers":["codex"]})),
+        json!({"codex":{"status":"unavailable","reason":"unavailable"}})
+    );
+    let records = fleet.records();
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[0]["args"], json!(["--version"]));
+    assert_eq!(
+        records[1]["args"],
+        json!(["app-server", "--listen", "stdio://"])
+    );
+    fleet.assert_steps_remaining("codex", 0);
+}
+
+#[test]
 fn a_reported_account_error_allows_the_app_server_to_exit_normally() {
     let fleet = Fleet::new(&["codex"]);
     let lock = fleet.root.join("rpc-error");
