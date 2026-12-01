@@ -1892,7 +1892,9 @@ fn antigravity_host_lock_errors_do_not_block_or_starve_pool_when_stderr_is_full(
     let chunks = Arc::new(AtomicUsize::new(0));
     let chunks_written = Arc::clone(&chunks);
     let filler = std::thread::spawn(move || {
-        let buf = [b'x'; 4096];
+        // Use a small chunk so Windows's 4 KiB default anonymous pipe buffer accepts multiple
+        // writes before blocking on saturation.
+        let buf = [b'x'; 256];
         while stderr_fill.write_all(&buf).is_ok() {
             chunks_written.fetch_add(1, Ordering::Relaxed);
         }
