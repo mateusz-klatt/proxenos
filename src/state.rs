@@ -74,8 +74,7 @@ pub fn claude_settings_path() -> Result<PathBuf, String> {
                     .to_owned(),
             );
         }
-        let normalized: PathBuf = dir.components().collect();
-        return Ok(normalized.join("settings.json"));
+        return Ok(dir.join("settings.json"));
     }
     Ok(home_dir()?.join(".claude").join("settings.json"))
 }
@@ -90,12 +89,14 @@ pub fn antigravity_settings_path() -> Result<PathBuf, String> {
     Ok(directory.join("mcp_config.json"))
 }
 
-/// Returns Antigravity CLI's user `settings.json` path (`<HOME>/.gemini/antigravity-cli/settings.json`).
+/// Returns Antigravity CLI's user `settings.json` path (`<HOME>/.gemini/antigravity-cli/settings.json`),
+/// binding ownership to the resolved parent configuration directory.
 pub fn antigravity_cli_settings_path() -> Result<PathBuf, String> {
-    Ok(home_dir()?
-        .join(".gemini")
-        .join("antigravity-cli")
-        .join("settings.json"))
+    let directory = resolve_config_directory(
+        &home_dir()?.join(".gemini").join("antigravity-cli"),
+        "Antigravity CLI settings",
+    )?;
+    Ok(directory.join("settings.json"))
 }
 
 /// Resolves the Codex user configuration file. An explicit CODEX_HOME names an existing

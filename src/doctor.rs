@@ -126,7 +126,7 @@ fn check_antigravity_permissions() -> Check {
                 "antigravity.permissions",
                 Status::Ok,
                 format!(
-                    "{} allows `mcp(proxenos/*)` in `permissions.allow`.",
+                    "{} allows `mcp(proxenos/*)` in `permissions.allow` (a matching `permissions.deny` rule can still block MCP tools).",
                     path.display()
                 ),
                 details,
@@ -299,13 +299,6 @@ fn read_claude_registration(settings_path: &Path) -> Result<RegisteredCommand, S
     })
 }
 
-fn installed_clients() -> Result<BTreeMap<String, Value>, integrate::IntegrateError> {
-    match state::state_dir() {
-        Some(dir) => integrate::read_installed_clients(&dir),
-        None => Ok(BTreeMap::new()),
-    }
-}
-
 fn registration_clients(installed: &BTreeMap<String, Value>) -> Vec<IntegrationClient<'_>> {
     let codex = installed.get("codex");
     let antigravity = installed.get(integrate::CLIENT_ANTIGRAVITY);
@@ -369,12 +362,17 @@ fn check_registration(client: IntegrationClient<'_>) -> (Check, Option<Registere
     (Check::new(name, status, message, Some(details)), Some(reg))
 }
 
-fn check_state_dir() -> Check {
+fn check_state_dir() -> (Check, Option<PathBuf>) {
     let dir = match state::require_state_dir() {
         Ok(path) => path,
-        Err(message) => return Check::new("state_dir.permissions", Status::Fail, message, None),
+        Err(message) => {
+            return (
+                Check::new("state_dir.permissions", Status::Fail, message, None),
+                None,
+            );
+        }
     };
-    match fs::symlink_metadata(&dir) {
+    let check = match fs::symlink_metadata(&dir) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Check::new(
             "state_dir.permissions",
             Status::Warn,
@@ -388,7 +386,9 @@ fn check_state_dir() -> Check {
             None,
         ),
         Ok(meta) => check_state_dir_metadata(&dir, &meta),
-    }
+    };
+    let safe_dir = (check.status != Status::Fail).then_some(dir);
+    (check, safe_dir)
 }
 
 #[cfg(unix)]
@@ -746,10 +746,13 @@ async fn check_handshake(
 pub fn run(json_output: bool) -> (bool, String) {
     let mut checks = Vec::new();
     let mut registrations = Vec::new();
-    let installed = installed_clients();
-    match &installed {
-        Ok(installed) => {
-            for client in registration_clients(installed) {
+    let (state_check, safe_state_dir) = check_state_dir();
+    match safe_state_dir
+        .as_deref()
+        .map(integrate::read_installed_clients)
+    {
+        Some(Ok(installed)) => {
+            for client in registration_clients(&installed) {
                 let (check, registration) = check_registration(client);
                 checks.push(check);
                 if matches!(client, IntegrationClient::Antigravity(_)) {
@@ -758,14 +761,19 @@ pub fn run(json_output: bool) -> (bool, String) {
                 registrations.push((client, registration));
             }
         }
-        Err(error) => checks.push(Check::new(
+        Some(Err(error)) => checks.push(Check::new(
             "integration.manifest",
             Status::Fail,
             error.to_string(),
             None,
         )),
+        None => checks.push(Check::new(
+            "integration.manifest",
+            Status::Fail,
+            "Skipped reading integration manifest because the state directory failed safety checks.",
+            None,
+        )),
     }
-    let state_check = check_state_dir();
     let catalogue_check = check_catalog_overlay();
 
     let runtime = tokio::runtime::Runtime::new().expect("the async runtime starts");

@@ -13,8 +13,8 @@ use super::{
     ServerRegistration, backups_dir, begin_client_install, begin_client_remove,
     check_settings_location, commit_client_install, finish_client_removal, io_err,
     open_registered_settings, parse_validated_record, pending_previous_registration,
-    plan_settings_backup, read_optional, remove_if_exists, sha256_hex, shared_created_dirs,
-    write_manifest,
+    plan_settings_backup, read_optional, read_verified_backup, remove_if_exists, sha256_hex,
+    shared_created_dirs, write_manifest, write_new_backup,
 };
 use crate::state;
 
@@ -58,6 +58,8 @@ struct Record {
     settings_symlink_target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     backup_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     settings_written_sha256: Option<String>,
     entries: ServerRegistration,
@@ -434,11 +436,15 @@ pub fn integrate_codex() -> Result<String, IntegrateError> {
             .and_then(|record| record.backup_path.as_deref()),
         existing
             .as_ref()
+            .and_then(|record| record.backup_sha256.clone()),
+        existing
+            .as_ref()
             .and_then(|record| record.settings_written_sha256.clone()),
         data.is_some()
             && !settings_created
             && current.is_none()
             && existing.as_ref().is_none_or(|record| record.pending),
+        data.as_ref().map(|file| file.bytes.as_slice()),
         writing.as_deref().map(str::as_bytes),
     )?;
 
@@ -456,7 +462,8 @@ pub fn integrate_codex() -> Result<String, IntegrateError> {
         state::plan_private_dir_tree(&ctx.state_dir, &backup_plan.backup_dir, &mut created_dirs)
             .map_err(io_err(&backup_plan.backup_dir))?;
     }
-    let created_dirs = shared_created_dirs(&ctx.state_dir, config_dir, &ctx.manifest, created_dirs);
+    let created_dirs =
+        shared_created_dirs(&ctx.state_dir, &[config_dir], &ctx.manifest, created_dirs);
 
     let mut record = Record {
         client: CLIENT.to_owned(),
@@ -467,6 +474,7 @@ pub fn integrate_codex() -> Result<String, IntegrateError> {
         settings_is_symlink: ctx.resolved.symlink_target.is_some(),
         settings_symlink_target: ctx.resolved.symlink_target.clone(),
         backup_path: backup_plan.backup_path,
+        backup_sha256: backup_plan.backup_sha256,
         settings_written_sha256: backup_plan.settings_written_sha256,
         entries: ctx.entry.clone(),
         previous_entries,
@@ -484,8 +492,7 @@ pub fn integrate_codex() -> Result<String, IntegrateError> {
         let source = data
             .as_ref()
             .expect("backup requires an existing configuration");
-        state::write_atomic(&backup_plan.backup, &source.bytes, None)
-            .map_err(io_err(&backup_plan.backup))?;
+        write_new_backup(&backup_plan.backup, &source.bytes)?;
     }
     if let Some(text) = &writing {
         state::ensure_private_dir_tree(config_dir, config_dir).map_err(io_err(config_dir))?;
@@ -529,8 +536,9 @@ pub fn remove_codex() -> Result<String, IntegrateError> {
             }
             let restored = if recorded_backup
                 && ctx.record.settings_written_sha256.as_deref() == Some(&sha256_hex(&data.bytes))
+                && let Some(expected_backup_sha) = ctx.record.backup_sha256.as_deref()
             {
-                read_config(&backup)?.map(|file| file.bytes)
+                read_verified_backup(&backup, expected_backup_sha)?
             } else {
                 None
             };
@@ -546,12 +554,16 @@ pub fn remove_codex() -> Result<String, IntegrateError> {
             }
         }
     }
+    let backups: Vec<&str> = recorded_backup
+        .then_some(backup_string.as_str())
+        .into_iter()
+        .collect();
     finish_client_removal(
         &mut ctx.manifest,
         &ctx.manifest_file,
         CLIENT,
         &ctx.record.created_dirs,
-        recorded_backup.then_some(backup_string.as_str()),
+        &backups,
     )?;
     Ok("Removed Proxenos Codex integration.\n".to_owned())
 }
