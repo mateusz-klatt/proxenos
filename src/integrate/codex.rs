@@ -481,11 +481,6 @@ pub fn integrate_codex() -> Result<String, IntegrateError> {
         created_dirs,
     };
 
-    state::ensure_private_dir_tree(&ctx.state_dir, &integrate_dir)
-        .map_err(io_err(&integrate_dir))?;
-    ctx.manifest.insert(CLIENT, &record);
-    write_manifest(&ctx.manifest_file, &ctx.manifest)?;
-
     if backup_plan.need_backup {
         state::ensure_private_dir_tree(&ctx.state_dir, &backup_plan.backup_dir)
             .map_err(io_err(&backup_plan.backup_dir))?;
@@ -494,6 +489,10 @@ pub fn integrate_codex() -> Result<String, IntegrateError> {
             .expect("backup requires an existing configuration");
         write_new_backup(&backup_plan.backup, &source.bytes)?;
     }
+    state::ensure_private_dir_tree(&ctx.state_dir, &integrate_dir)
+        .map_err(io_err(&integrate_dir))?;
+    ctx.manifest.insert(CLIENT, &record);
+    write_manifest(&ctx.manifest_file, &ctx.manifest)?;
     if let Some(text) = &writing {
         state::ensure_private_dir_tree(config_dir, config_dir).map_err(io_err(config_dir))?;
         state::write_atomic(
@@ -526,6 +525,12 @@ pub fn remove_codex() -> Result<String, IntegrateError> {
     let backup = backup_file(&ctx.state_dir);
     let backup_string = state::path_string(&backup).map_err(io_err(&backup))?;
     let recorded_backup = ctx.record.backup_path.as_deref() == Some(&backup_string);
+    let verified_backup =
+        if recorded_backup && let Some(expected_backup_sha) = ctx.record.backup_sha256.as_deref() {
+            read_verified_backup(&backup, expected_backup_sha, None)?
+        } else {
+            None
+        };
     if let Some(data) = read_config(&ctx.resolved.target)? {
         let doc = parse_config(&ctx.path, Some(&data))?;
         if let Some(current) =
@@ -534,28 +539,35 @@ pub fn remove_codex() -> Result<String, IntegrateError> {
             if !ctx.record.owns(current) {
                 return Err(modified(&ctx.path, "remove"));
             }
-            let restored = if recorded_backup
-                && ctx.record.settings_written_sha256.as_deref() == Some(&sha256_hex(&data.bytes))
-                && let Some(expected_backup_sha) = ctx.record.backup_sha256.as_deref()
+            let restored = if ctx.record.settings_written_sha256.as_deref()
+                == Some(&sha256_hex(&data.bytes))
             {
-                read_verified_backup(&backup, expected_backup_sha)?
+                verified_backup.as_deref()
             } else {
                 None
             };
-            let bytes = restored.unwrap_or_else(|| remove_registration(&doc, current).into_bytes());
+            let semantic;
+            let bytes = match restored {
+                Some(original) => original,
+                None => {
+                    semantic = remove_registration(&doc, current).into_bytes();
+                    &semantic
+                }
+            };
             if ctx.record.settings_created
                 && ctx.resolved.symlink_target.is_none()
                 && bytes.iter().all(u8::is_ascii_whitespace)
             {
                 remove_if_exists(&ctx.path)?;
             } else {
-                state::write_atomic(&ctx.resolved.target, &bytes, data.mode)
+                state::write_atomic(&ctx.resolved.target, bytes, data.mode)
                     .map_err(io_err(&ctx.resolved.target))?;
             }
         }
     }
-    let backups: Vec<&str> = recorded_backup
-        .then_some(backup_string.as_str())
+    let backups: Vec<&str> = verified_backup
+        .as_ref()
+        .map(|_| backup_string.as_str())
         .into_iter()
         .collect();
     finish_client_removal(
@@ -565,7 +577,13 @@ pub fn remove_codex() -> Result<String, IntegrateError> {
         &ctx.record.created_dirs,
         &backups,
     )?;
-    Ok("Removed Proxenos Codex integration.\n".to_owned())
+    let mut message = "Removed Proxenos Codex integration.\n".to_owned();
+    if recorded_backup && ctx.record.backup_sha256.is_none() {
+        message.push_str(&format!(
+            "Left legacy backup {backup_string} in place because the manifest has no backup digest.\n"
+        ));
+    }
+    Ok(message)
 }
 
 pub fn read_codex_registration(

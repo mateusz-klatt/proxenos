@@ -31,21 +31,31 @@ fn run(sb: &Sandbox, args: &[&str]) -> Output {
 }
 
 fn config_path(sb: &Sandbox) -> PathBuf {
-    sb.home.join(".gemini/config/mcp_config.json")
+    sb.home
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json")
 }
 
 fn cli_settings_path(sb: &Sandbox) -> PathBuf {
-    sb.home.join(".gemini/antigravity-cli/settings.json")
+    sb.home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json")
 }
 
 fn backup_path(sb: &Sandbox) -> PathBuf {
     sb.state_dir()
-        .join("integrate/backups/antigravity-mcp-config.json")
+        .join("integrate")
+        .join("backups")
+        .join("antigravity-mcp-config.json")
 }
 
 fn cli_backup_path(sb: &Sandbox) -> PathBuf {
     sb.state_dir()
-        .join("integrate/backups/antigravity-cli-settings.json")
+        .join("integrate")
+        .join("backups")
+        .join("antigravity-cli-settings.json")
 }
 
 fn try_directory_link(target: &Path, link: &Path) -> io::Result<bool> {
@@ -1398,16 +1408,23 @@ fn antigravity_cli_permissions_check_warns_without_failing_and_never_exposes_con
     // directory at path, FIFO (Unix), and >1 MiB file all warn, never fail, and never expose
     // settings contents.
     let secret = "SECRET-DO-NOT-PRINT-IN-DOCTOR";
-    write_config(&settings, &format!("{{broken {secret}"));
-    let doc_malformed = run(&sb, DOCTOR);
-    assert_success(&doc_malformed);
-    let rep_malformed = report(&doc_malformed);
-    assert_eq!(
-        find_check(&rep_malformed, "antigravity.permissions")["status"],
-        "warn"
-    );
-    assert!(!String::from_utf8_lossy(&doc_malformed.stdout).contains(secret));
-    assert!(!String::from_utf8_lossy(&doc_malformed.stderr).contains(secret));
+    for bad in [
+        format!("{{broken {secret}"),
+        format!(
+            "{{\"secret\":\"{secret}\",\"permissions\":{{\"allow\":[\"mcp(proxenos/*)\"],\"allow\":[]}}}}"
+        ),
+    ] {
+        write_config(&settings, &bad);
+        let doc_malformed = run(&sb, DOCTOR);
+        assert_success(&doc_malformed);
+        let rep_malformed = report(&doc_malformed);
+        assert_eq!(
+            find_check(&rep_malformed, "antigravity.permissions")["status"],
+            "warn"
+        );
+        assert!(!String::from_utf8_lossy(&doc_malformed.stdout).contains(secret));
+        assert!(!String::from_utf8_lossy(&doc_malformed.stderr).contains(secret));
+    }
 
     for rules in [json!(["mcp(other/*)", 123]), json!(["mcp(*)"])] {
         write_config(
@@ -1664,12 +1681,14 @@ fn concurrent_edit_aborts_without_writing_and_keeps_manifest_consistent() {
 
     write_config(&cli_set, orig_cli);
     assert_success(&run(&sb_cli, INSTALL));
+    let installed_mcp = fs::read_to_string(&mcp_cli).unwrap();
     let out_cli_rm = command(&sb_cli, REMOVE)
         .env("PROXENOS_TEST_ANTIGRAVITY_CLI_CONCURRENT_EDIT", race_cli)
         .output()
         .unwrap();
     assert_eq!(out_cli_rm.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out_cli_rm.stderr).contains("changed concurrently"));
+    assert_eq!(fs::read_to_string(&mcp_cli).unwrap(), installed_mcp);
     assert_eq!(fs::read_to_string(&cli_set).unwrap(), race_cli);
     assert!(cli_backup_path(&sb_cli).is_file());
 }
@@ -1992,7 +2011,7 @@ fn backup_integrity_bounded_regular_reads_alias_cleanup_and_doctor_safety_gating
             victim_parent.join("sub").is_dir(),
             "retargeted alias must never let Codex --remove delete an unrelated directory"
         );
-        assert!(!real_sub.exists());
+        assert!(real_sub.is_dir());
     }
 
     // 4. CLAUDE_CONFIG_DIR keeps its unnormalized path string across integrate/remove.
@@ -2050,10 +2069,13 @@ fn backup_integrity_bounded_regular_reads_alias_cleanup_and_doctor_safety_gating
     assert_no_handshake(&run(&sb_doc, DOCTOR));
     fs::remove_dir(sb_doc.manifest_path()).unwrap();
 
-    // Replace integrate/ with a regular file (fails private directory check on all OSes).
+    // Replace integrate/ with a regular file (fails private directory check on all OSes across
+    // doctor, install, and remove).
     fs::remove_dir_all(&integrate_dir).unwrap();
     fs::write(&integrate_dir, "not a directory").unwrap();
     assert_no_handshake(&run(&sb_doc, DOCTOR));
+    assert_eq!(run(&sb_doc, INSTALL).status.code(), Some(1));
+    assert_eq!(run(&sb_doc, REMOVE).status.code(), Some(1));
     fs::remove_file(&integrate_dir).unwrap();
 
     fs::create_dir_all(&integrate_dir).unwrap();
@@ -2064,18 +2086,214 @@ fn backup_integrity_bounded_regular_reads_alias_cleanup_and_doctor_safety_gating
         fs::write(sb_doc.manifest_path(), &manifest_bytes).unwrap();
         fs::set_permissions(sb_doc.manifest_path(), fs::Permissions::from_mode(0o644)).unwrap();
         assert_no_handshake(&run(&sb_doc, DOCTOR));
+        assert_eq!(run(&sb_doc, INSTALL).status.code(), Some(1));
+        assert_eq!(run(&sb_doc, REMOVE).status.code(), Some(1));
         fs::set_permissions(sb_doc.manifest_path(), fs::Permissions::from_mode(0o600)).unwrap();
 
         fs::set_permissions(&integrate_dir, fs::Permissions::from_mode(0o755)).unwrap();
         assert_no_handshake(&run(&sb_doc, DOCTOR));
+        assert_eq!(run(&sb_doc, INSTALL).status.code(), Some(1));
+        assert_eq!(run(&sb_doc, REMOVE).status.code(), Some(1));
         fs::set_permissions(&integrate_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
         fs::set_permissions(sb_doc.state_dir(), fs::Permissions::from_mode(0o755)).unwrap();
         assert_no_handshake(&run(&sb_doc, DOCTOR));
+        assert_eq!(run(&sb_doc, INSTALL).status.code(), Some(1));
+        assert_eq!(run(&sb_doc, REMOVE).status.code(), Some(1));
         fs::set_permissions(sb_doc.state_dir(), fs::Permissions::from_mode(0o700)).unwrap();
     }
     #[cfg(not(unix))]
     fs::write(sb_doc.manifest_path(), &manifest_bytes).unwrap();
 
+    // Symlinked manifest.json is refused no-follow across install, remove, and doctor.
+    let manifest_decoy = sb_doc.root.join("manifest-decoy.json");
+    fs::write(&manifest_decoy, &manifest_bytes).unwrap();
+    fs::remove_file(sb_doc.manifest_path()).unwrap();
+    if try_file_symlink(&manifest_decoy, &sb_doc.manifest_path()).unwrap() {
+        assert_no_handshake(&run(&sb_doc, DOCTOR));
+        assert_eq!(run(&sb_doc, INSTALL).status.code(), Some(1));
+        assert_eq!(run(&sb_doc, REMOVE).status.code(), Some(1));
+        fs::remove_file(sb_doc.manifest_path()).unwrap();
+    }
+    fs::write(sb_doc.manifest_path(), &manifest_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(sb_doc.manifest_path(), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
     assert_success(&run(&sb_doc, DOCTOR));
+}
+
+#[test]
+fn two_file_planning_duplicate_rule_size_caps_shared_target_and_legacy_backups() {
+    // 1. Two-file planning on --remove: invalid settings.json or tampered CLI backup fails BEFORE
+    // modifying mcp_config.json, and semantic removal never deletes a tampered backup.
+    let sb = Sandbox::new();
+    let mcp = config_path(&sb);
+    let cli = cli_settings_path(&sb);
+    write_config(&mcp, "{\n  \"theme\": \"mcp\"\n}\n");
+    write_config(&cli, "{\n  \"theme\": \"cli\"\n}\n");
+    assert_success(&run(&sb, INSTALL));
+    let installed_mcp = fs::read_to_string(&mcp).unwrap();
+    let installed_cli = fs::read_to_string(&cli).unwrap();
+    let orig_cli_bk = fs::read(cli_backup_path(&sb)).unwrap();
+
+    fs::write(&cli, "{corrupt").unwrap();
+    assert_eq!(run(&sb, REMOVE).status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&mcp).unwrap(), installed_mcp);
+    fs::write(&cli, &installed_cli).unwrap();
+
+    fs::write(cli_backup_path(&sb), "{\"tampered\": true}\n").unwrap();
+    let tampered_cli_rm = run(&sb, REMOVE);
+    assert_eq!(tampered_cli_rm.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&tampered_cli_rm.stderr).contains("backup contents changed"));
+    assert_eq!(fs::read_to_string(&mcp).unwrap(), installed_mcp);
+    assert!(cli_backup_path(&sb).is_file());
+    fs::write(cli_backup_path(&sb), &orig_cli_bk).unwrap();
+
+    // Even when live mcp_config.json was edited (semantic remove), a tampered backup is refused
+    // and never deleted.
+    let mut edited_mcp = read_json(&mcp);
+    edited_mcp["theme"] = json!("edited");
+    let edited_mcp_text = format!("{}\n", serde_json::to_string_pretty(&edited_mcp).unwrap());
+    fs::write(&mcp, &edited_mcp_text).unwrap();
+    let orig_mcp_bk = fs::read(backup_path(&sb)).unwrap();
+    fs::write(backup_path(&sb), "{\"tampered\": true}\n").unwrap();
+    assert_eq!(run(&sb, REMOVE).status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&mcp).unwrap(), edited_mcp_text);
+    assert!(backup_path(&sb).is_file());
+    fs::write(backup_path(&sb), &orig_mcp_bk).unwrap();
+    assert_success(&run(&sb, REMOVE));
+
+    // 2. Semantic --remove removes at most ONE owned "mcp(proxenos/*)" rule copy, preserving a
+    // user-added duplicate.
+    let sb_dup = Sandbox::new();
+    let cli_dup = cli_settings_path(&sb_dup);
+    assert_success(&run(&sb_dup, INSTALL));
+    fs::write(
+        &cli_dup,
+        "{\n  \"permissions\": {\n    \"allow\": [\"mcp(proxenos/*)\", \"mcp(proxenos/*)\"]\n  }\n}\n",
+    )
+    .unwrap();
+    assert_success(&run(&sb_dup, REMOVE));
+    assert_eq!(
+        read_json(&cli_dup),
+        json!({ "permissions": { "allow": ["mcp(proxenos/*)"] } })
+    );
+
+    // 3. Reject when mcp_config.json and antigravity-cli/settings.json resolve to the same file.
+    let sb_same = Sandbox::new();
+    let shared_target = cli_settings_path(&sb_same);
+    write_config(&shared_target, "{}\n");
+    fs::create_dir_all(config_path(&sb_same).parent().unwrap()).unwrap();
+    if try_file_symlink(&shared_target, &config_path(&sb_same)).unwrap() {
+        let out_same = run(&sb_same, INSTALL);
+        assert_eq!(out_same.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&out_same.stderr).contains("resolve to the same file"),
+            "{}",
+            String::from_utf8_lossy(&out_same.stderr)
+        );
+        assert!(!sb_same.manifest_path().exists());
+    }
+
+    // 4. Compact valid JSON (<1 MiB) that pretty-prints to >1 MiB is refused before writing
+    // either Antigravity file, while >1 MiB Claude Code settings continue to work.
+    let compact_expanding = format!("{{\"items\":[{}0]}}", "0,".repeat(180_000));
+    assert!(compact_expanding.len() < 1024 * 1024);
+    for write_to_cli in [false, true] {
+        let sb_cap = Sandbox::new();
+        let target = if write_to_cli {
+            cli_settings_path(&sb_cap)
+        } else {
+            config_path(&sb_cap)
+        };
+        write_config(&target, &compact_expanding);
+        let out_cap = run(&sb_cap, INSTALL);
+        assert_eq!(out_cap.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&out_cap.stderr).contains("exceeds the"),
+            "{}",
+            String::from_utf8_lossy(&out_cap.stderr)
+        );
+        assert!(!sb_cap.manifest_path().exists());
+    }
+
+    let sb_big_claude = Sandbox::new();
+    let big_claude = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(1024 * 1024 + 64));
+    write_config(&sb_big_claude.settings_path(), &big_claude);
+    assert_success(&run(&sb_big_claude, CLAUDE_INSTALL));
+    assert_success(&run(&sb_big_claude, CLAUDE_REMOVE));
+    assert_eq!(
+        fs::read_to_string(sb_big_claude.settings_path()).unwrap(),
+        big_claude
+    );
+
+    // 5. Legacy pre-digest Claude Code and Codex manifests (no backup_sha256) remove semantically
+    // and leave the unverifiable legacy backup untouched on disk with a note.
+    let sb_leg_claude = Sandbox::new();
+    write_config(&sb_leg_claude.settings_path(), "{\n  \"keep\": true\n}\n");
+    assert_success(&run(&sb_leg_claude, CLAUDE_INSTALL));
+    let mut leg_claude_manifest = read_json(&sb_leg_claude.manifest_path());
+    leg_claude_manifest["clients"]["claude-code"]
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("backup_sha256");
+    fs::write(
+        sb_leg_claude.manifest_path(),
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&leg_claude_manifest).unwrap()
+        ),
+    )
+    .unwrap();
+    let out_leg_claude = run(&sb_leg_claude, CLAUDE_REMOVE);
+    assert_success(&out_leg_claude);
+    assert!(
+        String::from_utf8_lossy(&out_leg_claude.stdout).contains("Left legacy backup"),
+        "{}",
+        String::from_utf8_lossy(&out_leg_claude.stdout)
+    );
+    assert!(sb_leg_claude.backup_path().is_file());
+    assert_eq!(
+        read_json(&sb_leg_claude.settings_path()),
+        json!({ "keep": true })
+    );
+
+    let sb_leg_codex = Sandbox::new();
+    let codex_cfg = sb_leg_codex.home.join(".codex").join("config.toml");
+    write_config(&codex_cfg, "model = 'keep'\n");
+    assert_success(&run(&sb_leg_codex, CODEX_INSTALL));
+    let mut leg_codex_manifest = read_json(&sb_leg_codex.manifest_path());
+    leg_codex_manifest["clients"]["codex"]
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("backup_sha256");
+    fs::write(
+        sb_leg_codex.manifest_path(),
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&leg_codex_manifest).unwrap()
+        ),
+    )
+    .unwrap();
+    let codex_bk = sb_leg_codex
+        .state_dir()
+        .join("integrate")
+        .join("backups")
+        .join("codex-config.toml");
+    let out_leg_codex = run(&sb_leg_codex, CODEX_REMOVE);
+    assert_success(&out_leg_codex);
+    assert!(
+        String::from_utf8_lossy(&out_leg_codex.stdout).contains("Left legacy backup"),
+        "{}",
+        String::from_utf8_lossy(&out_leg_codex.stdout)
+    );
+    assert!(codex_bk.is_file());
+    assert!(
+        fs::read_to_string(&codex_cfg)
+            .unwrap()
+            .contains("model = 'keep'")
+    );
 }

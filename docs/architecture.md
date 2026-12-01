@@ -1244,21 +1244,26 @@ Proxenos edits `mcpServers.proxenos` directly in `mcp_config.json` rather than s
   preservation, pending manifest recovery, and `PATH`-independence as `claude-code` and `codex`.
 
 Proxenos resolves `<HOME>/.gemini/config` and `<HOME>/.gemini/antigravity-cli` through existing
-directory links (matching Codex's default-directory binding) and refuses retargeted or dangling
-parent directory links on rerun, `--remove`, and `doctor`. It reads Antigravity configuration and
-settings files as bounded regular files (up to 1 MiB, non-blocking on Unix so special files such as
-FIFOs fail closed instead of hanging) and requires strict, value-lossless JSON (refusing JSONC
-comments, trailing commas, UTF-8 BOMs, duplicate keys, and numbers that do not round-trip
-losslessly before writing anything; semantic edits may reformat whitespace while preserving key
-order and all JSON values, and verbatim byte restoration uses the verified backup when unchanged).
-It writes `mcpServers.proxenos` in `mcp_config.json` with `command` set to the invoked absolute
-binary path and `args` set to `["mcp", "--client", "antigravity"]`, records ownership under
-`clients.antigravity`, saves any pre-existing `mcp_config.json` verbatim via no-clobber creation to
-`<state_dir>/integrate/backups/antigravity-mcp-config.json` alongside its SHA-256 digest, preserves
-unrelated keys and key order, and restores the verified non-symlink backup verbatim on `--remove`
-while the file matches the bytes Proxenos wrote when taking the backup (editing semantically
-otherwise, and refusing if a recorded backup was tampered with or replaced by a symlink or
-directory).
+directory links (matching Codex's default-directory binding), refuses retargeted or dangling parent
+directory links on rerun, `--remove`, and `doctor`, and refuses if both files resolve to the same
+target. It reads Antigravity configuration and settings files as bounded regular files (up to
+1 MiB, non-blocking on Unix so special files such as FIFOs fail closed instead of hanging), checks
+that serialized output stays within 1 MiB before writing, and requires strict, value-lossless JSON
+(refusing JSONC comments, trailing commas, UTF-8 BOMs, duplicate keys, and numbers that do not
+round-trip losslessly before writing anything; semantic edits may reformat whitespace while
+preserving key order and all JSON values, and verbatim byte restoration uses the verified backup
+when unchanged). Both files and their recorded backups are validated before either file is modified
+during install or `--remove`, and `manifest.json` is opened without following symlinks or Windows
+reparse points after verifying private state-directory safety before trusting ownership. It writes
+`mcpServers.proxenos` in `mcp_config.json` with `command` set to the invoked absolute binary path
+and `args` set to `["mcp", "--client", "antigravity"]`, records ownership under
+`clients.antigravity`, saves any pre-existing `mcp_config.json` verbatim via atomic no-clobber
+creation to `<state_dir>/integrate/backups/antigravity-mcp-config.json` alongside its SHA-256
+digest before claiming backup ownership in the manifest, preserves unrelated keys and key order,
+and restores the verified non-symlink backup verbatim on `--remove` while the file matches the
+bytes Proxenos wrote when taking the backup (editing semantically otherwise, removing at most one
+owned `"mcp(proxenos/*)"` rule copy, refusing if a recorded backup was tampered with or replaced by
+a symlink or directory, and leaving legacy pre-digest Claude/Codex backups untouched on disk).
 
 For headless `agy -p`, Proxenos also manages `"mcp(proxenos/*)"` in `permissions.allow` inside
 `~/.gemini/antigravity-cli/settings.json` (inferred `%USERPROFILE%\.gemini\antigravity-cli\settings.json`

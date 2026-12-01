@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    IntegrateError, MCP_SERVER_NAME, Manifest, ResolvedSettingsPath, ServerRecordFields,
-    ServerRegistration, backups_dir, begin_client_install, begin_client_remove,
+    IntegrateError, MAX_INTEGRATION_FILE_BYTES, MCP_SERVER_NAME, Manifest, ResolvedSettingsPath,
+    ServerRecordFields, ServerRegistration, backups_dir, begin_client_install, begin_client_remove,
     check_settings_location, commit_client_install, finish_client_removal, io_err,
     open_registered_settings, parse_json_object, parse_validated_record,
     pending_previous_registration, plan_settings_backup, read_optional, read_verified_backup,
@@ -207,11 +207,36 @@ fn modified(path: &Path, operation: &str) -> IntegrateError {
     ))
 }
 
-fn serialize_json_object(map: Map<String, Value>) -> Vec<u8> {
+fn serialize_json_object(
+    label: &str,
+    path: &Path,
+    map: Map<String, Value>,
+) -> Result<Vec<u8>, IntegrateError> {
     let mut text = serde_json::to_string_pretty(&Value::Object(map))
         .expect("Antigravity JSON object serializes");
     text.push('\n');
-    text.into_bytes()
+    if text.len() as u64 > MAX_INTEGRATION_FILE_BYTES {
+        return Err(IntegrateError::Message(format!(
+            "Refusing to write {label} {}: serialized JSON exceeds the {MAX_INTEGRATION_FILE_BYTES} byte limit.",
+            path.display()
+        )));
+    }
+    Ok(text.into_bytes())
+}
+
+fn check_distinct_targets(
+    mcp_path: &Path,
+    mcp_target: &Path,
+    cli_target: &Path,
+) -> Result<(), IntegrateError> {
+    if mcp_target == cli_target {
+        return Err(IntegrateError::Message(format!(
+            "Refusing to modify {}: Antigravity MCP configuration and CLI settings resolve to the same file ({}).",
+            mcp_path.display(),
+            mcp_target.display()
+        )));
+    }
+    Ok(())
 }
 
 fn allow_array<'a>(
@@ -297,9 +322,8 @@ fn permissions_warning(prefix: &str) -> String {
     format!("{prefix} {HEADLESS_PERMISSIONS_NOTE}")
 }
 
-fn has_allow_rule(value: &Value) -> bool {
-    value
-        .get(PERMISSIONS)
+fn has_allow_rule(map: &Map<String, Value>) -> bool {
+    map.get(PERMISSIONS)
         .and_then(|permissions| permissions.get(ALLOW))
         .and_then(Value::as_array)
         .is_some_and(|allow| allow.iter().any(|rule| rule.as_str() == Some(ALLOW_RULE)))
@@ -310,17 +334,20 @@ fn has_allow_rule(value: &Value) -> bool {
 pub fn check_antigravity_permissions() -> AntigravityPermissionsReport {
     let path = state::antigravity_cli_settings_path().ok();
     let warning = match path.as_deref().map(read_optional) {
-        Some(Ok(Some(file))) => match serde_json::from_slice::<Value>(&file.bytes) {
-            Ok(value) if has_allow_rule(&value) => None,
-            Ok(_) => Some(permissions_warning(&format!(
-                "{} lacks `\"{ALLOW_RULE}\"` in `{PERMISSIONS}.{ALLOW}`.",
-                path.as_deref().expect("path present").display()
-            ))),
-            Err(_) => Some(permissions_warning(&format!(
-                "{} could not be parsed as JSON to verify `{PERMISSIONS}.{ALLOW}` for `\"{ALLOW_RULE}\"`.",
-                path.as_deref().expect("path present").display()
-            ))),
-        },
+        Some(Ok(Some(file))) => {
+            let settings_path = path.as_deref().expect("path present");
+            match parse_json_object(CLI_SETTINGS_LABEL, settings_path, &file.bytes) {
+                Ok(map) if has_allow_rule(&map) => None,
+                Ok(_) => Some(permissions_warning(&format!(
+                    "{} lacks `\"{ALLOW_RULE}\"` in `{PERMISSIONS}.{ALLOW}`.",
+                    settings_path.display()
+                ))),
+                Err(_) => Some(permissions_warning(&format!(
+                    "{} could not be parsed as strict JSON to verify `{PERMISSIONS}.{ALLOW}` for `\"{ALLOW_RULE}\"`.",
+                    settings_path.display()
+                ))),
+            }
+        }
         Some(Ok(None)) => Some(permissions_warning(&format!(
             "{} does not exist, so `\"{ALLOW_RULE}\"` is not configured in `{PERMISSIONS}.{ALLOW}`.",
             path.as_deref().expect("path present").display()
@@ -340,27 +367,19 @@ enum RemoveCommit {
     Write(Vec<u8>),
 }
 
-#[allow(clippy::too_many_arguments)]
-fn commit_removal(
-    resolve_logical: impl FnOnce() -> Result<PathBuf, IntegrateError>,
-    path: &Path,
-    resolved: &ResolvedSettingsPath,
-    expected_bytes: &[u8],
+struct PlannedRemoval {
+    path: PathBuf,
+    resolved: ResolvedSettingsPath,
+    expected_bytes: Vec<u8>,
     mode: Option<u32>,
-    label: &str,
-    hook_env: &str,
     action: RemoveCommit,
-) -> Result<(), IntegrateError> {
-    #[cfg(feature = "test-tools")]
-    apply_test_concurrent_edit(hook_env, &resolved.target)?;
-    #[cfg(not(feature = "test-tools"))]
-    let _ = hook_env;
-    ensure_config_unchanged(resolve_logical, path, resolved, Some(expected_bytes), label)?;
-    match action {
-        RemoveCommit::Unlink => remove_if_exists(path),
-        RemoveCommit::Write(bytes) => {
-            state::write_atomic(&resolved.target, &bytes, mode).map_err(io_err(&resolved.target))
-        }
+}
+
+fn apply_removal(plan: &PlannedRemoval) -> Result<(), IntegrateError> {
+    match &plan.action {
+        RemoveCommit::Unlink => remove_if_exists(&plan.path),
+        RemoveCommit::Write(bytes) => state::write_atomic(&plan.resolved.target, bytes, plan.mode)
+            .map_err(io_err(&plan.resolved.target)),
     }
 }
 
@@ -431,15 +450,17 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
             .as_ref()
             .is_none_or(|found| inspect_entry(&ctx.entry, found) != EntryState::OwnedEnabled);
 
-    let writing = will_write.then(|| {
+    let writing = if will_write {
         config_map
             .entry(SERVERS.to_owned())
             .or_insert_with(|| Value::Object(Map::new()))
             .as_object_mut()
             .expect("mcpServers validated as object")
             .insert(MCP_SERVER_NAME.to_owned(), desired);
-        serialize_json_object(config_map)
-    });
+        Some(serialize_json_object(CONFIG_LABEL, &ctx.path, config_map)?)
+    } else {
+        None
+    };
     let backup_plan = plan_settings_backup(
         &ctx.state_dir,
         BACKUP_FILE_NAME,
@@ -464,6 +485,7 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
     let cli_path = cli_settings_path()?;
     let cli_path_string = state::path_string(&cli_path).map_err(io_err(&cli_path))?;
     let cli_resolved = resolve_settings_target(&cli_path)?;
+    check_distinct_targets(&ctx.path, &ctx.resolved.target, &cli_resolved.target)?;
     let prev_cli = existing
         .as_ref()
         .and_then(|record| record.cli_permissions.as_ref());
@@ -494,7 +516,7 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
         |prev| prev.created_allow,
     );
     let cli_will_write = managed_allow_rule && !has_rule;
-    let cli_writing = cli_will_write.then(|| {
+    let cli_writing = if cli_will_write {
         cli_map
             .entry(PERMISSIONS.to_owned())
             .or_insert_with(|| Value::Object(Map::new()))
@@ -505,8 +527,14 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
             .as_array_mut()
             .expect("permissions.allow validated as array")
             .push(Value::String(ALLOW_RULE.to_owned()));
-        serialize_json_object(cli_map)
-    });
+        Some(serialize_json_object(
+            CLI_SETTINGS_LABEL,
+            &cli_path,
+            cli_map,
+        )?)
+    } else {
+        None
+    };
     let was_committed_managed = prev_cli.is_some_and(|prev| prev.managed_allow_rule)
         && existing.as_ref().is_some_and(|record| !record.pending);
     let cli_backup_plan = plan_settings_backup(
@@ -587,35 +615,33 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
         created_dirs,
     };
 
-    state::ensure_private_dir_tree(&ctx.state_dir, &integrate_dir)
-        .map_err(io_err(&integrate_dir))?;
-    ctx.manifest.insert(CLIENT, &record);
-    write_manifest(&ctx.manifest_file, &ctx.manifest)?;
-
+    // Write any new backups before claiming them in the pending manifest, then revalidate logical
+    // parent links, leaf targets, and file bytes for every file about to be modified before
+    // mutating either user file; on failure, roll back cleanly while preserving the primary error.
     let mut new_backups = Vec::new();
-    if backup_plan.need_backup {
-        state::ensure_private_dir_tree(&ctx.state_dir, &backup_plan.backup_dir)
-            .map_err(io_err(&backup_plan.backup_dir))?;
-        let source = orig_bytes
-            .as_deref()
-            .expect("backup requires an existing configuration");
-        write_new_backup(&backup_plan.backup, source)?;
-        new_backups.push(backup_plan.backup.as_path());
-    }
-    if cli_backup_plan.need_backup {
-        state::ensure_private_dir_tree(&ctx.state_dir, &cli_backup_plan.backup_dir)
-            .map_err(io_err(&cli_backup_plan.backup_dir))?;
-        let source = cli_orig_bytes
-            .as_deref()
-            .expect("backup requires existing CLI settings");
-        write_new_backup(&cli_backup_plan.backup, source)?;
-        new_backups.push(cli_backup_plan.backup.as_path());
-    }
-
-    // Revalidate logical parent links, leaf targets, and file bytes for every file about to be
-    // modified before mutating either user file; on concurrent change, roll back cleanly while
-    // preserving the primary error even if rollback fails.
-    let pre_write_check = (|| -> Result<(), IntegrateError> {
+    let pre_commit = (|| -> Result<(), IntegrateError> {
+        if backup_plan.need_backup {
+            state::ensure_private_dir_tree(&ctx.state_dir, &backup_plan.backup_dir)
+                .map_err(io_err(&backup_plan.backup_dir))?;
+            let source = orig_bytes
+                .as_deref()
+                .expect("backup requires an existing configuration");
+            write_new_backup(&backup_plan.backup, source)?;
+            new_backups.push(backup_plan.backup.as_path());
+        }
+        if cli_backup_plan.need_backup {
+            state::ensure_private_dir_tree(&ctx.state_dir, &cli_backup_plan.backup_dir)
+                .map_err(io_err(&cli_backup_plan.backup_dir))?;
+            let source = cli_orig_bytes
+                .as_deref()
+                .expect("backup requires existing CLI settings");
+            write_new_backup(&cli_backup_plan.backup, source)?;
+            new_backups.push(cli_backup_plan.backup.as_path());
+        }
+        state::ensure_private_dir_tree(&ctx.state_dir, &integrate_dir)
+            .map_err(io_err(&integrate_dir))?;
+        ctx.manifest.insert(CLIENT, &record);
+        write_manifest(&ctx.manifest_file, &ctx.manifest)?;
         if writing.is_some() {
             #[cfg(feature = "test-tools")]
             apply_test_concurrent_edit(
@@ -646,7 +672,7 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
         }
         Ok(())
     })();
-    if let Err(err) = pre_write_check {
+    if let Err(err) = pre_commit {
         let _ = rollback_pending_install(
             &mut ctx.manifest,
             &ctx.manifest_file,
@@ -699,16 +725,44 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
         let path = cli_settings_path()?;
         let path_string = state::path_string(&path).map_err(io_err(&path))?;
         let resolved = resolve_settings_target(&path)?;
+        check_distinct_targets(&ctx.path, &ctx.resolved.target, &resolved.target)?;
         cli.check_path(&path, &path_string, &resolved)?;
         Some((cli, path, resolved))
     } else {
         None
     };
 
+    // Phase 1: verify backups and plan/validate BOTH files before modifying either file.
     let backup = backup_file(&ctx.state_dir, BACKUP_FILE_NAME);
     let backup_string = state::path_string(&backup).map_err(io_err(&backup))?;
     let recorded_backup = ctx.record.backup_path.as_deref() == Some(&backup_string);
-    if let Some(data) = read_optional(&ctx.resolved.target)? {
+    let verified_mcp_backup =
+        if recorded_backup && let Some(expected_backup_sha) = ctx.record.backup_sha256.as_deref() {
+            read_verified_backup(
+                &backup,
+                expected_backup_sha,
+                Some(MAX_INTEGRATION_FILE_BYTES),
+            )?
+        } else {
+            None
+        };
+
+    let cli_backup = backup_file(&ctx.state_dir, CLI_BACKUP_FILE_NAME);
+    let cli_backup_string = state::path_string(&cli_backup).map_err(io_err(&cli_backup))?;
+    let verified_cli_backup = if let Some(cli) = ctx.record.cli_permissions.as_ref()
+        && cli.backup_path.as_deref() == Some(&cli_backup_string)
+        && let Some(expected_backup_sha) = cli.backup_sha256.as_deref()
+    {
+        read_verified_backup(
+            &cli_backup,
+            expected_backup_sha,
+            Some(MAX_INTEGRATION_FILE_BYTES),
+        )?
+    } else {
+        None
+    };
+
+    let mcp_plan = if let Some(data) = read_optional(&ctx.resolved.target)? {
         let mut config_map = parse_json_object(CONFIG_LABEL, &ctx.path, &data.bytes)?;
         if let Some(current) =
             section_object(&config_map, SERVERS, &ctx.path)?.and_then(|s| s.get(MCP_SERVER_NAME))
@@ -716,11 +770,10 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
             if ctx.record.entry_state(current) == EntryState::Modified {
                 return Err(modified(&ctx.path, "remove"));
             }
-            let restored = if recorded_backup
-                && ctx.record.settings_written_sha256.as_deref() == Some(&sha256_hex(&data.bytes))
-                && let Some(expected_backup_sha) = ctx.record.backup_sha256.as_deref()
+            let restored = if ctx.record.settings_written_sha256.as_deref()
+                == Some(&sha256_hex(&data.bytes))
             {
-                read_verified_backup(&backup, expected_backup_sha)?
+                verified_mcp_backup.clone()
             } else {
                 None
             };
@@ -741,30 +794,24 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
                 {
                     RemoveCommit::Unlink
                 } else {
-                    RemoveCommit::Write(serialize_json_object(config_map))
+                    RemoveCommit::Write(serialize_json_object(CONFIG_LABEL, &ctx.path, config_map)?)
                 }
             };
-            commit_removal(
-                config_path,
-                &ctx.path,
-                &ctx.resolved,
-                &data.bytes,
-                data.mode,
-                CONFIG_LABEL,
-                "PROXENOS_TEST_ANTIGRAVITY_CONCURRENT_EDIT",
+            Some(PlannedRemoval {
+                path: ctx.path.clone(),
+                resolved: ctx.resolved.clone(),
+                expected_bytes: data.bytes,
+                mode: data.mode,
                 action,
-            )?;
+            })
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
 
-    let cli_backup = backup_file(&ctx.state_dir, CLI_BACKUP_FILE_NAME);
-    let cli_backup_string = state::path_string(&cli_backup).map_err(io_err(&cli_backup))?;
-    let recorded_cli_backup = ctx
-        .record
-        .cli_permissions
-        .as_ref()
-        .is_some_and(|cli| cli.backup_path.as_deref() == Some(&cli_backup_string));
-    if let Some((cli, cli_path, cli_resolved)) = cli_target
+    let cli_plan = if let Some((cli, cli_path, cli_resolved)) = cli_target
         && let Some(data) = read_optional(&cli_resolved.target)?
     {
         let mut cli_map = parse_json_object(CLI_SETTINGS_LABEL, &cli_path, &data.bytes)?;
@@ -772,14 +819,12 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
         if allow_array(permissions_map, &cli_path)?
             .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(ALLOW_RULE)))
         {
-            let restored = if recorded_cli_backup
-                && cli.settings_written_sha256.as_deref() == Some(&sha256_hex(&data.bytes))
-                && let Some(expected_backup_sha) = cli.backup_sha256.as_deref()
-            {
-                read_verified_backup(&cli_backup, expected_backup_sha)?
-            } else {
-                None
-            };
+            let restored =
+                if cli.settings_written_sha256.as_deref() == Some(&sha256_hex(&data.bytes)) {
+                    verified_cli_backup.clone()
+                } else {
+                    None
+                };
             let action = if let Some(original_bytes) = restored {
                 RemoveCommit::Write(original_bytes)
             } else {
@@ -791,7 +836,11 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
                     .get_mut(ALLOW)
                     .and_then(Value::as_array_mut)
                     .expect("permissions.allow validated as array");
-                allow.retain(|item| item.as_str() != Some(ALLOW_RULE));
+                let index = allow
+                    .iter()
+                    .position(|item| item.as_str() == Some(ALLOW_RULE))
+                    .expect("managed allow rule validated present");
+                allow.remove(index);
                 if cli.created_allow && allow.is_empty() {
                     permissions.shift_remove(ALLOW);
                 }
@@ -804,27 +853,67 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
                 {
                     RemoveCommit::Unlink
                 } else {
-                    RemoveCommit::Write(serialize_json_object(cli_map))
+                    let out = serialize_json_object(CLI_SETTINGS_LABEL, &cli_path, cli_map)?;
+                    RemoveCommit::Write(out)
                 }
             };
-            commit_removal(
-                cli_settings_path,
-                &cli_path,
-                &cli_resolved,
-                &data.bytes,
-                data.mode,
-                CLI_SETTINGS_LABEL,
-                "PROXENOS_TEST_ANTIGRAVITY_CLI_CONCURRENT_EDIT",
+            Some(PlannedRemoval {
+                path: cli_path,
+                resolved: cli_resolved,
+                expected_bytes: data.bytes,
+                mode: data.mode,
                 action,
-            )?;
+            })
+        } else {
+            None
         }
+    } else {
+        None
+    };
+
+    // Phase 2: revalidate BOTH planned files before mutating either file.
+    if let Some(plan) = &mcp_plan {
+        #[cfg(feature = "test-tools")]
+        apply_test_concurrent_edit(
+            "PROXENOS_TEST_ANTIGRAVITY_CONCURRENT_EDIT",
+            &plan.resolved.target,
+        )?;
+        ensure_config_unchanged(
+            config_path,
+            &plan.path,
+            &plan.resolved,
+            Some(&plan.expected_bytes),
+            CONFIG_LABEL,
+        )?;
+    }
+    if let Some(plan) = &cli_plan {
+        #[cfg(feature = "test-tools")]
+        apply_test_concurrent_edit(
+            "PROXENOS_TEST_ANTIGRAVITY_CLI_CONCURRENT_EDIT",
+            &plan.resolved.target,
+        )?;
+        ensure_config_unchanged(
+            cli_settings_path,
+            &plan.path,
+            &plan.resolved,
+            Some(&plan.expected_bytes),
+            CLI_SETTINGS_LABEL,
+        )?;
+    }
+
+    // Phase 3: apply both planned file changes, then delete only verified backups and update manifest.
+    if let Some(plan) = &mcp_plan {
+        apply_removal(plan)?;
+    }
+    if let Some(plan) = &cli_plan {
+        apply_removal(plan)?;
     }
 
     let mut backups = Vec::new();
-    if recorded_backup {
+    if verified_mcp_backup.is_some() {
         backups.push(backup_string.as_str());
     }
-    if recorded_cli_backup {
+    if verified_cli_backup.is_some() {
         backups.push(cli_backup_string.as_str());
     }
     finish_client_removal(
