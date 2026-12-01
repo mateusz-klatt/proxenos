@@ -349,7 +349,13 @@ What the `mcp` module has to do itself, because the library does not:
   waits on that token.
 - **Panics.** A handler that panics is never answered. Proxenos catches the panic and answers
   with an error.
-- **Identity.** The server name and version are set; the default is the library's own.
+- **Identity.** The server name, version and `icons` are set; the default is the library's own.
+  The `initialize` result carries icons in `serverInfo.icons`. The `server/discover` result
+  carries the same icons in `_meta["io.modelcontextprotocol/serverInfo"].icons`. Both embed
+  two compact offline base64 data URIs (~1.2 KiB combined, generated at build time from
+  `assets/proxenos.svg` and the 64×64 PNG frame inside `assets/proxenos.ico`): `image/svg+xml`
+  (`sizes: ["any"]`) and `image/png` (`sizes: ["64x64"]`). Whether any of the seven clients renders
+  these icons has not been measured.
 - **Batches.** The revision of 2025-03-26 requires a server to accept JSON-RPC batches, and the
   library refuses them. Proxenos does not offer that revision: a client that asks for it is
   offered 2025-11-25, which it may accept or not.
@@ -1143,7 +1149,23 @@ alias `auditablezigbuild` (`cargo auditable zigbuild --release --locked`, withou
 so handler panic catching (D4) stays intact. On `aarch64-pc-windows-gnullvm`, `libunwind` is linked
 explicitly for that unwind runtime. `cargo-auditable` embeds each target's linked crate graph inside
 the binary so that Syft 1.54.0 catalogs target-specific Rust crates into each archive's SPDX JSON
-SBOM. Each archive holds `proxenos` (or `proxenos.exe`), `LICENSE` and `NOTICE` with fixed
+SBOM. On Windows targets (`windows-msvc`, `windows-gnu` and `windows-gnullvm`), `build.rs` uses
+the pure-Rust COFF writer in `src/winres.rs` (no `rc.exe`, `windres`, or C compiler) to link a
+deterministic `.rsrc` object into `proxenos.exe` only (`RT_ICON` and `RT_GROUP_ICON` from
+`assets/proxenos.ico`, plus `RT_VERSION` `VS_VERSION_INFO` with version and description from
+`Cargo.toml` and `LegalCopyright` from the copyright line in `NOTICE`) before Authenticode signing.
+The binary pulls that object in with a `#[link]` attribute compiled only
+for the real executable (`cfg(not(test))`). `cargo::rustc-link-arg-bin` is not used, because it
+also links the object into the bin's unit-test executable. `proxenos-stub` and `compare_init` do
+not receive it. The build script tracks `NOTICE` and `Cargo.toml` as input files. Cargo does not
+treat an edit to `description` as a change to the variables named by `rerun-if-env-changed`, so a
+manifest-only description edit would otherwise leave the version resource stale.
+The writer rejects a count, length or offset that does not fit in its field, including more than
+65535 relocations. It checks that count (one relocation per icon image, plus the group and version
+resources) and the COFF sizes before it allocates the `.rsrc` section. It does not emit the COFF
+extended relocation record, so an icon set that needs more relocations fails the build instead of
+being truncated. Each archive holds
+`proxenos` (or `proxenos.exe`), `LICENSE` and `NOTICE` with fixed
 `root:root` ownership and the commit timestamp. `.goreleaser.yaml` sets `release: disable: true` and
 defines no `signs:` block so a local `goreleaser release` with a personal token cannot create a
 release or sign outside the workflow.
@@ -1222,7 +1244,9 @@ a non-empty `version` input runs:
   `rmcp 3.11.0` and target-specific `windows-sys`, writes the 12-subject `checksums.txt`, and
   uploads **one** shared `release-bundle` artifact together with `checksums.txt`'s SHA-256.
 - **Final archive verification (`verify-macos-archives` on `macos-latest` and `verify-windows` on
-  `windows-latest`, parallel, no permissions, no secrets)**: both jobs download that same shared
+  `windows-latest`, parallel, no secrets)**: `verify-macos-archives` has no permissions.
+  `verify-windows` has `contents: read` only so it can load `assets/proxenos.ico`; that token
+  cannot write. Both jobs download that same shared
   `release-bundle` artifact ID, reject any extra files, subdirectories or symlinks, check
   `checksums.txt`'s SHA-256, verify their platform's final archives against `checksums.txt`, inspect
   archive members and headers, enforce exact tar member metadata on macOS (`0755` for `proxenos`,
@@ -1231,8 +1255,12 @@ a non-empty `version` input runs:
   signing job (`sign-macos` or `sign-windows`), check `lipo -archs` (`x86_64` for amd64 and `arm64`
   for arm64) on macOS and PE machine types on Windows, natively verify signatures (`codesign` and
   `spctl` against the pinned Developer ID on macOS; `signtool` and `Get-AuthenticodeSignature`
-  against the pinned Certum thumbprint on Windows), run the native binary with `--version`, and
-  output the verified `checksums.txt` SHA-256. Both jobs must pass before publication runs.
+  against the pinned Certum thumbprint on Windows), check the Windows version strings, and require
+  the extracted executable's `GRPICONDIR` to name every frame of `assets/proxenos.ico` with the
+  same width, height, colour count, planes and bit count, a zero reserved byte, and matching
+  `RT_ICON` bytes. Windows selects a frame from that group metadata. They run the native binary
+  with `--version` and output the verified
+  `checksums.txt` SHA-256. Both jobs must pass before publication runs.
 - **Checksum signing, provenance and draft release (`publish`, `ubuntu-latest`, `contents: write`,
   `id-token: write`, `attestations: write`, no Cargo, no `environment: release`)**: runs isolated
   Python (`python3 -I`) from outside the downloaded bundle directory, downloads the same shared
@@ -1303,8 +1331,9 @@ repos/mateusz-klatt/proxenos/releases/<draft-id>`, and re-dispatching `release.y
 Pull requests touching the release files and manual `workflow_dispatch` runs of `release.yml` with
 an empty `version` input exercise the six-target snapshot path across `macos-latest` and
 `ubuntu-latest` with no secrets and read-only permissions, checking pinned tool tarball and binary
-digests, static ELF linking, Mach-O and PE architectures, archive members, target-specific SPDX
-crate metadata (including `rmcp 3.11.0`) and the 12-subject `checksums.txt`. Two manual-only
+digests, static ELF linking, Mach-O and PE architectures, Windows `GRPICONDIR` icon groups,
+archive members, target-specific SPDX crate metadata (including `rmcp 3.11.0`) and the 12-subject
+`checksums.txt`. Two manual-only
 signing-proof workflows (`.github/workflows/signing-proof.yml` for Windows/Certum and
 `.github/workflows/macos-signing-proof.yml` for macOS) run only on `workflow_dispatch` on `main`,
 separate compilation from signing, chain unsigned and signed SHA-256 digests across build, sign and
@@ -1314,11 +1343,21 @@ Proxenos never updates itself.
 
 What this cannot do:
 
-- The macOS binary is notarized but cannot be stapled: `stapler` accepts only `.app`, `.pkg` and
-  `.dmg`, not a bare Mach-O executable. A first launch of a quarantined binary while offline may
-  therefore be unable to confirm the notarization. On a real Mac `spctl -t install` reported
-  "accepted, source=Notarized Developer ID"; `spctl -t exec` rejects any bare command-line tool as
-  "not an app", which is expected and says nothing about the signature.
+- The Windows `GRPICONDIR` check compares each entry's width, height, colour count, planes, bit
+  count and reserved byte, plus the image bytes, with `assets/proxenos.ico`. It does not ask
+  Windows to paint the icon, and it cannot see a byte changed after the job has read the
+  executable. The COFF writer refuses more than 65535 relocations before allocating `.rsrc` and
+  cannot emit an extended relocation record, so an icon set that needs one fails the build. An
+  icon set that fits in those fields is still written in full: the check is not a memory budget.
+- The macOS binary is a bare Mach-O command-line executable, not an `.app` bundle: Finder shows
+  the default Unix executable icon rather than a custom Proxenos icon (custom `com.apple.ResourceFork`
+  extended attributes cannot travel inside D11's strict `ustar` tarballs and interfere with
+  bare-binary `codesign` seals). For the same reason, the macOS binary is notarized but cannot be
+  stapled: `stapler` accepts only `.app`, `.pkg` and `.dmg`, not a bare Mach-O executable. A first
+  launch of a quarantined binary while offline may therefore be unable to confirm the notarization.
+  On a real Mac `spctl -t install` reported "accepted, source=Notarized Developer ID";
+  `spctl -t exec` rejects any bare command-line tool as "not an app", which is expected and says
+  nothing about the signature.
 - Ruleset `28030033` on `main` requires a pull request and the four CI checks, but
   `required_approving_review_count` is `0`. A session holding the owner's token can open a pull
   request, wait for green checks, merge it into `main` and dispatch `release.yml`. Saying `main` is

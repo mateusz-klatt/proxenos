@@ -6,6 +6,8 @@ mod client;
 mod delegation;
 mod discovery;
 mod doctor;
+#[cfg(test)]
+mod embed_icons;
 mod envelope;
 mod integrate;
 mod mcp;
@@ -16,6 +18,21 @@ mod state;
 mod supervise;
 mod tools;
 mod usage;
+#[cfg(test)]
+mod winres;
+
+// Edition 2024 requires `unsafe` on an extern block. This block declares no symbols and runs no
+// unsafe operation: it only asks the linker to include `proxenos-resources.o` from the build
+// script's native search path. `cfg(not(test))` keeps that object out of this binary's unit-test
+// executable. `cargo::rustc-link-arg-bin` would have linked it into that executable as well.
+#[cfg(all(windows, not(test)))]
+#[allow(unsafe_code)]
+#[link(
+    name = "proxenos-resources.o",
+    kind = "static",
+    modifiers = "+verbatim"
+)]
+unsafe extern "C" {}
 
 use std::ffi::OsString;
 use std::io::Write;
