@@ -372,6 +372,39 @@ fn local_usage_checks_the_version_before_passing_the_slash_command() {
 }
 
 #[test]
+fn local_usage_gates_on_matched_version_line_even_when_excerpt_is_withheld() {
+    let fleet = Fleet::new(&["claude"]);
+    fleet.script(
+        "claude",
+        json!([{"stdout": include_str!("../fixtures/claude/usage-print-isolated.stdout.json")}]),
+    );
+    let mut server = fleet.server("codex");
+    stub_version(
+        &fleet,
+        "claude",
+        "2.1.331 (Claude Code)\nVisit https://probe.example.invalid/oauth?code=PROBE-1\n",
+    );
+    let older = usage(&mut server, json!({"providers":["claude"]}));
+    assert_eq!(
+        older["claude"],
+        json!({"status":"unavailable","reason":"unmeasured_cli_version","routable":false})
+    );
+    fleet.assert_steps_remaining("claude", 1);
+
+    stub_version(
+        &fleet,
+        "claude",
+        "2.1.332 (Claude Code)\nVisit https://probe.example.invalid/oauth?code=PROBE-1\n",
+    );
+    let allowed = usage(&mut server, json!({"providers":["claude"]}));
+    assert_eq!(allowed["claude"]["source"], "cli_usage", "{allowed}");
+    let wire = allowed.to_string();
+    assert!(!wire.contains("probe.example.invalid"), "{allowed}");
+    assert!(!wire.contains("PROBE-1"), "{allowed}");
+    fleet.assert_steps_remaining("claude", 0);
+}
+
+#[test]
 fn usage_refuses_a_substituted_cli_before_starting_an_account_command() {
     let grok = include_str!("../fixtures/grok/captured-usage-version-macos-2026-11-30.stdout.txt");
     for (provider, cli, version, other) in [
@@ -1079,8 +1112,27 @@ fn an_exited_account_reader_cannot_leave_its_output_pipes_with_a_descendant() {
     }
 }
 
+fn lock_unlaunchable(path: &std::path::Path) -> std::fs::File {
+    std::fs::copy(crate::provider_support::stub(), path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::File::open(path).unwrap()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+}
+
 #[test]
-fn an_unlaunchable_account_cli_does_not_disclose_os_diagnostics() {
+fn an_unlaunchable_account_cli_reports_redacted_probe_launch_failure() {
     let fleet = Fleet::new(&[]);
     let mut server = fleet.server("claude");
     for (source, cli, step) in [
@@ -1097,35 +1149,44 @@ fn an_unlaunchable_account_cli_does_not_disclose_os_diagnostics() {
             .root
             .join("bin")
             .join(format!("{cli}{}", std::env::consts::EXE_SUFFIX));
-        std::fs::copy(crate::provider_support::stub(), &path).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        #[cfg(windows)]
-        let _locked_image = {
-            use std::os::windows::fs::OpenOptionsExt;
-            std::fs::File::options()
-                .read(true)
-                .share_mode(0)
-                .open(&path)
-                .unwrap()
-        };
+        let _locked_image = lock_unlaunchable(&path);
         assert!(path.is_file(), "CLI discovery should see the private copy");
         let reports = usage(&mut server, json!({"providers":[source]}));
-        let expected = if source == "copilot" {
-            json!({"status":"unavailable","reason":"unavailable","routable":false})
-        } else {
-            json!({"status":"unavailable","reason":"unavailable"})
-        };
-        assert_eq!(reports[source], expected);
+        assert_eq!(reports[source]["status"], "unavailable", "{reports}");
+        assert_eq!(reports[source]["reason"], "launch", "{reports}");
+        assert_eq!(
+            reports[source]["routable"].is_boolean(),
+            source == "copilot"
+        );
+        let detail = reports[source]["detail"].as_str().unwrap();
+        assert!(
+            detail.starts_with("Version check could not run ") && detail.contains(cli),
+            "{reports}"
+        );
         assert!(
             fleet.records().is_empty(),
             "a locked or non-executable CLI started"
         );
         fleet.assert_steps_remaining(cli, 1);
     }
+
+    let secret_dir = fleet.root.join("sk-usage-launch-secret");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    let secret_codex = secret_dir.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    let locked_secret = lock_unlaunchable(&secret_codex);
+    let mut cmd = fleet.command("claude");
+    cmd.env("PATH", &secret_dir);
+    let mut redacted_server = Server::start_command(cmd);
+    redacted_server.initialize("2025-11-25");
+    let redacted = usage(&mut redacted_server, json!({"providers":["codex"]}));
+    drop(locked_secret);
+    assert_eq!(redacted["codex"]["status"], "unavailable", "{redacted}");
+    assert_eq!(redacted["codex"]["reason"], "launch", "{redacted}");
+    assert_eq!(
+        redacted["codex"]["detail"],
+        crate::provider_support::WITHHELD_OBSERVED_FAILURE_MESSAGE
+    );
+    assert!(!redacted.to_string().contains("sk-usage-launch-secret"));
 }
 
 #[cfg(windows)]

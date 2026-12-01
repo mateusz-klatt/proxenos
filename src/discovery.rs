@@ -48,6 +48,12 @@ pub struct Executable {
 }
 
 #[derive(Clone)]
+pub(crate) struct ProbeVersion {
+    pub(crate) excerpt: String,
+    pub(crate) matched_line: String,
+}
+
+#[derive(Clone)]
 pub struct DiscoveryError {
     pub failure: Failure,
     pub diagnostic: Option<String>,
@@ -90,7 +96,7 @@ pub async fn inspect(
     match probe(provider, &exe, cancel, None, activity).await {
         Ok(version) => CliStatus::Ready {
             program: exe.program,
-            version,
+            version: version.excerpt,
         },
         Err(error) => CliStatus::ProbeFailed {
             program: exe.program,
@@ -349,7 +355,7 @@ async fn probe(
     cancel: &CancellationToken,
     deadline: Option<Instant>,
     activity: Activity,
-) -> Result<String, DiscoveryError> {
+) -> Result<ProbeVersion, DiscoveryError> {
     let mut args = exe.prefix.clone();
     args.push("--version".into());
     let limit = Instant::now() + probe_limit();
@@ -382,7 +388,7 @@ pub(crate) fn probe_result(
     deadline: Option<Instant>,
     limit: Instant,
     outcome: io::Result<Finished>,
-) -> Result<String, DiscoveryError> {
+) -> Result<ProbeVersion, DiscoveryError> {
     let outcome = outcome
         .and_then(|mut done| {
             if matches!(done.ending, Ending::TimedOut) {
@@ -452,7 +458,7 @@ fn verify_version(
     format: &VersionFormat,
     stdout: &Captured,
     stderr: &Captured,
-) -> Result<String, DiscoveryError> {
+) -> Result<ProbeVersion, DiscoveryError> {
     for stream in [stdout, stderr] {
         let raw = String::from_utf8_lossy(&stream.bytes);
         let stripped = strip_ansi_csi(&raw);
@@ -466,7 +472,10 @@ fn verify_version(
         let (version, redacted) =
             crate::envelope::probe_version_excerpt(&raw, &stripped, line, 2048, stream.truncated());
         let Err(mismatch) = providers::identify_version(format, line) else {
-            return Ok(version);
+            return Ok(ProbeVersion {
+                excerpt: version,
+                matched_line: line.to_owned(),
+            });
         };
         let expected = format.product;
         let hint = match mismatch {
@@ -483,7 +492,7 @@ fn verify_version(
                 FailureKind::Launch,
                 format!("{cli} version check for {expected} failed ({hint}: {version:?})."),
             ),
-            Some(version),
+            Some(version.replace('\x1b', "\\u{1b}")),
             redacted,
         ));
     }

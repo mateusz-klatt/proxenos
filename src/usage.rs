@@ -278,19 +278,17 @@ impl CommandRead {
             args: &["--version"],
             ..self
         };
-        let run = run_command(&exe, probe, deadline, cancel, activity, CAPTURE_LIMIT)
-            .await?
-            .map_err(|_| "unavailable")?;
+        let run = run_command(&exe, probe, deadline, cancel, activity, CAPTURE_LIMIT).await?;
         let version = discovery::probe_result(
             self.cli,
             self.version,
             &exe.program,
             Some(deadline),
             deadline,
-            Ok(run),
+            run,
         )
         .map_err(ReadError::Discovery)?;
-        Ok((exe, version))
+        Ok((exe, version.matched_line))
     }
 
     async fn read(

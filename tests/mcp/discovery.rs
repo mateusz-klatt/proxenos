@@ -243,9 +243,13 @@ fn version_probe_preserves_incomplete_csi_sequences() {
     );
 
     let mut server = fleet.server("claude");
-    for (stdout, expected_line) in [
-        ("\x1b[3\ncodex-cli 0.172.0\n", "\x1b[3"),
-        ("Other Product \x1b[1", "Other Product \x1b[1"),
+    for (stdout, expected_line, expected_diagnostic) in [
+        ("\x1b[3\ncodex-cli 0.172.0\n", "\x1b[3", r"\u{1b}[3"),
+        (
+            "Other Product \x1b[1",
+            "Other Product \x1b[1",
+            r"Other Product \u{1b}[1",
+        ),
     ] {
         version(&fleet, "codex", json!({"stdout": stdout}));
         let rejected = call(&mut server, "codex", json!({"prompt": "incomplete csi"}));
@@ -254,7 +258,9 @@ fn version_probe_preserves_incomplete_csi_sequences() {
             "launch",
             &format!("unrecognised format: {expected_line:?}"),
         );
-        assert_eq!(rejected["reported"]["diagnostic"], expected_line);
+        let diagnostic = rejected["reported"]["diagnostic"].as_str().unwrap();
+        assert_eq!(diagnostic, expected_diagnostic);
+        assert!(!diagnostic.contains('\x1b'));
         fleet.assert_steps_remaining("codex", 1);
     }
 

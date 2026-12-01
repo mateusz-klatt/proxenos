@@ -792,15 +792,15 @@ ignored for identity. The six provider recognisers match case-sensitive shapes a
 
 | Provider | Recognised version line |
 |---|---|
-| Codex | `codex-cli ` or the `codex ` prefix exercised by the doctor tests, followed by a digit |
-| Antigravity | Three dot-separated decimal components with optional prerelease and build suffixes, or the `agy ` prefix exercised by the doctor tests, followed by a digit |
-| Kimi | Three dot-separated decimal components with optional prerelease and build suffixes |
-| Claude Code | A version triplet with optional prerelease and build suffixes followed by ` (Claude Code)` |
-| GitHub Copilot CLI | `GitHub Copilot CLI ` followed by a digit |
-| Grok | `grok ` followed by a digit (such as 1.0.92), excluding the unmeasured `[unified]` generation |
+| Codex | `codex-cli ` followed by a digit (captured in `codex-cli 0.172.0`), or the unmeasured `codex ` prefix exercised by doctor tests, followed by a digit |
+| Antigravity | Three dot-separated decimal components with optional prerelease and build suffixes (captured `1.5.20`; prerelease/build shapes unmeasured), or the unmeasured `agy ` prefix exercised by doctor tests, followed by a digit |
+| Kimi | Three dot-separated decimal components (captured `2.8.1`) with optional prerelease and build suffixes (unmeasured) |
+| Claude Code | Three dot-separated decimal components with ` (Claude Code)` suffix (captured `2.1.333 (Claude Code)`; prerelease/build suffixes unmeasured) |
+| GitHub Copilot CLI | `GitHub Copilot CLI ` followed by a digit (captured `GitHub Copilot CLI 1.0.117.`) |
+| Grok | `grok ` followed by a digit for the unmeasured 1.x format (such as `1.0.92`), excluding the captured `[unified]` generation |
 
 A match for another provider's distinctive signature takes priority over an ambiguous bare
-version. For `grok`, a `grok <digit>... [unified]` version line is recognised as a new,
+version. For `grok`, the captured `grok <digit>... [unified]` version line is recognised as a new,
 unmeasured CLI generation (issue #106) and refused as unsupported until captured, rather than
 reported as another product. A missing, unmeasured-generation, or mismatched version fails with
 kind `launch`. The failure names
