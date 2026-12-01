@@ -1,4 +1,4 @@
-# <img src="https://raw.githubusercontent.com/mateusz-klatt/proxenos/81d6375ca7359c50ae4f98a42d77a9a05519d736/assets/proxenos-256.png" alt="Proxenos icon" width="32" height="32" align="absmiddle" /> Proxenos
+# <img src="https://raw.githubusercontent.com/mateusz-klatt/proxenos/df0b927442c8f4df5dddfc75f398cf590e19f5e3/assets/proxenos-256.png" alt="Proxenos icon" width="32" height="32" align="absmiddle" /> Proxenos
 
 Proxenos lets one coding agent consult another. An agent working in Claude Code, Codex CLI,
 Antigravity CLI, Kimi Code, Grok CLI or GitHub Copilot CLI hands a task to one of
