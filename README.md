@@ -15,7 +15,8 @@ or 554.3 ms (Antigravity) with 51.2 MiB RSS. Conditions and the Windows runs are
 
 ## Quickstart
 
-Download a [v0.1.2 release](#install-a-release) or install from [crates.io](https://crates.io/crates/proxenos) (Rust 1.100+), connect a client and verify:
+Download the [latest release](#install-a-release) or install from
+[crates.io](https://crates.io/crates/proxenos) (Rust 1.100+), connect a client and verify:
 
 ```sh
 cargo install proxenos --locked
