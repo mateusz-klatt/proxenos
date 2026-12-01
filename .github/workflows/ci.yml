@@ -52,6 +52,11 @@ jobs:
       - name: Test the release configuration
         run: cargo test --locked
 
+      # Builds the unpacked crate on every platform. Unlike `cargo package`, a dry run also
+      # fails if `publish = false` comes back. It needs no registry token.
+      - name: Verify the crates.io package
+        run: cargo publish --dry-run --locked
+
       # Runs the tests. Each platform must cover every line it compiles. The MCP tests need
       # the `test-tools` feature, which a release is built without.
       - name: Test with full line coverage

@@ -7,7 +7,19 @@ rust-version = "1.100"
 description = "MCP delegation between coding-agent CLIs"
 license = "Apache-2.0"
 repository = "https://github.com/mateusz-klatt/proxenos"
-publish = false
+readme = "README.md"
+keywords = ["mcp", "coding-agents", "cli", "delegation"]
+categories = ["command-line-utilities", "development-tools"]
+include = [
+    "/src",
+    "/data/catalog.json",
+    "/build.rs",
+    "/assets/*.ico",
+    "/assets/*.svg",
+    "/README.md",
+    "/LICENSE",
+    "/NOTICE",
+]
 
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
