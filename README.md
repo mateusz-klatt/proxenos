@@ -62,7 +62,7 @@ sequenceDiagram
 - process-tree supervision with resource accounting;
 - a result envelope with one top-level `failure`;
 - heuristic withholding of sign-in material from failure and diagnostic text;
-- `integrate` and `doctor` for Claude Code and Codex CLI;
+- `integrate` and `doctor` for Claude Code, Codex CLI and Antigravity CLI;
 - `usage` accepts all six providers. Codex, Claude, Antigravity, Copilot and Grok can report
   subscription windows; Kimi reports that quota is unavailable;
 - model and effort hints from an offline catalogue in the tool schemas, with an [optional user overlay](#configure-model-defaults); unlisted models are still accepted;
@@ -215,19 +215,21 @@ Run the registration command for the client you use, then start a new client ses
 | --- | --- | --- |
 | Codex CLI | `proxenos integrate codex` | `proxenos integrate codex --remove` |
 | Claude Code | `proxenos integrate claude-code` | `proxenos integrate claude-code --remove` |
+| Antigravity CLI | `proxenos integrate antigravity` | `proxenos integrate antigravity --remove` |
 
-`integrate` adds an MCP entry to Codex's `config.toml` or registers and enables a local plugin
-through Claude Code's `settings.json`, backing up an existing settings file before the first
-registration edit; `--remove` removes only entries Proxenos still owns.
+`integrate` adds an MCP entry to Codex's `config.toml`, Antigravity's `mcp_config.json` (plus
+`"mcp(proxenos/*)"` in Antigravity's `settings.json` `permissions.allow`), or registers and enables
+a local plugin through Claude Code's `settings.json`, backing up existing settings files before the
+first registration edit; `--remove` removes only entries Proxenos still owns.
 
 To check the setup without spending a model turn, run `proxenos doctor` (or `proxenos doctor
 --json`). It checks the registration, probes provider CLI versions and launches the registered
 Proxenos command for an MCP handshake (`initialize` and `tools/list`). In JSON output, look for
-`codex.handshake` or `claude-code.handshake` in `checks`; on a successful handshake,
-`details.tools` lists the tools the server advertised for that client. Start a new client session
-to confirm the client loaded the tools.
+`codex.handshake`, `claude-code.handshake` or `antigravity.handshake` in `checks`; on a successful
+handshake, `details.tools` lists the tools the server advertised for that client. Start a new client
+session to confirm the client loaded the tools.
 
-For Antigravity, Kimi, Grok, Copilot or any manual MCP registration, configure the client to
+For Kimi, Grok, Copilot or any manual MCP registration, configure the client to
 launch `proxenos mcp --client <client>` over standard I/O. The accepted client names are
 `claude`, `codex`, `antigravity`, `kimi`, `grok` and `copilot`. Running `proxenos mcp --client
 cursor` exits with status 2 and reports an unsupported MCP client on standard error.

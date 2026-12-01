@@ -79,6 +79,14 @@ pub fn claude_settings_path() -> Result<PathBuf, String> {
     Ok(home_dir()?.join(".claude").join("settings.json"))
 }
 
+/// Returns Antigravity CLI's global `mcp_config.json` path (`<HOME>/.gemini/config/mcp_config.json`).
+pub fn antigravity_settings_path() -> Result<PathBuf, String> {
+    Ok(home_dir()?
+        .join(".gemini")
+        .join("config")
+        .join("mcp_config.json"))
+}
+
 /// Resolves the Codex user configuration file. An explicit CODEX_HOME names an existing
 /// directory. Relative paths are interpreted from the process working directory.
 pub fn codex_settings_path() -> Result<PathBuf, String> {

@@ -114,6 +114,19 @@ fn check_catalog_overlay() -> Check {
 enum IntegrationClient<'a> {
     ClaudeCode,
     Codex(&'a Value),
+    Antigravity(&'a Value),
+}
+
+fn registered_command(
+    result: Result<(PathBuf, PathBuf, Vec<String>), integrate::IntegrateError>,
+) -> Result<RegisteredCommand, String> {
+    let (settings_path, command, args) = result.map_err(|error| error.to_string())?;
+    Ok(RegisteredCommand {
+        settings_path,
+        marketplace_dir: None,
+        command,
+        args,
+    })
 }
 
 impl IntegrationClient<'_> {
@@ -121,6 +134,7 @@ impl IntegrationClient<'_> {
         match self {
             Self::ClaudeCode => CLIENT_CLAUDE_CODE,
             Self::Codex(_) => "codex",
+            Self::Antigravity(_) => integrate::CLIENT_ANTIGRAVITY,
         }
     }
 
@@ -128,21 +142,16 @@ impl IntegrationClient<'_> {
         match self {
             Self::ClaudeCode => "Claude Code",
             Self::Codex(_) => "Codex",
+            Self::Antigravity(_) => "Antigravity",
         }
     }
 
     fn registration(self) -> Result<RegisteredCommand, String> {
         match self {
             Self::ClaudeCode => read_claude_registration(&state::claude_settings_path()?),
-            Self::Codex(record) => {
-                let (settings_path, command, args) = integrate::read_codex_registration(record)
-                    .map_err(|error| error.to_string())?;
-                Ok(RegisteredCommand {
-                    settings_path,
-                    marketplace_dir: None,
-                    command,
-                    args,
-                })
+            Self::Codex(record) => registered_command(integrate::read_codex_registration(record)),
+            Self::Antigravity(record) => {
+                registered_command(integrate::read_antigravity_registration(record))
             }
         }
     }
@@ -274,12 +283,16 @@ fn installed_clients() -> Result<BTreeMap<String, Value>, integrate::IntegrateEr
 
 fn registration_clients(installed: &BTreeMap<String, Value>) -> Vec<IntegrationClient<'_>> {
     let codex = installed.get("codex");
+    let antigravity = installed.get(integrate::CLIENT_ANTIGRAVITY);
     let mut clients = Vec::new();
-    if installed.contains_key(CLIENT_CLAUDE_CODE) || codex.is_none() {
+    if installed.contains_key(CLIENT_CLAUDE_CODE) || (codex.is_none() && antigravity.is_none()) {
         clients.push(IntegrationClient::ClaudeCode);
     }
     if let Some(record) = codex {
         clients.push(IntegrationClient::Codex(record));
+    }
+    if let Some(record) = antigravity {
+        clients.push(IntegrationClient::Antigravity(record));
     }
     clients
 }

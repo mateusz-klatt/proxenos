@@ -1,5 +1,6 @@
 //! Client registration management for `proxenos integrate` (D10).
 
+mod antigravity;
 mod codex;
 
 use std::collections::BTreeMap;
@@ -14,9 +15,11 @@ use serde_json::{Map, Value, json};
 
 use crate::state;
 
+pub use antigravity::{integrate_antigravity, read_antigravity_registration, remove_antigravity};
 pub use codex::{integrate_codex, read_codex_registration, remove_codex};
 
 pub const CLIENT_CLAUDE_CODE: &str = "claude-code";
+pub const CLIENT_ANTIGRAVITY: &str = antigravity::CLIENT;
 pub const MARKETPLACE_NAME: &str = "proxenos";
 pub const PLUGIN_NAME: &str = "proxenos";
 pub const ENABLED_PLUGIN_KEY: &str = "proxenos@proxenos";
@@ -109,6 +112,18 @@ pub struct RecordedEntries {
     pub enabled_plugin: Value,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ServerRegistration {
+    command: String,
+    args: Vec<String>,
+}
+
+impl ServerRegistration {
+    fn is_valid(&self, expected_args: &[&str]) -> bool {
+        Path::new(&self.command).is_absolute() && self.args == expected_args
+    }
+}
+
 pub fn manifest_path(state_dir: &Path) -> PathBuf {
     state_dir.join("integrate").join("manifest.json")
 }
@@ -117,11 +132,12 @@ pub fn marketplace_dir(state_dir: &Path) -> PathBuf {
     state_dir.join(MARKETPLACE_DIR_NAME)
 }
 
+fn backups_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("integrate").join("backups")
+}
+
 fn backup_path(state_dir: &Path) -> PathBuf {
-    state_dir
-        .join("integrate")
-        .join("backups")
-        .join("claude-code-settings.json")
+    backups_dir(state_dir).join("claude-code-settings.json")
 }
 
 struct FileData {
@@ -187,6 +203,107 @@ fn check_settings_target_unchanged(
     Ok(())
 }
 
+fn check_settings_location(
+    client: &str,
+    path: &Path,
+    current_path: &str,
+    recorded_path: &str,
+    is_symlink: bool,
+    symlink_target: Option<&str>,
+    resolved: &ResolvedSettingsPath,
+) -> Result<(), IntegrateError> {
+    check_settings_path_unchanged(client, recorded_path, current_path)?;
+    check_settings_target_unchanged(is_symlink, symlink_target, resolved, path)?;
+    if is_symlink && resolved.symlink_target.is_none() {
+        return Err(IntegrateError::Message(format!(
+            "Refusing to modify {}: settings symlink is missing.",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_existing_backup(
+    backup: &Path,
+    recorded_backup: Option<&str>,
+) -> Result<(bool, String), IntegrateError> {
+    let backup_string = state::path_string(backup).map_err(io_err(backup))?;
+    let backup_exists = fs::symlink_metadata(backup).is_ok();
+    if backup_exists && recorded_backup != Some(&backup_string) {
+        return Err(IntegrateError::Message(format!(
+            "Refusing to use existing backup {}; it was not written by proxenos.",
+            backup.display()
+        )));
+    }
+    Ok((backup_exists, backup_string))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_server_record(
+    display_name: &str,
+    expected_client: &str,
+    expected_args: &[&str],
+    client: &str,
+    pending: bool,
+    binary_path: &str,
+    entries: &ServerRegistration,
+    previous_entries: Option<&ServerRegistration>,
+) -> Result<(), IntegrateError> {
+    if client != expected_client
+        || !entries.is_valid(expected_args)
+        || binary_path != entries.command
+        || previous_entries.as_ref().is_some_and(|previous| {
+            !pending || !previous.is_valid(expected_args) || previous.command == entries.command
+        })
+    {
+        return Err(IntegrateError::Message(format!(
+            "{display_name} integration manifest contains an invalid command or arguments."
+        )));
+    }
+    Ok(())
+}
+
+fn pending_previous_registration<T>(
+    current: Option<T>,
+    matches_desired: impl FnOnce(&T) -> bool,
+    matches_recorded: impl FnOnce(&T) -> bool,
+    recorded_entries: Option<&ServerRegistration>,
+    recorded_previous: Option<&ServerRegistration>,
+) -> Option<ServerRegistration> {
+    let current = current.filter(|found| !matches_desired(found))?;
+    if matches_recorded(&current) {
+        recorded_entries.cloned()
+    } else {
+        Some(
+            recorded_previous
+                .cloned()
+                .expect("previous registration is owned"),
+        )
+    }
+}
+
+fn finish_client_removal(
+    manifest: &mut Manifest,
+    manifest_file: &Path,
+    client: &str,
+    created_dirs: &[String],
+    backup: Option<&str>,
+) -> Result<(), IntegrateError> {
+    if let Some(backup) = backup {
+        remove_if_exists(Path::new(backup))?;
+    }
+    manifest.clients.remove(client);
+    if manifest.clients.is_empty() {
+        remove_if_exists(manifest_file)?;
+    } else {
+        write_manifest(manifest_file, manifest)?;
+    }
+    for dir in created_dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+    Ok(())
+}
+
 fn read_optional(path: &Path) -> Result<Option<FileData>, IntegrateError> {
     match fs::read(path) {
         Ok(bytes) => {
@@ -243,22 +360,25 @@ fn shared_created_dirs(
     manifest: &Manifest,
     mut created_dirs: Vec<String>,
 ) -> Result<Vec<String>, IntegrateError> {
-    let shared_paths = [
+    let mut shared_paths = vec![
         state_dir.to_path_buf(),
         state_dir.join("integrate"),
-        state_dir.join("integrate").join("backups"),
+        backups_dir(state_dir),
         settings_dir.to_path_buf(),
     ];
+    shared_paths.extend(settings_dir.parent().map(Path::to_path_buf));
     for path in shared_paths {
         let name = state::path_string(&path).map_err(io_err(&path))?;
         if !created_dirs.contains(&name)
-            && [CLIENT_CLAUDE_CODE, codex::CLIENT].iter().any(|client| {
-                manifest.clients.get(*client).is_some_and(|record| {
-                    record["created_dirs"]
-                        .as_array()
-                        .is_some_and(|dirs| dirs.iter().any(|dir| dir.as_str() == Some(&name)))
+            && [CLIENT_CLAUDE_CODE, codex::CLIENT, antigravity::CLIENT]
+                .iter()
+                .any(|client| {
+                    manifest.clients.get(*client).is_some_and(|record| {
+                        record["created_dirs"]
+                            .as_array()
+                            .is_some_and(|dirs| dirs.iter().any(|dir| dir.as_str() == Some(&name)))
+                    })
                 })
-            })
         {
             created_dirs.push(name);
         }
@@ -274,16 +394,20 @@ fn shared_created_dirs(
     Ok(created_dirs)
 }
 
-fn parse_settings(path: &Path, bytes: &[u8]) -> Result<Map<String, Value>, IntegrateError> {
+fn parse_json_object(
+    client_label: &str,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<Map<String, Value>, IntegrateError> {
     let value: Value = serde_json::from_slice(bytes).map_err(|err| {
         IntegrateError::Message(format!(
-            "Could not parse Claude Code settings {}: {err}",
+            "Could not parse {client_label} {}: {err}",
             path.display()
         ))
     })?;
     value.as_object().cloned().ok_or_else(|| {
         IntegrateError::Message(format!(
-            "Claude Code settings {} must be a JSON object.",
+            "{client_label} {} must be a JSON object.",
             path.display()
         ))
     })
@@ -401,7 +525,7 @@ pub fn integrate_claude_code() -> Result<String, IntegrateError> {
     let (mut settings_map, orig_bytes, orig_mode) = match read_optional(&resolved_settings.target)?
     {
         Some(data) => (
-            parse_settings(&settings_path, &data.bytes)?,
+            parse_json_object("Claude Code settings", &settings_path, &data.bytes)?,
             Some(data.bytes),
             data.mode,
         ),
@@ -719,7 +843,8 @@ pub fn remove_claude_code() -> Result<String, IntegrateError> {
             state::write_atomic(&resolved_settings.target, &original_bytes, data.mode)
                 .map_err(io_err(&resolved_settings.target))?;
         } else {
-            let mut settings_map = parse_settings(settings_path, &data.bytes)?;
+            let mut settings_map =
+                parse_json_object("Claude Code settings", settings_path, &data.bytes)?;
             let _ = section_object(&settings_map, "extraKnownMarketplaces", settings_path)?;
             let _ = section_object(&settings_map, "enabledPlugins", settings_path)?;
 
@@ -762,20 +887,13 @@ pub fn remove_claude_code() -> Result<String, IntegrateError> {
     for file in &record.files {
         remove_if_exists(Path::new(file))?;
     }
-    if let Some(backup) = &record.backup_path {
-        remove_if_exists(Path::new(backup))?;
-    }
-
-    manifest.clients.remove(CLIENT_CLAUDE_CODE);
-    if manifest.clients.is_empty() {
-        remove_if_exists(&manifest_file)?;
-    } else {
-        write_manifest(&manifest_file, &manifest)?;
-    }
-
-    for dir in record.created_dirs.iter().rev() {
-        let _ = fs::remove_dir(dir);
-    }
+    finish_client_removal(
+        &mut manifest,
+        &manifest_file,
+        CLIENT_CLAUDE_CODE,
+        &record.created_dirs,
+        record.backup_path.as_deref(),
+    )?;
 
     if !refused.is_empty() {
         return Err(IntegrateError::Message(refused.join("\n")));

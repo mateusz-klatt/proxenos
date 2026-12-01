@@ -1,5 +1,7 @@
-//! Behavioural tests for `proxenos integrate claude-code [--remove]` and `proxenos doctor` (D10).
+//! Behavioural tests for `proxenos integrate` and `proxenos doctor` (D10).
 
+#[path = "integrate/antigravity.rs"]
+mod antigravity;
 #[path = "integrate/catalog.rs"]
 mod catalog;
 #[path = "integrate/codex.rs"]
