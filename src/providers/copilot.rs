@@ -4,6 +4,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use super::version::{VersionFormat, VersionSignature};
 use super::{
     CommandLine, Failure, Provider, Report, Stdout, Turn, is_canonical_uuid, is_valid_model,
     jsonl_events,
@@ -13,6 +14,11 @@ use crate::supervise::Finished;
 
 pub(super) const SPEC: Provider = super::full_access_print! {
     name: "copilot",
+    version: VersionFormat {
+        product: "GitHub Copilot CLI",
+        signature: Some(VersionSignature::Prefixes(&["GitHub Copilot CLI "])),
+        bare_semver: false,
+    },
     unix_dirs: &[("HOME", ".local/bin")],
     efforts: &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
     full_access: "Copilot runs with --allow-all. CLI deny rules and organization policy still apply. No read-only configuration has been verified across its tools.",

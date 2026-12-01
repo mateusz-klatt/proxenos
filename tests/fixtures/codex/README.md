@@ -1,5 +1,10 @@
 # Codex streams
 
+## Provider version probe
+
+`captured-version-macos-2026-12-01.stdout.txt` preserves stdout from `codex --version`
+on macOS x86_64 on 2026-12-01. The command exited 0 with empty stderr.
+
 ## Captured start and resume
 
 On 2026-11-26, the Linux x86_64 Codex CLI 0.172.0 ran twice in the same disposable working

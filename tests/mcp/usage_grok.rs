@@ -73,8 +73,10 @@ fn grok_ignores_unrelated_frames_and_stops_its_group_after_billing() {
             "\n"
         )
     );
-    assert_eq!(fleet.records().len(), 1);
-    assert_eq!(fleet.records()[0]["args"], json!(["agent", "stdio"]));
+    let records = fleet.records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["args"], json!(["--version"]));
+    assert_eq!(records[1]["args"], json!(["agent", "stdio"]));
     assert!(server.finish().0.success());
     assert!(!server.stderr().contains("SYNTHETIC_IGNORED"));
 }

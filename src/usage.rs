@@ -7,6 +7,7 @@ mod grok;
 mod rpc;
 
 use std::collections::BTreeMap;
+use std::io;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -14,12 +15,19 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::discovery::{self, Executable};
+use crate::envelope::{FailureKind, redact_observed_failure};
 use crate::mcp::{Activity, ToolOutcome, ToolSpec};
+use crate::providers::{self, Provider, VersionFormat, VersionSignature};
 use crate::supervise::cleanup::DirectoryLease;
-use crate::supervise::{self, CaptureMode, Ending, Launch};
+use crate::supervise::{self, CAPTURE_LIMIT, CaptureMode, Ending, Finished, Launch};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const REPORT_LIMIT: usize = 256 << 10;
+const GH_VERSION: VersionFormat = VersionFormat {
+    product: "GitHub CLI",
+    signature: Some(VersionSignature::Prefixes(&["gh version "])),
+    bare_semver: false,
+};
 type CommandReport = fn(&[u8]) -> Result<Value, &'static str>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -62,16 +70,14 @@ impl Source {
     ) -> Result<Value, ReadError> {
         match self {
             Self::Codex => {
-                let spec = &crate::providers::CODEX;
-                let exe =
-                    discovery::locate_for_usage(spec.cli, spec.install_dirs, cancel, deadline)
-                        .await
-                        .map_err(ReadError::Discovery)?;
+                let (exe, _) = CommandRead::new(&providers::CODEX, &[])
+                    .checked_cli(deadline, cancel, activity.clone())
+                    .await?;
                 let snapshot = codex::read(exe, deadline, cancel, activity).await?;
                 Ok(codex_report(snapshot)?)
             }
             Self::Claude | Self::Antigravity => {
-                let spec = crate::providers::ALL
+                let spec = providers::ALL
                     .iter()
                     .find(|spec| spec.name == self.name())
                     .expect("usage command has a delegation provider");
@@ -80,7 +86,7 @@ impl Source {
                 } else {
                     (antigravity::COMMAND, antigravity::report, [1, 5, 20])
                 };
-                let mut command = CommandRead::new(spec.cli, spec.install_dirs, args);
+                let mut command = CommandRead::new(spec, args);
                 command.isolated_cwd = true;
                 command.minimum_version = Some(minimum);
                 if self == Self::Claude {
@@ -90,20 +96,24 @@ impl Source {
                 command.read(deadline, cancel, activity, report).await
             }
             Self::Copilot => {
-                let mut command = CommandRead::new("gh", &[], copilot::COMMAND);
-                command.env_set = &[("GH_PROMPT_DISABLED", "1"), ("NO_COLOR", "1")];
-                command.env_remove = &["GH_DEBUG"];
-                command
-                    .read(deadline, cancel, activity, copilot::report)
-                    .await
+                CommandRead {
+                    cli: "gh",
+                    dirs: &[],
+                    version: &GH_VERSION,
+                    args: copilot::COMMAND,
+                    env_set: &[("GH_PROMPT_DISABLED", "1"), ("NO_COLOR", "1")],
+                    env_remove: &["GH_DEBUG"],
+                    isolated_cwd: false,
+                    minimum_version: None,
+                }
+                .read(deadline, cancel, activity, copilot::report)
+                .await
             }
             Self::Kimi => Err("no_headless_quota_command".into()),
             Self::Grok => {
-                let spec = &crate::providers::GROK;
-                let exe =
-                    discovery::locate_for_usage(spec.cli, spec.install_dirs, cancel, deadline)
-                        .await
-                        .map_err(ReadError::Discovery)?;
+                let (exe, _) = CommandRead::new(&providers::GROK, &[])
+                    .checked_cli(deadline, cancel, activity.clone())
+                    .await?;
                 Ok(grok::read(exe, deadline, cancel, activity).await?)
             }
         }
@@ -190,9 +200,7 @@ impl From<&'static str> for ReadError {
 }
 
 impl ReadError {
-    fn report(self, source: Source) -> Value {
-        use crate::envelope::FailureKind;
-
+    fn report(mut self, source: Source) -> Value {
         let reason = match &self {
             Self::Discovery(error) => match error.failure.kind {
                 FailureKind::Cancellation => json!("cancelled"),
@@ -204,7 +212,11 @@ impl ReadError {
         if source != Source::Codex {
             report["routable"] = json!(false);
         }
-        let detail = match (source, &self) {
+        let detail = match (source, &mut self) {
+            (_, Self::Discovery(error)) if error.failure.kind == FailureKind::Launch => {
+                redact_observed_failure(&mut error.failure);
+                Some(error.failure.message.as_str())
+            }
             (Source::Grok, Self::Reason(grok::AUTHENTICATION)) => {
                 Some("Sign in to Grok to read subscription usage.")
             }
@@ -227,9 +239,11 @@ impl ReadError {
     }
 }
 
+#[derive(Clone, Copy)]
 struct CommandRead {
     cli: &'static str,
     dirs: &'static [(&'static str, &'static str)],
+    version: &'static VersionFormat,
     args: &'static [&'static str],
     env_set: &'static [(&'static str, &'static str)],
     env_remove: &'static [&'static str],
@@ -238,20 +252,43 @@ struct CommandRead {
 }
 
 impl CommandRead {
-    fn new(
-        cli: &'static str,
-        dirs: &'static [(&'static str, &'static str)],
-        args: &'static [&'static str],
-    ) -> Self {
+    fn new(provider: &'static Provider, args: &'static [&'static str]) -> Self {
         Self {
-            cli,
-            dirs,
+            cli: provider.cli,
+            dirs: provider.install_dirs,
+            version: &provider.version,
             args,
             env_set: &[],
             env_remove: &[],
             isolated_cwd: false,
             minimum_version: None,
         }
+    }
+
+    async fn checked_cli(
+        self,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        activity: Activity,
+    ) -> Result<(Executable, String), ReadError> {
+        let exe = discovery::locate_for_usage(self.cli, self.dirs, cancel, deadline)
+            .await
+            .map_err(ReadError::Discovery)?;
+        let probe = Self {
+            args: &["--version"],
+            ..self
+        };
+        let run = run_command(&exe, probe, deadline, cancel, activity, CAPTURE_LIMIT).await?;
+        let version = discovery::probe_result(
+            self.cli,
+            self.version,
+            &exe.program,
+            Some(deadline),
+            deadline,
+            run,
+        )
+        .map_err(ReadError::Discovery)?;
+        Ok((exe, version.matched_line))
     }
 
     async fn read(
@@ -261,28 +298,23 @@ impl CommandRead {
         activity: Activity,
         report: CommandReport,
     ) -> Result<Value, ReadError> {
-        let exe = discovery::locate_for_usage(self.cli, self.dirs, cancel, deadline)
-            .await
-            .map_err(ReadError::Discovery)?;
-        if let Some(minimum) = self.minimum_version {
-            let probe = Self {
-                args: &["--version"],
-                ..self
-            };
-            let stdout =
-                read_stdout(exe.clone(), probe, deadline, cancel, activity.clone()).await?;
-            if cli_version(&stdout).is_none_or(|version| version < minimum) {
-                return Err("unmeasured_cli_version".into());
-            }
+        let (exe, version) = self.checked_cli(deadline, cancel, activity.clone()).await?;
+        if let Some(minimum) = self.minimum_version
+            && cli_version(&version).is_none_or(|version| version < minimum)
+        {
+            return Err("unmeasured_cli_version".into());
         }
-        let stdout = read_stdout(exe, self, deadline, cancel, activity).await?;
+        let run = run_command(&exe, self, deadline, cancel, activity, REPORT_LIMIT).await?;
+        let stdout = usage_stdout(run)?;
         Ok(report(&stdout)?)
     }
 }
 
-fn cli_version(stdout: &[u8]) -> Option<[u32; 3]> {
-    let text = std::str::from_utf8(stdout).ok()?.trim();
-    let version = text.strip_suffix(" (Claude Code)").unwrap_or(text);
+fn cli_version(text: &str) -> Option<[u32; 3]> {
+    let text = text.strip_prefix("agy ").unwrap_or(text);
+    let version = text
+        .split_once(" (Claude Code)")
+        .map_or(text, |(version, _)| version);
     let (major, remainder) = version.split_once('.')?;
     let (minor, patch) = remainder.split_once('.')?;
     Some([
@@ -300,15 +332,16 @@ async fn read_interruption(deadline: Instant, cancel: &CancellationToken) -> &'s
     }
 }
 
-async fn read_stdout(
-    mut exe: Executable,
+async fn run_command(
+    exe: &Executable,
     command: CommandRead,
     deadline: Instant,
     cancel: &CancellationToken,
     activity: Activity,
-) -> Result<Vec<u8>, &'static str> {
-    exe.prefix
-        .extend(command.args.iter().map(|arg| (*arg).into()));
+    capture_limit: usize,
+) -> Result<io::Result<Finished>, &'static str> {
+    let mut args = exe.prefix.clone();
+    args.extend(command.args.iter().map(|arg| (*arg).into()));
     let scratch = if command.isolated_cwd {
         let setup_activity = activity.clone();
         let setup =
@@ -323,8 +356,8 @@ async fn read_stdout(
         None
     };
     let launch = || Launch {
-        program: exe.program,
-        args: exe.prefix,
+        program: exe.program.clone(),
+        args,
         cwd: scratch.as_ref().map(|scratch| scratch.path().to_path_buf()),
         env_set: command
             .env_set
@@ -338,7 +371,7 @@ async fn read_stdout(
             .collect(),
         deadline,
         memory_limit_bytes: None,
-        capture: CaptureMode::Head(REPORT_LIMIT),
+        capture: CaptureMode::Head(capture_limit),
         temporary_files: scratch.iter().map(DirectoryLease::for_child).collect(),
     };
     let run = supervise::run_with_interruptible_spawn(
@@ -351,7 +384,11 @@ async fn read_stdout(
     if let Some(scratch) = scratch {
         scratch.finish().await;
     }
-    let run = run?.map_err(|_| "unavailable")?;
+    run
+}
+
+fn usage_stdout(run: io::Result<Finished>) -> Result<Vec<u8>, &'static str> {
+    let run = run.map_err(|_| "unavailable")?;
     match run.ending {
         Ending::TimedOut => return Err("timeout"),
         Ending::Cancelled => return Err("cancelled"),

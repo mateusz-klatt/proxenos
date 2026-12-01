@@ -28,7 +28,7 @@ fn usage(server: &mut Server, args: Value) -> Value {
     body["providers"].clone()
 }
 
-fn stub_version(fleet: &Fleet, cli: &str, stdout: &str) {
+pub(super) fn stub_version(fleet: &Fleet, cli: &str, stdout: &str) {
     std::fs::write(
         fleet.root.join(format!("{cli}.version")),
         json!({"stdout": stdout}).to_string(),
@@ -143,7 +143,9 @@ fn shared_usage_reports_selected_windows_and_plan_without_private_fields() {
     assert_eq!(
         args,
         [
+            json!(["--version"]),
             json!(["app-server", "--listen", "stdio://"]),
+            json!(["--version"]),
             json!(["app-server", "--listen", "stdio://"]),
         ]
     );
@@ -230,10 +232,25 @@ fn all_providers_share_one_envelope_and_only_verified_commands_run() {
     );
 
     let records = fleet.records();
-    let [claude_probe, claude, agy_probe, agy, grok, gh] = records.as_slice() else {
-        panic!("Expected the four usage commands and two version probes: {records:?}");
+    let [
+        claude_probe,
+        claude,
+        agy_probe,
+        agy,
+        grok_probe,
+        grok,
+        gh_probe,
+        gh,
+    ] = records.as_slice()
+    else {
+        panic!("Expected four usage commands each preceded by a version probe: {records:?}");
     };
-    for (record, cli) in [(claude_probe, "claude"), (agy_probe, "agy")] {
+    for (record, cli) in [
+        (claude_probe, "claude"),
+        (agy_probe, "agy"),
+        (grok_probe, "grok"),
+        (gh_probe, "gh"),
+    ] {
         assert_eq!(record["cli"], cli);
         assert_eq!(record["args"], json!(["--version"]));
     }
@@ -297,12 +314,13 @@ fn all_providers_share_one_envelope_and_only_verified_commands_run() {
 
 #[test]
 fn local_usage_checks_the_version_before_passing_the_slash_command() {
-    for (provider, cli, old, minimum, stdout) in [
+    for (provider, cli, old, minimum, prerelease, stdout) in [
         (
             "claude",
             "claude",
             "2.1.331 (Claude Code)",
             "2.1.332 (Claude Code)",
+            "99.1.0-beta.1 (Claude Code)",
             include_str!("../fixtures/claude/usage-print-isolated.stdout.json"),
         ),
         (
@@ -310,6 +328,7 @@ fn local_usage_checks_the_version_before_passing_the_slash_command() {
             "agy",
             "1.5.19",
             "1.5.20",
+            "99.1.0-beta.1",
             include_str!("../fixtures/antigravity/captured-usage-macos-2026-11-30.stdout.json"),
         ),
     ] {
@@ -317,15 +336,26 @@ fn local_usage_checks_the_version_before_passing_the_slash_command() {
         fleet.script(cli, json!([{"stdout":stdout}]));
         let mut server = fleet.server("codex");
         let args = json!({"providers":[provider]});
-        for rejected in [old, "unrecognized version", "99.1", "99.1.0-beta.1"] {
+        let mut rejected_cases = vec![
+            (old, "unmeasured_cli_version"),
+            (prerelease, "unmeasured_cli_version"),
+            ("unrecognized version", "launch"),
+            ("99.1", "launch"),
+        ];
+        if provider == "claude" {
+            rejected_cases.push(("99.1.0", "launch"));
+        }
+        let expected_probes = rejected_cases.len();
+        for (rejected, reason) in rejected_cases {
             stub_version(&fleet, cli, rejected);
-            assert_eq!(
-                usage(&mut server, args.clone())[provider],
-                json!({"status":"unavailable","reason":"unmeasured_cli_version","routable":false})
-            );
+            let reports = usage(&mut server, args.clone());
+            assert_eq!(reports[provider]["status"], "unavailable");
+            assert_eq!(reports[provider]["reason"], reason);
+            assert_eq!(reports[provider]["routable"], false);
+            assert_eq!(reports[provider]["detail"].is_string(), reason == "launch");
             fleet.assert_steps_remaining(cli, 1);
         }
-        assert_eq!(fleet.records().len(), 4);
+        assert_eq!(fleet.records().len(), expected_probes);
         assert!(
             fleet
                 .records()
@@ -339,6 +369,115 @@ fn local_usage_checks_the_version_before_passing_the_slash_command() {
         assert_eq!(report[provider]["source"], "cli_usage", "{report}");
         fleet.assert_steps_remaining(cli, 0);
     }
+}
+
+#[test]
+fn local_usage_gates_on_matched_version_line_even_when_excerpt_is_withheld() {
+    let fleet = Fleet::new(&["claude"]);
+    fleet.script(
+        "claude",
+        json!([{"stdout": include_str!("../fixtures/claude/usage-print-isolated.stdout.json")}]),
+    );
+    let mut server = fleet.server("codex");
+    stub_version(
+        &fleet,
+        "claude",
+        "2.1.331 (Claude Code)\nVisit https://probe.example.invalid/oauth?code=PROBE-1\n",
+    );
+    let older = usage(&mut server, json!({"providers":["claude"]}));
+    assert_eq!(
+        older["claude"],
+        json!({"status":"unavailable","reason":"unmeasured_cli_version","routable":false})
+    );
+    fleet.assert_steps_remaining("claude", 1);
+
+    stub_version(
+        &fleet,
+        "claude",
+        "2.1.332 (Claude Code)\nVisit https://probe.example.invalid/oauth?code=PROBE-1\n",
+    );
+    let allowed = usage(&mut server, json!({"providers":["claude"]}));
+    assert_eq!(allowed["claude"]["source"], "cli_usage", "{allowed}");
+    let wire = allowed.to_string();
+    assert!(!wire.contains("probe.example.invalid"), "{allowed}");
+    assert!(!wire.contains("PROBE-1"), "{allowed}");
+    fleet.assert_steps_remaining("claude", 0);
+}
+
+#[test]
+fn usage_refuses_a_substituted_cli_before_starting_an_account_command() {
+    let grok = include_str!("../fixtures/grok/captured-usage-version-macos-2026-11-30.stdout.txt");
+    for (provider, cli, version, other) in [
+        ("codex", "codex", grok, "Grok"),
+        ("antigravity", "agy", "99.1.0 (Claude Code)", "Claude Code"),
+        ("claude", "claude", "agy 99.1.0", "Antigravity"),
+        ("grok", "grok", "codex-cli 0.172.0", "Codex"),
+        ("copilot", "gh", "codex-cli 0.172.0", "Codex"),
+    ] {
+        let fleet = Fleet::new(&[cli]);
+        stub_version(&fleet, cli, version);
+        fleet.script(cli, json!([{"stdout": "unexpected account command"}]));
+        let mut server = fleet.server("kimi");
+        let reports = usage(&mut server, json!({"providers":[provider]}));
+        assert_eq!(reports[provider]["status"], "unavailable");
+        assert_eq!(reports[provider]["reason"], "launch");
+        let detail = reports[provider]["detail"].as_str().unwrap();
+        assert!(detail.contains("another product answered"), "{detail}");
+        assert!(detail.contains(&format!("looks like {other}")), "{detail}");
+        let records = fleet.records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["args"], json!(["--version"]));
+
+        if provider != "copilot" {
+            let reply = server.call(8, provider, json!({"prompt": "verify the same refusal"}));
+            let delegation: Value = serde_json::from_str(text(&reply)).unwrap();
+            assert_eq!(delegation["failure"]["kind"], "launch", "{delegation}");
+            assert_eq!(delegation["failure"]["message"], detail);
+        }
+        fleet.assert_steps_remaining(cli, 1);
+    }
+}
+
+#[test]
+fn usage_refuses_unified_grok_cli_and_unrecognised_gh_before_running_commands() {
+    let unified =
+        include_str!("../fixtures/grok/captured-usage-version-macos-2026-11-30.stdout.txt");
+    let fleet = Fleet::new(&["grok"]);
+    stub_version(&fleet, "grok", unified);
+    fleet.script("grok", json!([{"stdout": "unexpected account command"}]));
+    let mut server = fleet.server("kimi");
+    let reports = usage(&mut server, json!({"providers":["grok"]}));
+    assert_eq!(reports["grok"]["status"], "unavailable");
+    assert_eq!(reports["grok"]["reason"], "launch");
+    let detail = reports["grok"]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("a new, unmeasured CLI generation, unsupported until captured, see #106"),
+        "{detail}"
+    );
+    assert!(!detail.contains("another product answered"), "{detail}");
+    let records = fleet.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["args"], json!(["--version"]));
+
+    let reply = server.call(8, "grok", json!({"prompt": "verify the same refusal"}));
+    let delegation: Value = serde_json::from_str(text(&reply)).unwrap();
+    assert_eq!(delegation["failure"]["kind"], "launch", "{delegation}");
+    assert_eq!(delegation["failure"]["message"], detail);
+    fleet.assert_steps_remaining("grok", 1);
+
+    let gh_fleet = Fleet::new(&["gh"]);
+    stub_version(&gh_fleet, "gh", "1.2.3");
+    gh_fleet.script("gh", json!([{"stdout": "unexpected gh api"}]));
+    let mut server = gh_fleet.server("kimi");
+    let reports = usage(&mut server, json!({"providers":["copilot"]}));
+    assert_eq!(reports["copilot"]["status"], "unavailable");
+    assert_eq!(reports["copilot"]["reason"], "launch");
+    assert_eq!(reports["copilot"]["routable"], false);
+    let detail = reports["copilot"]["detail"].as_str().unwrap();
+    assert!(detail.contains("unrecognised format"), "{detail}");
+    assert_eq!(gh_fleet.records().len(), 1);
+    assert_eq!(gh_fleet.records()[0]["args"], json!(["--version"]));
+    gh_fleet.assert_steps_remaining("gh", 1);
 }
 
 #[test]
@@ -760,6 +899,34 @@ fn codex_requires_a_matching_rpc_response_and_keeps_account_errors_private() {
 }
 
 #[test]
+fn codex_reports_unavailable_when_the_app_server_closes_stdin_after_initialize() {
+    let fleet = Fleet::new(&["codex"]);
+    fleet.script(
+        "codex",
+        json!([{
+            "rpc": [{
+                "expect": "initialize",
+                "close_input": true,
+                "send": format!("{}\n", json!({"id":1,"result":{"userAgent":"synthetic-fixture"}}))
+            }]
+        }]),
+    );
+    let mut server = fleet.server("claude");
+    assert_eq!(
+        usage(&mut server, json!({"providers":["codex"]})),
+        json!({"codex":{"status":"unavailable","reason":"unavailable"}})
+    );
+    let records = fleet.records();
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[0]["args"], json!(["--version"]));
+    assert_eq!(
+        records[1]["args"],
+        json!(["app-server", "--listen", "stdio://"])
+    );
+    fleet.assert_steps_remaining("codex", 0);
+}
+
+#[test]
 fn a_reported_account_error_allows_the_app_server_to_exit_normally() {
     let fleet = Fleet::new(&["codex"]);
     let lock = fleet.root.join("rpc-error");
@@ -945,8 +1112,27 @@ fn an_exited_account_reader_cannot_leave_its_output_pipes_with_a_descendant() {
     }
 }
 
+fn lock_unlaunchable(path: &std::path::Path) -> std::fs::File {
+    std::fs::copy(crate::provider_support::stub(), path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::File::open(path).unwrap()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+}
+
 #[test]
-fn an_unlaunchable_account_cli_does_not_disclose_os_diagnostics() {
+fn an_unlaunchable_account_cli_reports_redacted_probe_launch_failure() {
     let fleet = Fleet::new(&[]);
     let mut server = fleet.server("claude");
     for (source, cli, step) in [
@@ -963,35 +1149,44 @@ fn an_unlaunchable_account_cli_does_not_disclose_os_diagnostics() {
             .root
             .join("bin")
             .join(format!("{cli}{}", std::env::consts::EXE_SUFFIX));
-        std::fs::copy(crate::provider_support::stub(), &path).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        #[cfg(windows)]
-        let _locked_image = {
-            use std::os::windows::fs::OpenOptionsExt;
-            std::fs::File::options()
-                .read(true)
-                .share_mode(0)
-                .open(&path)
-                .unwrap()
-        };
+        let _locked_image = lock_unlaunchable(&path);
         assert!(path.is_file(), "CLI discovery should see the private copy");
         let reports = usage(&mut server, json!({"providers":[source]}));
-        let expected = if source == "copilot" {
-            json!({"status":"unavailable","reason":"unavailable","routable":false})
-        } else {
-            json!({"status":"unavailable","reason":"unavailable"})
-        };
-        assert_eq!(reports[source], expected);
+        assert_eq!(reports[source]["status"], "unavailable", "{reports}");
+        assert_eq!(reports[source]["reason"], "launch", "{reports}");
+        assert_eq!(
+            reports[source]["routable"].is_boolean(),
+            source == "copilot"
+        );
+        let detail = reports[source]["detail"].as_str().unwrap();
+        assert!(
+            detail.starts_with("Version check could not run ") && detail.contains(cli),
+            "{reports}"
+        );
         assert!(
             fleet.records().is_empty(),
             "a locked or non-executable CLI started"
         );
         fleet.assert_steps_remaining(cli, 1);
     }
+
+    let secret_dir = fleet.root.join("sk-usage-launch-secret");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    let secret_codex = secret_dir.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    let locked_secret = lock_unlaunchable(&secret_codex);
+    let mut cmd = fleet.command("claude");
+    cmd.env("PATH", &secret_dir);
+    let mut redacted_server = Server::start_command(cmd);
+    redacted_server.initialize("2025-11-25");
+    let redacted = usage(&mut redacted_server, json!({"providers":["codex"]}));
+    drop(locked_secret);
+    assert_eq!(redacted["codex"]["status"], "unavailable", "{redacted}");
+    assert_eq!(redacted["codex"]["reason"], "launch", "{redacted}");
+    assert_eq!(
+        redacted["codex"]["detail"],
+        crate::provider_support::WITHHELD_OBSERVED_FAILURE_MESSAGE
+    );
+    assert!(!redacted.to_string().contains("sk-usage-launch-secret"));
 }
 
 #[cfg(windows)]

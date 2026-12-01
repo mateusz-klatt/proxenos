@@ -1,5 +1,11 @@
 # Claude Code print results
 
+## Provider version probe
+
+A second `claude --version` capture on macOS x86_64 on 2026-12-01 matched
+`captured-usage-version-macos-2026-11-30.stdout.txt` byte for byte. The command
+exited 0 with empty stderr.
+
 ## Captured fixtures (captured, not edited)
 
 - **Date**: 2026-11-26

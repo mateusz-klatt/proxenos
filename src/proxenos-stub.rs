@@ -215,7 +215,15 @@ fn replay(root: &Path) -> Result<ExitCode, Box<dyn Error>> {
         if version.exists() {
             serde_json::from_slice(&fs::read(version)?)?
         } else {
-            json!({"stdout": "1.2.3"})
+            let stdout = match cli.as_ref() {
+                "codex" => "codex-cli 0.172.0",
+                "claude" => "2.1.333 (Claude Code)",
+                "copilot" => "GitHub Copilot CLI 1.0.117.",
+                "grok" => "grok 1.0.92 (b06756fd6256)",
+                "gh" => "gh version 2.98.0",
+                _ => "1.2.3",
+            };
+            json!({"stdout": stdout})
         }
     } else {
         let script = root.join(format!("{cli}.steps"));
@@ -241,6 +249,9 @@ fn replay(root: &Path) -> Result<ExitCode, Box<dyn Error>> {
                 "unexpected JSON-RPC method"
             );
             record.write_all(line.as_bytes())?;
+            if frame["close_input"] == true {
+                platform::close_input()?;
+            }
             io::stdout().write_all(frame["send"].as_str().unwrap_or("").as_bytes())?;
             io::stdout().flush()?;
         }
@@ -432,15 +443,26 @@ mod platform {
 
     static RECEIVED_TERM: AtomicBool = AtomicBool::new(false);
 
+    fn redirect_fd_to_null(fd: libc::c_int, write: bool) -> io::Result<()> {
+        let null = File::options()
+            .read(!write)
+            .write(write)
+            .open("/dev/null")?;
+        // SAFETY: this single-threaded stub owns `fd`. Replacing the pipe with `/dev/null`
+        // closes the pipe end while keeping the standard file descriptor valid.
+        let result = unsafe { libc::dup2(null.as_raw_fd(), fd) };
+        (result >= 0)
+            .then_some(())
+            .ok_or_else(io::Error::last_os_error)
+    }
+
+    pub(super) fn close_input() -> io::Result<()> {
+        redirect_fd_to_null(libc::STDIN_FILENO, false)
+    }
+
     pub(super) fn close_output() -> io::Result<()> {
-        let null = File::options().write(true).open("/dev/null")?;
         for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
-            // SAFETY: this single-threaded stub owns its output descriptors. Replacing each
-            // pipe with an open file keeps the descriptor valid for Rust's standard streams.
-            let result = unsafe { libc::dup2(null.as_raw_fd(), fd) };
-            (result >= 0)
-                .then_some(())
-                .ok_or_else(io::Error::last_os_error)?;
+            redirect_fd_to_null(fd, true)?;
         }
         Ok(())
     }
@@ -502,7 +524,8 @@ mod platform {
 
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
     use windows_sys::Win32::System::Console::{
-        GetConsoleWindow, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandleEx,
+        GetConsoleWindow, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        SetStdHandleEx,
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_BREAKAWAY_FROM_JOB, GetCurrentProcess, GetProcessTimes,
@@ -537,20 +560,28 @@ mod platform {
         unsafe { IsWindowVisible(GetConsoleWindow()) != 0 }
     }
 
+    fn close_std_handle(stream: STD_HANDLE) -> io::Result<()> {
+        let mut previous = null_mut();
+        // SAFETY: this single-threaded stub owns its standard handles. Clearing the selected
+        // standard handle writes its previous value into our local so we can close the pipe.
+        let replaced = unsafe { SetStdHandleEx(stream, null_mut(), &raw mut previous) };
+        (replaced != 0)
+            .then_some(())
+            .ok_or_else(io::Error::last_os_error)?;
+        // SAFETY: the handle was removed from the table above and is closed only here.
+        let closed = unsafe { CloseHandle(previous) };
+        (closed != 0)
+            .then_some(())
+            .ok_or_else(io::Error::last_os_error)
+    }
+
+    pub(super) fn close_input() -> io::Result<()> {
+        close_std_handle(STD_INPUT_HANDLE)
+    }
+
     pub(super) fn close_output() -> io::Result<()> {
         for stream in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            let mut previous = null_mut();
-            // SAFETY: this single-threaded stub owns two distinct output pipes. The call
-            // clears the selected standard handle and writes its previous value to our local.
-            let replaced = unsafe { SetStdHandleEx(stream, null_mut(), &raw mut previous) };
-            (replaced != 0)
-                .then_some(())
-                .ok_or_else(io::Error::last_os_error)?;
-            // SAFETY: the handle was removed from the table above and is closed only here.
-            let closed = unsafe { CloseHandle(previous) };
-            (closed != 0)
-                .then_some(())
-                .ok_or_else(io::Error::last_os_error)?;
+            close_std_handle(stream)?;
         }
         Ok(())
     }

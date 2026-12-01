@@ -5,6 +5,7 @@ use std::path::Path;
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::version::{VersionFormat, VersionSignature};
 use super::{
     CommandLine, Failure, InterruptedSessionNotes, Provider, Report, Stdout, Turn, is_valid_model,
     token_usage,
@@ -43,6 +44,11 @@ pub(crate) const SPEC: Provider = Provider {
     }),
     ..super::full_access_print! {
         name: "grok",
+        version: VersionFormat {
+            product: "Grok",
+            signature: Some(VersionSignature::Prefixes(&["grok "])),
+            bare_semver: false,
+        },
         unix_dirs: &[("HOME", ".local/bin"), ("HOME", ".grok/bin")],
         efforts: &["low", "medium", "high", "xhigh"],
         full_access: "Grok auto-approves tool executions with --always-approve. We have not verified a read-only configuration across its tools.",

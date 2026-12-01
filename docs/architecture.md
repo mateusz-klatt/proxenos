@@ -162,8 +162,8 @@ delegation succeeded. `tombstone.thread_id` is copied from the original `reporte
 Before any envelope is serialized (and before `reported.failure.message` is excerpted or archived
 to `observed.failure_file`), a shared all-or-nothing redaction pass (`envelope::redact`) runs
 centrally over `Report` (after `diagnostic_excerpt` inspects failed version-probe diagnostics before
-their 2 KiB truncation; `observed.failure.message`, `observed.session_save_failure`, and `doctor`
-zero-exit version-probe output are decided as single fields):
+their 2 KiB truncation. The detector also applies to `observed.failure.message`,
+`observed.session_save_failure`, and zero-exit version-probe excerpts as single fields):
 
 - When `reported.failure.kind` is `authentication`, both `reported.failure.message` and top-level
   `failure.message` (when `source` is `"reported"`) become the fixed sentence `"The provider
@@ -227,14 +227,18 @@ zero-exit version-probe output are decided as single fields):
   - if `observed.failure.message` matches, the whole field becomes `"Failure details were withheld
     because they matched a sign-in or secret pattern; check the configuration and environment
     directly."` (affecting both `observed.failure.message` and top-level `failure.message` when
-    `source` is `"observed"`) and `observed.redacted` becomes `true`;
+    `source` is `"observed"`) and `observed.redacted` becomes `true`. Failure messages already
+    checked by discovery retain that redaction decision so a truncated identifier is never
+    rescanned as a device code;
   - if `observed.session_save_failure.message` matches, both the envelope message and the message
     in the stderr diagnostic become `"Session-save failure details were withheld because they may
     contain sign-in or secret material; inspect the state directory directly."` and
     `observed.redacted` becomes `true`;
-  - if a `doctor` zero-exit version-probe stream was truncated at the capture limit or matches the
-    detector anywhere in the stream, the version output becomes `"Provider version output was
-    withheld because it may contain sign-in material; run the CLI directly to see it."`.
+  - if the selected zero-exit version-probe stream was truncated at the capture limit or the
+    detector matches either the raw stream or the stream with ANSI CSI sequences removed, the
+    version excerpt becomes `"Provider version output was withheld because it may contain sign-in
+    material; run the CLI directly to see it."`. This applies to versions shown by `doctor`
+    and to the excerpt in an identity failure message.
 - When a `Report` or single field is **not** tainted, its original failure text, clean text-derived
   `reset_at`, diagnostics, and `>16 KiB` failure archive (`observed.failure_file`) pass through
   verbatim with `observed.redacted` equal to `false`.
@@ -781,6 +785,37 @@ shell, a line break among them, and every real prompt has one. When the loader i
 `node` is looked for in this order: an explicit override, beside the shim, on `PATH`, then stable
 install locations.
 
+Delegation, `doctor` and command-backed `usage` reads run `--version` on the located executable.
+After exit 0 they remove ANSI CSI sequences and check the first non-empty trimmed line of stdout,
+falling back to stderr if stdout has no such line. Later lines can carry update notices and are
+ignored for identity. The six provider recognisers match case-sensitive shapes across releases.
+
+| Provider | Recognised version line |
+|---|---|
+| Codex | `codex-cli ` followed by a digit (captured in `codex-cli 0.172.0`), or the unmeasured `codex ` prefix exercised by doctor tests, followed by a digit |
+| Antigravity | Three dot-separated decimal components with optional prerelease and build suffixes (captured `1.5.20`; prerelease/build shapes unmeasured), or the unmeasured `agy ` prefix exercised by doctor tests, followed by a digit |
+| Kimi | Three dot-separated decimal components (captured `2.8.1`) with optional prerelease and build suffixes (unmeasured) |
+| Claude Code | Three dot-separated decimal components with ` (Claude Code)` suffix (captured `2.1.333 (Claude Code)`; prerelease/build suffixes unmeasured) |
+| GitHub Copilot CLI | `GitHub Copilot CLI ` followed by a digit (captured `GitHub Copilot CLI 1.0.117.`) |
+| Grok | `grok ` followed by a digit for the unmeasured 1.x format (such as `1.0.92`), excluding the captured `[unified]` generation |
+
+A match for another provider's distinctive signature takes priority over an ambiguous bare
+version. For `grok`, the captured `grok <digit>... [unified]` version line is recognised as a new,
+unmeasured CLI generation (issue #106) and refused as unsupported until captured, rather than
+reported as another product. A missing, unmeasured-generation, or mismatched version fails with
+kind `launch`. The failure names
+the expected CLI and identifies the other product when a foreign signature matches (or `#106` for
+the unified CLI generation), with an excerpt subject to D2 redaction. Delegation does not remember
+the failed probe. Doctor reports the same reason as `[fail]`, and `usage` reports
+`reason: "launch"` with that detail before it runs the account command.
+
+The check relies on self-reported text. A bare version cannot distinguish Antigravity from Kimi
+or from another program printing the same shape. A program can copy any of the signatures, and
+a valid response cannot authenticate the executable or detect replacement after the check.
+The recognisers check text shapes without validating semantic version syntax or establishing
+command compatibility. A release that changes the first version line to a new shape needs a
+recogniser update.
+
 What this cannot do: on macOS, a newly installed or updated CLI binary can incur first-run
 Gatekeeper (`AppleSystemPolicy`) verification on its initial `exec`, which may take several
 seconds or exceed the ten-second version-probe deadline. A failed probe is not remembered, so
@@ -851,7 +886,10 @@ percentages. Reset times are Unix seconds when known. `full: true` asks for per-
 The sources below supply none, so successful full reports include `model_prices: null`.
 Proxenos uses child pipes and leaves account authentication and network access to the CLIs.
 
-Each read has a ten-second deadline including CLI lookup, followed by D6 process cleanup.
+Each read has a ten-second deadline including CLI lookup and the D7 version probe, followed by
+D6 process cleanup. Command-backed reads probe on every request under that same deadline.
+Copilot's account reader checks `gh --version` for the `gh version ` prefix because its command
+runs through GitHub CLI. A read with no CLI command does not probe.
 Failure to read one account leaves the other result available. If the OS stalls while creating a process, the
 account read can return while the launch worker still waits for a handle. D6 cleans up a handle
 that arrives while Proxenos is still running, subject to D6's Unix exception: if Proxenos exits
@@ -859,13 +897,12 @@ before a stalled `exec` returns (such as when D4's ten-second shutdown limit exp
 without that handle and the CLI can run afterwards if `exec` later succeeds. On Windows, an invalid
 executable can trigger an OS loader dialog during that wait.
 
-Claude and Antigravity's usage commands use prompt mode. Before sending `/usage`, Proxenos
-runs `--version` on the same located executable under the same deadline. It requires a numeric
-release at or above 2.1.332 for Claude and 1.5.20 for Antigravity. Older or unrecognized version
-output yields `unavailable` with reason `unmeasured_cli_version`. The gate filters out older
-reported releases. An older executable that misreports its version or a changed CLI can still
-spend a model turn before output validation runs, because the version check cannot establish
-how the CLI will handle `/usage`.
+Claude and Antigravity's usage commands use prompt mode. After the identity check, and before
+sending `/usage`, Proxenos requires a numeric release at or above 2.1.332 for Claude and 1.5.20
+for Antigravity. An older release or a matching version line without a usable release number
+yields `unavailable` with reason `unmeasured_cli_version`. An older executable that misreports
+its version or a changed CLI can still spend a model turn before output validation runs, because
+the version check cannot establish how the CLI will handle `/usage`.
 
 - Codex CLI 0.172.0 accepts `account/rateLimits/read` over `app-server --listen stdio://`
   after initialization. Proxenos asks for windows without reset credit details. It prefers the
@@ -1057,8 +1094,8 @@ implement the Claude Code registration and health check:
   `state::is_private_dir` predicate as D19 (via `fs::symlink_metadata`: a real directory and not a
   symlink, owned by the current effective UID with exact mode `0700` on Unix; a real directory and
   not a reparse point on Windows), warning when it does not exist yet and failing otherwise;
-  inspects each provider CLI using
-  D7 discovery and reports its version; and runs an MCP stdio handshake (`initialize`,
+  inspects each provider CLI using D7 discovery and reports the recognised version or the
+  probe failure; and runs an MCP stdio handshake (`initialize`,
   `notifications/initialized`, `tools/list`) against the registered command and args. The handshake
   spawns the child via D6's platform layer (Unix session/process group, Windows kill-on-close job)
   and caps each response line at 1 MiB, with spawn and exchange bounded by one deadline (10 seconds
@@ -1826,7 +1863,7 @@ scope of Iris claims.
   call may end it first and leave the caller without a handle (D17).
 - Diagnostic redaction (D2) is a heuristic all-or-nothing detector over failure messages,
   `reset_at`, diagnostics, `observed.session_save_failure`, failure archives, session-save stderr
-  lines, and `doctor` version-probe text, never a guarantee: unknown token formats and unrecognised
+  lines, and zero-exit version-probe text, never a guarantee: unknown token formats and unrecognised
   sign-in prompts pass through verbatim, conservative triggers (such as `"error code EACCES"` or
   any truncated failed capture) withhold text that may not contain secrets, `reported.content` (of
   turns without `reported.failure`, including `observed.content_file`) is not inspected, and files

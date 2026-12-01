@@ -7,6 +7,7 @@ mod codex;
 mod copilot;
 mod grok;
 mod kimi;
+mod version;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,9 @@ use crate::supervise::Finished;
 
 pub(crate) use codex::SPEC as CODEX;
 pub(crate) use grok::SPEC as GROK;
+pub(crate) use version::{
+    VersionFormat, VersionMismatch, VersionSignature, identify as identify_version,
+};
 
 pub const ALL: &[Provider] = &[
     codex::SPEC,
@@ -36,6 +40,7 @@ const MAX_MODEL_LEN: usize = 256;
 pub struct Provider {
     pub name: &'static str,
     pub cli: &'static str,
+    pub version: VersionFormat,
     /// Pairs of environment roots and stable subdirectories, in fallback order.
     pub install_dirs: &'static [(&'static str, &'static str)],
     /// Environment overrides for delegated turns.
@@ -81,13 +86,14 @@ pub struct InterruptedSessionNotes {
 // A static provider declaration. The callbacks contain all executable behaviour.
 macro_rules! full_access_print {
     (
-        name: $name:literal, unix_dirs: $dirs:expr, efforts: $efforts:expr,
+        name: $name:literal, version: $version:expr, unix_dirs: $dirs:expr, efforts: $efforts:expr,
         full_access: $access:literal, completion_evidence: $evidence:ident,
         handlers: ($prepare:path, $argv:path, $parse:path),
     ) => {
         $crate::providers::Provider {
             name: $name,
             cli: $name,
+            version: $version,
             #[cfg(unix)]
             install_dirs: $dirs,
             #[cfg(windows)]

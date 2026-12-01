@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::version::{VersionFormat, VersionSignature};
 use super::{
     CommandLine, CompletionEvidence, Failure, Provider, Report, Stdout, Turn, is_valid_model,
 };
@@ -14,6 +15,11 @@ use crate::supervise::Finished;
 pub(super) const SPEC: Provider = Provider {
     name: "antigravity",
     cli: "agy",
+    version: VersionFormat {
+        product: "Antigravity",
+        signature: Some(VersionSignature::Prefixes(&["agy "])),
+        bare_semver: true,
+    },
     #[cfg(unix)]
     install_dirs: &[("HOME", ".local/bin")],
     #[cfg(windows)]

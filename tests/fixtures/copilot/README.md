@@ -6,6 +6,12 @@ compiled-binary tests play the captured bytes through the Proxenos stub.
 They do not start Copilot. Other event sequences constructed in the tests
 are synthetic.
 
+## Provider version probe
+
+A second `copilot --version` capture on macOS x86_64 on 2026-12-01 matched
+`captured-usage-macos-copilot-version.stdout.txt` byte for byte, including the update
+hint on the second line. The command exited 0 with empty stderr.
+
 ## Successful start and reply
 
 A deterministic local HTTP fixture served Copilot's documented OpenAI-compatible
