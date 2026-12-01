@@ -7,15 +7,13 @@ is part of the native model ID.
 
 | Provider | Model ID | Effort hints | CLI version | Date (UTC) | Evidence |
 |---|---|---|---|---|---|
-| Antigravity | `claude-opus-5-5-high` | — | 1.5.20 | 2026-11-30 | Local `agy models` |
-| Antigravity | `claude-sonnet-5-5-high` | — | 1.5.20 | 2026-11-30 | Local `agy models` |
-| Antigravity | `gemini-3.8-flash-medium` | — | 1.5.20 | 2026-11-30 | Local `agy models` |
-| Antigravity | `gemini-4-argon-high` | — | 1.5.20 | 2026-11-30 | Local `agy models` |
-| Antigravity | `gemini-4-carbon-high` | — | 1.5.20 | 2026-11-30 | Local `agy models` |
-| Antigravity | `gemini-4-hydrogen-high` | — | 1.5.20 | 2026-11-30 | Local `agy models` |
-| Antigravity | `gemini-4-hydrogen-xhigh` | — | 1.5.20 | 2026-11-30 | Local `agy models` |
-| Antigravity | `gemini-4-neon-high` | — | 1.5.20 | 2026-11-30 | Local `agy models` |
-| Antigravity | `gemini-4-neon-xhigh` | — | 1.5.20 | 2026-11-30 | Local `agy models` |
+| Antigravity | `claude-opus-5-5-high` | — | 1.5.21 | 2026-12-01 | Local `agy models` |
+| Antigravity | `claude-sonnet-5-5-high` | — | 1.5.21 | 2026-12-01 | Local `agy models` |
+| Antigravity | `gemini-4-carbon-high` | — | 1.5.21 | 2026-12-01 | Local `agy models` |
+| Antigravity | `gemini-4-hydrogen-high` | — | 1.5.21 | 2026-12-01 | Local `agy models` |
+| Antigravity | `gemini-4-hydrogen-xhigh` | — | 1.5.21 | 2026-12-01 | Local `agy models` |
+| Antigravity | `gemini-4-neon-high` | — | 1.5.21 | 2026-12-01 | Local `agy models` |
+| Antigravity | `gemini-4-neon-xhigh` | — | 1.5.21 | 2026-12-01 | Local `agy models` |
 | Claude Code | `claude-opus-5-5` | low, medium, high, xhigh, max | 2.1.333 | 2026-11-30 | [Claude Code model ID][claude-ids] and [effort table][claude-effort] |
 | Claude Code | `claude-sonnet-5-5` | low, medium, high, xhigh, max | 2.1.332 (capture), 2.1.333 (local) | 2026-11-26 (capture), 2026-11-30 (docs) | [Start capture][claude-capture] reports the ID. [Claude Code effort table][claude-effort] documents the levels. |
 | Codex | `gpt-6-luna` | high, max | 0.172.0 | 2026-11-30 | [Codex CLI model guide][codex-ids] gives the ID and documents High and Max for Luna. |
