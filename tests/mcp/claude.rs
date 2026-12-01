@@ -126,7 +126,6 @@ fn claude_tools_and_capabilities_are_listed_for_other_clients_and_hidden_from_cl
         assert!(access_desc.contains("--disallowedTools"), "{access_desc}");
         assert!(access_desc.contains("sandbox settings"), "{access_desc}");
         assert!(access_desc.contains("not an OS sandbox"), "{access_desc}");
-        assert!(props["expert"].is_null());
         if reply {
             assert!(
                 props["mode"]["description"]
@@ -178,6 +177,7 @@ fn claude_starts_and_resumes_with_captured_fixtures_settings_effort_and_caveats(
             "effort": "high",
             "cwd": cwd,
             "access": "read-only",
+            "expert": "debugger",
             "instructions": instructions,
             "timeout_ms": 5_000,
             "coordination": {"caller_agent_name": "caller-agent"}
@@ -185,6 +185,8 @@ fn claude_starts_and_resumes_with_captured_fixtures_settings_effort_and_caveats(
     );
     assert_eq!(start["observed"]["state"], "finished", "{start}");
     assert_eq!(start["observed"]["provider"], "claude");
+    assert_eq!(start["observed"]["requested"]["expert"], "debugger");
+    assert_eq!(start["observed"]["passed"]["expert"], "debugger");
     assert_eq!(start["observed"]["passed"]["model"], "haiku");
     assert_eq!(start["observed"]["passed"]["effort"], "high");
     assert_eq!(start["observed"]["passed"]["access"], "read-only");
@@ -258,6 +260,7 @@ fn claude_starts_and_resumes_with_captured_fixtures_settings_effort_and_caveats(
     );
     assert!(reply["observed"]["passed"].get("mode").is_none());
     assert!(reply["observed"]["passed"].get("instructions").is_none());
+    assert!(reply["observed"]["passed"].get("expert").is_none());
     assert!(
         reply["observed"]["attempts"][0]["deadline_ms"]
             .as_u64()
@@ -351,8 +354,13 @@ fn claude_starts_and_resumes_with_captured_fixtures_settings_effort_and_caveats(
             assert_eq!(flag_value(&args, "--effort"), Some("high"));
             assert!(flag_value(&args, "--resume").is_none());
             let system = flag_value(&args, "--append-system-prompt").unwrap();
-            assert!(system.contains("Advise the caller"));
-            assert!(system.contains(instructions));
+            let role = include_str!("../../data/roles/debugger.md").trim();
+            assert_eq!(
+                system,
+                format!(
+                    "Advise the caller and leave the workspace as you found it.\n\n{role}\n\n{instructions}"
+                )
+            );
             assert_eq!(args[args.len() - 2], "--");
             let prompt = args[args.len() - 1];
             assert!(prompt.starts_with(task), "{prompt}");

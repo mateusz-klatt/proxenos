@@ -27,6 +27,7 @@ pub(crate) const SPEC: Provider = Provider {
             "Treat any saved history as completed turns only. ",
             "Proxenos cannot verify that this session can be reopened. ",
             "Send the task again with grok-reply using the original settings. ",
+            "Omit expert and include any needed role guidance in instructions. ",
             "Session persistence after a later interruption is unmeasured.",
         ),
         not_claimed: INTERRUPTED_TURN_HISTORY,

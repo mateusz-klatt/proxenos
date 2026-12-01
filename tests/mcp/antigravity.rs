@@ -127,6 +127,8 @@ fn start_and_reply_pass_the_model_workspace_permissions_and_new_guidance() {
     );
     assert_eq!(start["reported"]["thread_id"], ID);
     assert!(start["reported"]["model"].is_null());
+    assert!(start["observed"]["requested"].get("expert").is_none());
+    assert!(start["observed"]["passed"]["expert"].is_null());
     fleet.assert_steps_remaining("agy", 2);
     let reply = call(
         &mut server,
@@ -167,15 +169,11 @@ fn start_and_reply_pass_the_model_workspace_permissions_and_new_guidance() {
             > 90_000,
         "reply inherited the start timeout: {reply}"
     );
-    assert!(
-        argument(&records[0], "--print")
-            .unwrap()
-            .ends_with("/settings\nmeasure the fold")
-    );
-    assert!(
-        argument(&records[0], "--print")
-            .unwrap()
-            .contains("Use the marked edge.")
+    assert_eq!(
+        argument(&records[0], "--print"),
+        Some(
+            "Advise the caller and leave the workspace as you found it.\n\nUse the marked edge.\n\n/settings\nmeasure the fold"
+        )
     );
     for record in &records[..2] {
         assert_eq!(argument(record, "--model"), Some("fixture-model"));

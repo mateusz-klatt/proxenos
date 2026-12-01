@@ -1176,6 +1176,11 @@ fn doctor_json_shape_and_real_binary_handshake_and_usage_errors() {
     assert_eq!(report["schema_version"], 1);
     assert_eq!(report["ok"], true);
 
+    assert_eq!(
+        report["roles"],
+        json!(["code_reviewer", "debugger", "claim_verifier"])
+    );
+
     let checks = report["checks"].as_array().unwrap();
     let names: Vec<&str> = checks.iter().map(|c| c["name"].as_str().unwrap()).collect();
     assert_eq!(
@@ -1211,6 +1216,10 @@ fn doctor_json_shape_and_real_binary_handshake_and_usage_errors() {
     assert!(text_out.status.success());
     let text = String::from_utf8_lossy(&text_out.stdout);
     assert!(text.contains("[ok] claude-code.registration:"), "{text}");
+    assert!(
+        text.contains("code_reviewer, debugger, claim_verifier"),
+        "{text}"
+    );
 
     // Unknown integrate / doctor invocations exit with usage code 2.
     for bad in [

@@ -13,7 +13,8 @@ memory limits, and D19 persisted session settings. The shared `usage` MCP tool (
 six providers and reports where their subscription windows can be read. `proxenos
 integrate` (currently `claude-code` and `codex`) and `proxenos doctor` (D10) are implemented.
 Provider tool schemas include offline model and effort hints and support a user catalogue
-overlay (D8, D13). `proxenos catalog refresh` and `expert` (D15) are future work.
+overlay (D8, D13). Starts can select an embedded role with `expert` (D15).
+`proxenos catalog refresh` is future work.
 Behavioural tests install the crate’s stub in a private search path. The full comparison with
 claude-delegator (beyond the `compare_init` initialization benchmark) remains in this
 milestone. Remaining client integrations, releases
@@ -92,9 +93,9 @@ one. Three tools are shared: `await` and `cancel` (D17), and `usage` (D9). Param
 | Parameter | Meaning |
 |---|---|
 | `prompt` | The task. |
-| `expert` | Not yet implemented (D15): v0.1 ships no role texts and exposes no `expert` parameter. Planned for v0.2 as an optional role name whose text the server supplies. |
+| `expert` | An optional role name on a start, one of `code_reviewer`, `debugger` or `claim_verifier`. A reply may omit it or repeat the remembered role (D19). The embedded role text gives advice and grants no permissions (D15). |
 | `mode` | `advisory` or `implementation`. It adds a sentence of instruction. It is advice to the provider, never a permission. |
-| `instructions` | Free text from the caller, added after the `mode` sentence (and after the role text once roles ship in D15). |
+| `instructions` | Free text from the caller, added after the `mode` sentence and any role text, before the task. |
 | `access` | `full` or `read-only`. What `read-only` enforces differs by provider and is stated in each tool's schema. |
 | `cwd`, `model`, `effort`, `timeout_ms`, `memory_limit_bytes` | As named. Which of `cwd`, `model` and `effort` a provider accepts differs. `memory_limit_bytes` is optional, with no limit by default (D18). |
 | `thread_id` | On a reply: the session to continue. The reply inherits the settings of its start (D19). |
@@ -120,9 +121,13 @@ three kinds of statement apart:
   for a start or the caller supplied for a reply as `reported.thread_id`. The failure message
   identifies its source and `not_claimed` records that Proxenos makes no claim that the interrupted
   turn is in the session history (D5).
-- **What is not claimed**: that `advisory` was obeyed, which instruction files the CLI loaded, or
-  what a review concluded. Snapshots of git cannot establish who changed a path, and do not show
-  every edit made during the run.
+- **What is not claimed**: that `advisory` or a role was obeyed, which instruction files the CLI
+  loaded, or what a review concluded. Snapshots of git cannot establish who changed a path, and
+  do not show every edit made during the run.
+
+`observed.requested.expert` records the role value supplied by the caller when present.
+`observed.passed.expert` records the role name when Proxenos sends its text to the provider,
+including on replies that resend guidance (D19).
 
 A delegation failure has a kind: `not_found`, `unsupported_launcher` (on Windows), `launch`, `busy`,
 `timeout`, `cancellation`, `memory_limit`, `abnormal_exit`, `invalid_request`, `depth_limit`,
@@ -599,7 +604,8 @@ in the worktree. Proxenos had no session ID to return. The cause of that timeout
 On a start that ran and was interrupted, Proxenos can include its chosen UUID for a
 `grok-reply` attempt even without a JSON result. D19 saves settings only from confirmed successful
 starts, so a reply after an interrupted start needs explicit `cwd`, `access` and `mode`, plus the
-applicable model, effort and instructions. A timeout does not roll back edits on disk.
+applicable model, effort and instructions. Omit `expert` and include any needed role guidance
+in `instructions`. A timeout does not roll back edits on disk.
 See [issue #62](https://github.com/mateusz-klatt/proxenos/issues/62).
 
 A separate WSL start killed with SIGKILL after three seconds produced zero stdout bytes and left
@@ -804,7 +810,7 @@ to the embedded catalogue and cause one warning on MCP standard error. Older val
 still apply and warn only in `doctor` (D10). Restart the server to pick up edits.
 
 A later `proxenos catalog refresh` would collect models from CLIs that can list them without
-inference and keep generated data apart from user-written data. Roles are separate work (D15).
+inference and keep generated data apart from user-written data.
 
 The point on the model is [ADR 002](adr/002-proxenos-chooses-no-model.md), which the owner accepted
 on 2026-11-25. Until vote 6 it read "the default model of each provider is the strongest one it
@@ -1045,6 +1051,7 @@ file (D8). It reports `ok` for a missing, current or undated valid file. It repo
 for an unavailable configuration root, an invalid or unreadable file, or a valid file older
 than the embedded snapshot. Older valid files still apply. The diagnostic explains that
 `catalog.json` must be a regular file when the leaf is a symlink or reparse point.
+Doctor lists the embedded role names (D15), in the `roles` array with `--json`.
 
 Codex CLI registration uses `proxenos integrate codex [--remove]`. It works on the user
 `config.toml` under `CODEX_HOME` or the default `~/.codex` directory. Proxenos registers the
@@ -1422,9 +1429,10 @@ The order of work:
    the Codex and Antigravity providers; the Claude Code registration. All of it through the
    compiled binary against stub CLIs, at full coverage on three platforms.
 2. The other four providers, and the comparison with claude-delegator.
-3. `usage` and the catalogue. The embedded catalogue and user overlay supply provider schema
-   hints, optional user defaults and diagnostics. The staging of embedded roles with persisted replies is
-   proposed pending owner acceptance under [ADR 001](adr/001-decisions-by-the-families-that-can-answer.md).
+3. `usage`, the catalogue and roles. The embedded catalogue and user overlay supply provider schema
+   hints, optional user defaults and diagnostics. The implementation ships embedded roles with
+   persisted replies (D15, D19). This staging remains pending owner acceptance under
+   [ADR 001](adr/001-decisions-by-the-families-that-can-answer.md).
    Catalogue refresh follows once no-cost CLI discovery has been measured.
 4. Registration for the other five clients, and `doctor`.
 5. Releases.
@@ -1449,22 +1457,27 @@ except in the platform modules of D6.
 
 ### D15. Roles are Proxenos's own text
 
-Role texts are written for Proxenos, model-neutral, one per role. A call may also name no role and
-carry only `instructions`.
+Role texts are written for Proxenos, model-neutral, one per role, and embedded from `data/roles/`.
+The optional `expert` field on every provider tool lists the available role names. A start may
+omit `expert` and carry only `instructions`.
 
-Owner decision (2026-11-25): roles move to v0.2. In v0.1 the caller supplies the instructions, so
-Proxenos ships no role texts and exposes no `expert` parameter yet.
+Guidance starts with the `mode` sentence, followed by the role text if selected, then any caller
+`instructions`. Blank lines separate these sections. The task follows the guidance in the same
+prompt for providers that take one argument, or in the task argument for providers with a separate
+guidance channel (D5).
 
-When roles ship in v0.2, the first three are the code reviewer, the debugger and the claim
-verifier, as the owner accepted on 2026-11-25. The rest of the roster is not decided. Three
-families, in four answers, agreed in vote 2 on code review, debugging, verification of claims,
-architecture, security and plan review, and on a redesigned cross-discipline role. The strongest
-model of each family would ship the code reviewer, the debugger and the claim verifier first. They
-did not agree on a scope analyst, a challenger or a separate test role.
+The first three roles are the code reviewer (`code_reviewer`), the debugger (`debugger`) and the
+claim verifier (`claim_verifier`), as the owner accepted for v0.2 on 2026-11-25. The rest of the
+roster is undecided. Three families, in four answers, agreed in vote 2 on code review, debugging,
+verification of claims, architecture, security and plan review, and on a redesigned
+cross-discipline role. The strongest model of each family would ship the code reviewer, the
+debugger and the claim verifier first. They did not agree on a scope analyst, a challenger or a
+separate test role.
 
-A role's text says what `implementation` allows it, and tells a role whose worth is its
-independence, such as one that verifies a claim, to stay advisory. That is an instruction: under
-full access nothing prevents the write.
+A role's text says what to do in `implementation` mode. The claim verifier is instructed to stay
+advisory even in that mode, so it can assess the evidence independently of any fix. Proxenos cannot
+enforce that independence or use role text to prevent writes and commands. The provider's `access`
+mechanism applies as described in D5.
 
 ### D16. Progress is reported through Iris, when the caller asks
 
@@ -1591,9 +1604,9 @@ No memory limit applies unless the caller sets `memory_limit_bytes`.
 
 ### D19. A session remembers how it was started
 
-A reply is started with those settings of its start that the provider's reply command accepts
-(D5): model, effort, directory, access, role and mode, unless the reply says otherwise. Proxenos
-reapplies what it passed at the start, including a model supplied by the overlay (D8).
+A reply uses the start's model, effort, directory, access, role and mode as supported by the
+provider (D5). It may override a setting where the reply tool allows it. Proxenos reapplies
+settings from the start, including a model supplied by the overlay (D8).
 Changing the overlay after a restart affects new starts. Which model actually ran is
 what the provider reports.
 With claude-delegator each provider needed different settings repeated, and a forgotten one
@@ -1610,6 +1623,14 @@ Proxenos asks for the settings and supplies no defaults of its own. It cannot ch
 the settings a caller then gives match the forgotten start.
 A reply may change the mode where the CLI accepts it. Codex and Claude keep the start's developer
 instructions, including its mode, for the session. Proxenos refuses a change before dispatch.
+
+The role is chosen on the start. Reply tools inherit the remembered role name. A supplied
+`expert` must match that name. Proxenos refuses it before dispatch if the name differs, or if
+the start had no role or is no longer remembered. Only the name is persisted. A reply that
+resends guidance uses the role text embedded in the running Proxenos binary, so an upgrade can
+change the wording for an existing session. Codex and Claude replies omit guidance from the CLI
+invocation and rely on the provider to retain the original instructions from the start. A new
+delegation is needed to select a different role or to send updated role text to either provider.
 
 In milestone 1 step 4, the server pairs its bounded in-memory `StartStore` cache (at most 1024
 entries, evicting the oldest entry first) with session files on disk. Both record only
@@ -1629,11 +1650,13 @@ the platform's environment variables are unset, relative, or contain `..`, no du
 directory is configured: D19 treats the store as unconfigured (`SaveOutcome::Unconfigured`), while
 `integrate` and `doctor` report an error.
 
-Session files hold versioned, typed JSON (`schema_version: 1`, unknown fields rejected) keyed by
-provider and a SHA-256-encoded thread ID under `<state_dir>/sessions`. Each file stores only the save timestamp,
-an `ambiguous` flag, and for non-ambiguous entries validated start settings (`cwd`, `mode`,
-`access`, `model`, `effort`) and any validated start model the provider reported. It never stores
-the prompt, the instructions text, the environment, `timeout_ms`, or the provider's answer.
+Session files hold versioned, typed JSON (`schema_version: 2`, unknown fields rejected) keyed by
+provider and a SHA-256-encoded thread ID under `<state_dir>/sessions`. Each file stores the save
+timestamp, an `ambiguous` flag, and for non-ambiguous entries the validated start settings
+(`cwd`, `mode`, `access`, `model`, `effort` and optional `expert`) and any validated start model
+the provider reported. Version 1 records remain readable and contain no `expert` field. Older
+binaries refuse version 2 records. Proxenos does not store role text, prompts, caller instructions,
+environment, `timeout_ms`, or provider answers.
 Confirmed-start saves and reply lookups serialize per `(provider, thread_id)` inside the process
 and coordinate across server processes through an advisory lock file (`<key>.lock`) alongside the
 session file. Both reply loads and confirmed-start saves are bounded by the call deadline and
@@ -1719,8 +1742,8 @@ scope of Iris claims.
 
 ## 4. What Proxenos cannot guarantee
 
-- `mode: advisory` is a sentence in a prompt. Under `access: full` the provider can still write
-  and run anything.
+- `mode: advisory` and role instructions are prompt text. Under `access: full` the provider
+  can still write and run commands, even when the claim verifier is asked to stay advisory.
 - `access: read-only` is only what each CLI enforces, from an operating-system sandbox on one to
   nothing at all on another, where Proxenos refuses the value instead of pretending.
 - The delegation-depth guard stops accidental loops. A provider with full access can start

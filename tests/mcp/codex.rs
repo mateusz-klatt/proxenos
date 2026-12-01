@@ -50,7 +50,8 @@ fn codex_starts_and_resumes_with_the_same_settings_and_exact_prompt() {
         "codex",
         json!({
             "prompt":task, "mode":"advisory", "model":"test-model", "effort":"high",
-            "cwd":cwd, "access":"read-only", "instructions":instructions, "timeout_ms":5_000
+            "cwd":cwd, "access":"read-only", "expert":"code_reviewer",
+            "instructions":instructions, "timeout_ms":5_000
         }),
     );
     assert_eq!(start["observed"]["state"], "finished", "{start}");
@@ -62,15 +63,19 @@ fn codex_starts_and_resumes_with_the_same_settings_and_exact_prompt() {
     assert_eq!(start["reported"]["usage"]["input_tokens"], 17);
     assert!(start["reported"]["model"].is_null());
     assert_eq!(start["observed"]["passed"]["model"], "test-model");
+    assert_eq!(start["observed"]["requested"]["expert"], "code_reviewer");
+    assert_eq!(start["observed"]["passed"]["expert"], "code_reviewer");
     fleet.assert_steps_remaining("codex", 2);
 
     let reply = call(
         &mut server,
         "codex-reply",
-        json!({"thread_id":THREAD, "prompt":"--more"}),
+        json!({"thread_id":THREAD, "prompt":"--more", "expert":"code_reviewer"}),
     );
     assert_eq!(reply["observed"]["state"], "finished", "{reply}");
     assert_eq!(reply["reported"]["content"], "The two paragraphs agree.");
+    assert_eq!(reply["observed"]["requested"]["expert"], "code_reviewer");
+    assert!(reply["observed"]["passed"].get("expert").is_none());
     assert!(
         reply["observed"]["attempts"][0]["deadline_ms"]
             .as_u64()
@@ -144,7 +149,13 @@ fn codex_starts_and_resumes_with_the_same_settings_and_exact_prompt() {
         if i == 0 {
             assert!(args.ends_with(&["--", task]));
             let guidance: String = serde_json::from_str(guidance.unwrap()).unwrap();
-            assert!(guidance.contains(instructions));
+            let role = include_str!("../../data/roles/code_reviewer.md").trim();
+            assert_eq!(
+                guidance,
+                format!(
+                    "Advise the caller and leave the workspace as you found it.\n\n{role}\n\n{instructions}"
+                )
+            );
         } else {
             assert_eq!(args[1], "resume");
             assert!(guidance.is_none());

@@ -20,9 +20,9 @@ looks after other agents.
 - `usage` accepts all six providers. Codex, Claude, Antigravity, Copilot, and Grok can report
   subscription windows. Kimi reports that quota is unavailable.
 - model and effort hints from an offline catalogue in the tool schemas, with an [optional user overlay](#configure-model-defaults); unlisted models are still accepted.
+- optional `expert` roles on starts for code review, debugging and claim verification. Roles guide the delegate and grant no permissions.
 
 **Still planned:**
-- role texts and the `expert` parameter described in the [architecture](docs/architecture.md) ([#80](https://github.com/mateusz-klatt/proxenos/issues/80));
 - a read-only mode for Grok ([#44](https://github.com/mateusz-klatt/proxenos/issues/44));
 - re-supplying instructions on a reply after a server restart ([#36](https://github.com/mateusz-klatt/proxenos/issues/36)).
 
