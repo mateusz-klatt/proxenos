@@ -38,7 +38,9 @@ pub fn state_dir() -> Option<PathBuf> {
     let base = absolute_env("XDG_STATE_HOME")
         .or_else(|| absolute_env("HOME").map(|home| home.join(".local/state")));
     #[cfg(target_os = "macos")]
-    let base = absolute_env("HOME").map(|home| home.join("Library/Application Support"));
+    let base = home_dir()
+        .ok()
+        .map(|home| home.join("Library/Application Support"));
     #[cfg(windows)]
     let base = absolute_env("LOCALAPPDATA");
     base.map(|dir| dir.join("proxenos"))

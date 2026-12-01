@@ -1772,8 +1772,20 @@ fn antigravity_manages_cli_permissions_with_backup_ownership_and_cleanup() {
     assert_success(&run(&sb_fresh, REMOVE));
     assert_eq!(read_json(&settings_fresh), json!({ "userKey": true }));
 
-    // 4. Non-object `permissions` or non-array `permissions.allow` refuses before writing
-    // mcp_config.json or manifest.
+    // Removing after the user already removed "mcp(proxenos/*)" manually leaves settings.json
+    // untouched and completes removal cleanly.
+    let sb_manual = Sandbox::new();
+    let settings_manual = cli_settings_path(&sb_manual);
+    assert_success(&run(&sb_manual, INSTALL));
+    let user_edited = "{\n  \"theme\": \"user-edited\",\n  \"permissions\": {\n    \"allow\": [\"mcp(other/*)\"]\n  }\n}\n";
+    fs::write(&settings_manual, user_edited).unwrap();
+    assert_success(&run(&sb_manual, REMOVE));
+    assert_eq!(fs::read_to_string(&settings_manual).unwrap(), user_edited);
+    assert!(!config_path(&sb_manual).exists());
+    assert!(!sb_manual.manifest_path().exists());
+
+    // 4. Non-object `permissions`, non-array `permissions.allow`, or unrecorded foreign CLI
+    // backup refuses before writing mcp_config.json or manifest.
     for (body, needle) in [
         ("{\"permissions\": []}\n", "`permissions`"),
         (
@@ -1795,8 +1807,26 @@ fn antigravity_manages_cli_permissions_with_backup_ownership_and_cleanup() {
         assert!(!sb_bad.manifest_path().exists());
     }
 
+    let sb_foreign_bk = Sandbox::new();
+    let foreign_settings = "{\"theme\": \"keep\"}\n";
+    write_config(&cli_settings_path(&sb_foreign_bk), foreign_settings);
+    write_config(&cli_backup_path(&sb_foreign_bk), "foreign-backup\n");
+    let out_foreign_bk = run(&sb_foreign_bk, INSTALL);
+    assert_eq!(out_foreign_bk.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out_foreign_bk.stderr).contains("not written by proxenos"),
+        "{}",
+        String::from_utf8_lossy(&out_foreign_bk.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(cli_settings_path(&sb_foreign_bk)).unwrap(),
+        foreign_settings
+    );
+    assert!(!config_path(&sb_foreign_bk).exists());
+    assert!(!sb_foreign_bk.manifest_path().exists());
+
     // 5. Parent directory binding on ~/.gemini/antigravity-cli refuses retargeting on rerun and
-    // --remove, and refuses dangling ~/.gemini/antigravity-cli symlinks.
+    // --remove, and refuses a non-directory path at ~/.gemini/antigravity-cli.
     let sb_link = Sandbox::new();
     let cli_a = sb_link.root.join("cli-a");
     let cli_b = sb_link.root.join("cli-b");
@@ -1816,6 +1846,24 @@ fn antigravity_manages_cli_permissions_with_backup_ownership_and_cleanup() {
         assert_success(&run(&sb_link, REMOVE));
         assert!(!cli_a.join("settings.json").exists());
     }
+
+    let sb_cli_file = Sandbox::new();
+    fs::create_dir_all(sb_cli_file.home.join(".gemini")).unwrap();
+    fs::write(
+        sb_cli_file.home.join(".gemini/antigravity-cli"),
+        "not-a-dir",
+    )
+    .unwrap();
+    let out_cli_file = run(&sb_cli_file, INSTALL);
+    assert_eq!(out_cli_file.status.code(), Some(1));
+    let cli_file_stderr = String::from_utf8_lossy(&out_cli_file.stderr);
+    assert!(
+        cli_file_stderr.contains("Antigravity CLI settings path")
+            && cli_file_stderr.contains("is not a directory."),
+        "{cli_file_stderr}"
+    );
+    assert!(!config_path(&sb_cli_file).exists());
+    assert!(!sb_cli_file.manifest_path().exists());
 }
 
 #[test]
@@ -1865,6 +1913,16 @@ fn backup_integrity_bounded_regular_reads_alias_cleanup_and_doctor_safety_gating
     fs::write(&bk, orig_bk).unwrap();
     assert_success(&run(&sb_bk, REMOVE));
     assert_eq!(fs::read_to_string(&path_bk).unwrap(), orig_bk);
+
+    // Deleting the recorded backup file before --remove falls back cleanly to semantic removal.
+    let sb_missing_bk = Sandbox::new();
+    let path_missing_bk = config_path(&sb_missing_bk);
+    write_config(&path_missing_bk, "{\n  \"theme\": \"semantic\"\n}\n");
+    assert_success(&run(&sb_missing_bk, INSTALL));
+    fs::remove_file(backup_path(&sb_missing_bk)).unwrap();
+    assert_success(&run(&sb_missing_bk, REMOVE));
+    assert_eq!(read_json(&path_missing_bk), json!({ "theme": "semantic" }));
+    assert!(!sb_missing_bk.manifest_path().exists());
 
     // 2. Oversized mcp_config.json (>1 MiB) and Unix FIFO at mcp_config.json fail closed.
     let sb_size = Sandbox::new();
