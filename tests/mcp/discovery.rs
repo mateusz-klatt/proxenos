@@ -196,36 +196,41 @@ fn failed_version_check_stays_listed_and_recovers_on_call() {
 }
 
 #[test]
-fn a_version_from_another_provider_refuses_the_call_and_is_retried() {
-    let fleet = Fleet::new(&["cursor-agent"]);
-    let hijacked =
-        include_str!("../fixtures/cursor/captured-version-hijacked-macos-2026-12-01.stdout.txt");
-    version(&fleet, "cursor-agent", json!({"stdout": hijacked}));
+fn version_probe_strips_colour_and_retries_after_a_foreign_version() {
+    let fleet = Fleet::new(&["codex"]);
+    let foreign = include_str!("../fixtures/grok/captured-version-macos-2026-12-01.stdout.txt");
+    version(
+        &fleet,
+        "codex",
+        json!({"stdout": format!("\x1b[0m\n\x1b[31m{}\x1b[0m\n", foreign.trim())}),
+    );
     fleet.script(
-        "cursor-agent",
-        json!([{"stdout": include_str!("../fixtures/cursor/synthetic-start.stdout.json")}]),
+        "codex",
+        json!([{"stdout": include_str!("../fixtures/codex/finished.jsonl")}]),
     );
 
     let mut server = fleet.server("claude");
-    assert_eq!(listed(&mut server), ["cursor", "cursor-reply"]);
-    let rejected = call(&mut server, "cursor", json!({"prompt":"wrong product"}));
-    assert_observed_failure(&rejected, "launch", "cursor-agent answered");
+    assert_eq!(listed(&mut server), ["codex", "codex-reply"]);
+    let rejected = call(&mut server, "codex", json!({"prompt":"wrong product"}));
+    assert_observed_failure(&rejected, "launch", "another product answered");
     let message = rejected["failure"]["message"].as_str().unwrap();
     assert!(message.contains("looks like Grok"), "{rejected}");
-    assert!(message.contains(hijacked.trim()), "{rejected}");
+    assert!(message.contains(foreign.trim()), "{rejected}");
+    assert_eq!(rejected["reported"]["diagnostic"], foreign.trim());
     assert_eq!(version_probes(&fleet), 1);
-    fleet.assert_steps_remaining("cursor-agent", 1);
+    fleet.assert_steps_remaining("codex", 1);
 
+    let own = include_str!("../fixtures/codex/captured-version-macos-2026-12-01.stdout.txt");
     version(
         &fleet,
-        "cursor-agent",
-        json!({"stdout": include_str!("../fixtures/cursor/captured-version-macos-2026-12-01.stdout.txt")}),
+        "codex",
+        json!({"stdout": format!("\x1b[32m{}\x1b[0m\n", own.trim())}),
     );
-    let repaired = call(&mut server, "cursor", json!({"prompt":"after repair"}));
+    let repaired = call(&mut server, "codex", json!({"prompt":"after repair"}));
     assert_eq!(repaired["observed"]["state"], "finished", "{repaired}");
-    assert_eq!(repaired["reported"]["content"], "Stored the sample word.");
+    assert_eq!(repaired["reported"]["content"], "The two paragraphs agree.");
     assert_eq!(version_probes(&fleet), 2, "the mismatch was cached");
-    fleet.assert_steps_remaining("cursor-agent", 0);
+    fleet.assert_steps_remaining("codex", 0);
 }
 
 #[test]
@@ -242,7 +247,6 @@ fn bare_version_providers_refuse_distinctive_versions_and_accept_shared_semver()
         ("Claude Code", "5.6.7 (Claude Code)"),
         ("GitHub Copilot CLI", "GitHub Copilot CLI 5.6.7."),
         ("Grok", "grok 5.6.7 (abcdef012345)"),
-        ("Cursor", "2026.12.01-abcdef0"),
     ];
     for (cli, provider) in [("agy", "antigravity"), ("kimi", "kimi")] {
         for (product, answer) in versions {
@@ -261,17 +265,17 @@ fn bare_version_providers_refuse_distinctive_versions_and_accept_shared_semver()
 
 #[test]
 fn empty_and_unrecognised_versions_refuse_the_call() {
-    let fleet = Fleet::new(&["cursor-agent"]);
+    let fleet = Fleet::new(&["codex"]);
     let mut server = fleet.server("claude");
     for (stdout, expected) in [
-        (" \n", "cursor-agent did not report a version"),
+        (" \n", "codex did not report a version"),
         (
             "Other Product 9.9.9",
             "unrecognised format: \"Other Product 9.9.9\"",
         ),
     ] {
-        version(&fleet, "cursor-agent", json!({"stdout": stdout}));
-        let rejected = call(&mut server, "cursor", json!({"prompt":"should not run"}));
+        version(&fleet, "codex", json!({"stdout": stdout}));
+        let rejected = call(&mut server, "codex", json!({"prompt":"should not run"}));
         assert_observed_failure(&rejected, "launch", expected);
     }
     assert_eq!(version_probes(&fleet), 2);

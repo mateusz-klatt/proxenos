@@ -143,7 +143,9 @@ fn shared_usage_reports_selected_windows_and_plan_without_private_fields() {
     assert_eq!(
         args,
         [
+            json!(["--version"]),
             json!(["app-server", "--listen", "stdio://"]),
+            json!(["--version"]),
             json!(["app-server", "--listen", "stdio://"]),
         ]
     );
@@ -230,10 +232,25 @@ fn all_providers_share_one_envelope_and_only_verified_commands_run() {
     );
 
     let records = fleet.records();
-    let [claude_probe, claude, agy_probe, agy, grok, gh] = records.as_slice() else {
-        panic!("Expected the four usage commands and two version probes: {records:?}");
+    let [
+        claude_probe,
+        claude,
+        agy_probe,
+        agy,
+        grok_probe,
+        grok,
+        gh_probe,
+        gh,
+    ] = records.as_slice()
+    else {
+        panic!("Expected four usage commands each preceded by a version probe: {records:?}");
     };
-    for (record, cli) in [(claude_probe, "claude"), (agy_probe, "agy")] {
+    for (record, cli) in [
+        (claude_probe, "claude"),
+        (agy_probe, "agy"),
+        (grok_probe, "grok"),
+        (gh_probe, "gh"),
+    ] {
         assert_eq!(record["cli"], cli);
         assert_eq!(record["args"], json!(["--version"]));
     }
@@ -297,12 +314,13 @@ fn all_providers_share_one_envelope_and_only_verified_commands_run() {
 
 #[test]
 fn local_usage_checks_the_version_before_passing_the_slash_command() {
-    for (provider, cli, old, minimum, stdout) in [
+    for (provider, cli, old, minimum, prerelease, stdout) in [
         (
             "claude",
             "claude",
             "2.1.331 (Claude Code)",
             "2.1.332 (Claude Code)",
+            "99.1.0-beta.1 (Claude Code)",
             include_str!("../fixtures/claude/usage-print-isolated.stdout.json"),
         ),
         (
@@ -310,6 +328,7 @@ fn local_usage_checks_the_version_before_passing_the_slash_command() {
             "agy",
             "1.5.19",
             "1.5.20",
+            "99.1.0-beta.1",
             include_str!("../fixtures/antigravity/captured-usage-macos-2026-11-30.stdout.json"),
         ),
     ] {
@@ -317,12 +336,17 @@ fn local_usage_checks_the_version_before_passing_the_slash_command() {
         fleet.script(cli, json!([{"stdout":stdout}]));
         let mut server = fleet.server("codex");
         let args = json!({"providers":[provider]});
-        for rejected in [old, "unrecognized version", "99.1", "99.1.0-beta.1"] {
+        for (rejected, reason) in [
+            (old, "unmeasured_cli_version"),
+            (prerelease, "unmeasured_cli_version"),
+            ("unrecognized version", "launch"),
+            ("99.1", "launch"),
+        ] {
             stub_version(&fleet, cli, rejected);
-            assert_eq!(
-                usage(&mut server, args.clone())[provider],
-                json!({"status":"unavailable","reason":"unmeasured_cli_version","routable":false})
-            );
+            let reports = usage(&mut server, args.clone());
+            assert_eq!(reports[provider]["status"], "unavailable");
+            assert_eq!(reports[provider]["reason"], reason);
+            assert_eq!(reports[provider]["routable"], false);
             fleet.assert_steps_remaining(cli, 1);
         }
         assert_eq!(fleet.records().len(), 4);
@@ -338,6 +362,34 @@ fn local_usage_checks_the_version_before_passing_the_slash_command() {
         let report = usage(&mut server, args);
         assert_eq!(report[provider]["source"], "cli_usage", "{report}");
         fleet.assert_steps_remaining(cli, 0);
+    }
+}
+
+#[test]
+fn usage_refuses_a_substituted_cli_before_starting_an_account_command() {
+    let grok = include_str!("../fixtures/grok/captured-version-macos-2026-12-01.stdout.txt");
+    for (provider, cli, version, other) in [
+        ("codex", "codex", grok, "Grok"),
+        ("antigravity", "agy", "99.1.0 (Claude Code)", "Claude Code"),
+    ] {
+        let fleet = Fleet::new(&[cli]);
+        stub_version(&fleet, cli, version);
+        fleet.script(cli, json!([{"stdout": "unexpected account command"}]));
+        let mut server = fleet.server("kimi");
+        let reports = usage(&mut server, json!({"providers":[provider]}));
+        assert_eq!(reports[provider]["status"], "unavailable");
+        assert_eq!(reports[provider]["reason"], "launch");
+        let detail = reports[provider]["detail"].as_str().unwrap();
+        assert!(detail.contains(&format!("looks like {other}")), "{detail}");
+        let records = fleet.records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["args"], json!(["--version"]));
+
+        let reply = server.call(8, provider, json!({"prompt": "verify the same refusal"}));
+        let delegation: Value = serde_json::from_str(text(&reply)).unwrap();
+        assert_eq!(delegation["failure"]["kind"], "launch", "{delegation}");
+        assert_eq!(delegation["failure"]["message"], detail);
+        fleet.assert_steps_remaining(cli, 1);
     }
 }
 

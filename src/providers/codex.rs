@@ -15,11 +15,11 @@ use crate::supervise::Finished;
 pub(crate) const SPEC: Provider = Provider {
     name: "codex",
     cli: "codex",
-    version: VersionFormat {
+    version: Some(VersionFormat {
         product: "Codex",
         signature: Some(VersionSignature::Prefixes(&["codex-cli ", "codex "])),
         bare_semver: false,
-    },
+    }),
     #[cfg(unix)]
     install_dirs: &[("HOME", ".local/bin")],
     #[cfg(windows)]

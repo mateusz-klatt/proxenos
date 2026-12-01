@@ -2491,12 +2491,7 @@ mod with_stubs {
             (
                 "grok",
                 "grok",
-                include_str!("fixtures/grok/captured-usage-version-macos-2026-11-30.stdout.txt"),
-            ),
-            (
-                "cursor",
-                "cursor-agent",
-                include_str!("fixtures/cursor/captured-version-macos-2026-12-01.stdout.txt"),
+                include_str!("fixtures/grok/captured-version-macos-2026-12-01.stdout.txt"),
             ),
         ];
         for (_, cli, stdout) in captures {
@@ -2525,14 +2520,13 @@ mod with_stubs {
     }
 
     #[test]
-    fn doctor_reports_grok_answering_as_cursor() {
+    fn doctor_reports_grok_answering_as_codex() {
         let sb = Sandbox::new();
         let bin_dir = sb.root.join("stub-bin");
-        install_stub(&bin_dir, "cursor-agent");
-        let stdout =
-            include_str!("fixtures/cursor/captured-version-hijacked-macos-2026-12-01.stdout.txt");
+        install_stub(&bin_dir, "codex");
+        let stdout = include_str!("fixtures/grok/captured-version-macos-2026-12-01.stdout.txt");
         fs::write(
-            sb.root.join("cursor-agent.version"),
+            sb.root.join("codex.version"),
             json!({"stdout": stdout}).to_string(),
         )
         .unwrap();
@@ -2548,7 +2542,8 @@ mod with_stubs {
         assert_eq!(out.status.code(), Some(1), "{text}");
         assert!(
             text.lines().any(|line| {
-                line.starts_with("[fail] cli.cursor: cursor-agent answered")
+                line.starts_with("[fail] cli.codex:")
+                    && line.contains("another product answered")
                     && line.contains("looks like Grok")
                     && line.contains(stdout.trim())
             }),

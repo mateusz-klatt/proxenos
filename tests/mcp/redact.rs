@@ -1858,23 +1858,64 @@ fn doctor_withholds_sign_in_prompts_from_zero_exit_probes() {
 #[test]
 fn a_version_identity_refusal_withholds_sign_in_material_from_the_entire_stream() {
     let fleet = Fleet::new(&["codex"]);
+    let mut server = fleet.server("claude");
+    for (tail, secret) in [
+        (
+            "Visit https://probe.example.invalid/oauth?code=PROBE-1",
+            "probe.example.invalid",
+        ),
+        // Stripping CSI joins the pieces of the secret prefix.
+        ("s\x1b[31mk-stripped-only-secret", "stripped-only-secret"),
+        // Stripping CSI removes the boundary between the prefix and the preceding letter.
+        ("x\x1b[2@sk-raw-only-secret", "raw-only-secret"),
+    ] {
+        fs::write(
+            fleet.root.join("codex.version"),
+            json!({"stdout": format!("grok 1.0.92 (b06756fd6256)\n{tail}\n")}).to_string(),
+        )
+        .unwrap();
+        let refused = call(&mut server, "codex", json!({"prompt": "probe"}));
+        assert_observed_failure(&refused, "launch", WITHHELD_PROBE_VERSION);
+        assert_eq!(refused["observed"]["redacted"], true, "{refused}");
+        assert_eq!(refused["reported"]["diagnostic"], WITHHELD_DIAGNOSTIC);
+        let wire = refused.to_string();
+        assert!(!wire.contains(secret), "{refused}");
+        assert!(!wire.contains("PROBE-1"), "{refused}");
+        assert!(!wire.contains("b06756fd6256"), "{refused}");
+    }
+}
+
+#[test]
+fn identity_refusal_preserves_the_excerpt_of_an_already_scanned_build_id() {
+    let fleet = Fleet::new(&["codex"]);
+    let prefix = "grok 1.0.92 (b06756fd6256) ";
+    let cue = " code: ";
+    // The full build ID is too long to match the device-code heuristic. Truncating
+    // it at 2 KiB leaves eight uppercase letters beside the code cue.
+    let stdout = format!(
+        "{prefix}{}{cue}LONGPROBEID12345 tail",
+        "x".repeat(2040 - prefix.len() - cue.len())
+    );
+    let excerpt = &stdout[..2048];
+    assert!(excerpt.ends_with(" LONGPROB"));
     fs::write(
         fleet.root.join("codex.version"),
-        json!({
-            "stdout": "grok 1.0.92 (b06756fd6256)\nVisit https://probe.example.invalid/oauth?code=PROBE-1\n",
-        })
-        .to_string(),
+        json!({"stdout": stdout}).to_string(),
     )
     .unwrap();
-    let mut server = fleet.server("claude");
-    let refused = call(&mut server, "codex", json!({"prompt": "probe"}));
-    assert_observed_failure(&refused, "launch", WITHHELD_PROBE_VERSION);
-    assert_eq!(refused["observed"]["redacted"], true, "{refused}");
-    assert_eq!(refused["reported"]["diagnostic"], WITHHELD_DIAGNOSTIC);
-    let wire = refused.to_string();
-    assert!(!wire.contains("probe.example.invalid"), "{refused}");
-    assert!(!wire.contains("PROBE-1"), "{refused}");
-    assert!(!wire.contains("b06756fd6256"), "{refused}");
+
+    let refused = call(
+        &mut fleet.server("claude"),
+        "codex",
+        json!({"prompt": "probe cut id"}),
+    );
+    assert_observed_failure(&refused, "launch", excerpt);
+    assert_eq!(refused["observed"]["redacted"], false, "{refused}");
+    assert_eq!(refused["reported"]["diagnostic"], excerpt);
+    assert_eq!(
+        refused["failure"]["message"],
+        refused["observed"]["failure"]["message"]
+    );
 }
 
 #[test]

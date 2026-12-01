@@ -4,7 +4,7 @@ mod content;
 mod redact;
 
 pub use content::AnswerArchive;
-pub(crate) use redact::{diagnostic_excerpt, probe_version_excerpt};
+pub(crate) use redact::{diagnostic_excerpt, probe_version_excerpt, redact_observed_failure};
 
 use std::time::Instant;
 
@@ -115,6 +115,9 @@ pub struct Failure {
     pub reset_at: Option<String>,
     #[serde(skip)]
     pub reset_at_from_text: bool,
+    /// Discovery scans full probe text before excerpting it.
+    #[serde(skip)]
+    pub(crate) message_redacted: Option<bool>,
 }
 
 impl Failure {
@@ -124,6 +127,7 @@ impl Failure {
             message: message.into(),
             reset_at: None,
             reset_at_from_text: false,
+            message_redacted: None,
         }
     }
 }

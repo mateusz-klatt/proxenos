@@ -87,8 +87,10 @@ pub(super) fn redact_report(report: &mut Report) -> bool {
     false
 }
 
-pub(super) fn redact_observed_failure(failure: &mut Failure) -> bool {
-    redact_failure_message(&mut failure.message, WITHHELD_OBSERVED_FAILURE_MESSAGE)
+pub(crate) fn redact_observed_failure(failure: &mut Failure) -> bool {
+    failure.message_redacted.unwrap_or_else(|| {
+        redact_failure_message(&mut failure.message, WITHHELD_OBSERVED_FAILURE_MESSAGE)
+    })
 }
 
 pub(super) fn redact_session_save_failure(failure: &mut Failure) -> bool {
@@ -137,12 +139,16 @@ pub(crate) fn diagnostic_excerpt(
 /// Excerpts a zero-exit probe's version line after inspecting the full selected stream.
 /// A truncated capture or a detector match withholds the excerpt.
 pub(crate) fn probe_version_excerpt(
-    input: &str,
+    raw: &str,
+    stripped: &str,
     line: &str,
     max_bytes: usize,
     capture_truncated: bool,
 ) -> (String, bool) {
-    if capture_truncated || matches_detector(input, true) {
+    if capture_truncated
+        || matches_detector(raw, true)
+        || (raw != stripped && matches_detector(stripped, true))
+    {
         (WITHHELD_PROBE_VERSION.to_owned(), true)
     } else {
         (

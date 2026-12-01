@@ -23,11 +23,11 @@ const MAX_DENY_RULE_LEN: usize = 512;
 pub(super) const SPEC: Provider = Provider {
     name: "claude",
     cli: "claude",
-    version: VersionFormat {
+    version: Some(VersionFormat {
         product: "Claude Code",
         signature: Some(VersionSignature::AfterVersion(" (Claude Code)")),
         bare_semver: false,
-    },
+    }),
     #[cfg(unix)]
     install_dirs: &[("HOME", ".local/bin")],
     #[cfg(windows)]

@@ -22,8 +22,7 @@ use crate::supervise::Finished;
 
 pub(crate) use codex::SPEC as CODEX;
 pub(crate) use grok::SPEC as GROK;
-use version::VersionFormat;
-pub(crate) use version::identify as identify_version;
+pub(crate) use version::{VersionFormat, identify as identify_version};
 
 pub const ALL: &[Provider] = &[
     codex::SPEC,
@@ -39,7 +38,7 @@ const MAX_MODEL_LEN: usize = 256;
 pub struct Provider {
     pub name: &'static str,
     pub cli: &'static str,
-    pub version: VersionFormat,
+    pub version: Option<VersionFormat>,
     /// Pairs of environment roots and stable subdirectories, in fallback order.
     pub install_dirs: &'static [(&'static str, &'static str)],
     /// Environment overrides for delegated turns.
@@ -92,7 +91,7 @@ macro_rules! full_access_print {
         $crate::providers::Provider {
             name: $name,
             cli: $name,
-            version: $version,
+            version: Some($version),
             #[cfg(unix)]
             install_dirs: $dirs,
             #[cfg(windows)]

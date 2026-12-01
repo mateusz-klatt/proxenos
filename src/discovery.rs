@@ -8,7 +8,8 @@ use std::env;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::future::Future;
-use std::path::{Component, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -19,8 +20,8 @@ use tokio_util::sync::CancellationToken;
 use crate::client::Client;
 use crate::envelope::{Failure, FailureKind};
 use crate::mcp::Activity;
-use crate::providers::{self, Provider};
-use crate::supervise::{self, CAPTURE_LIMIT, CaptureMode, Captured, Ending, Launch};
+use crate::providers::{self, Provider, VersionFormat};
+use crate::supervise::{self, CAPTURE_LIMIT, CaptureMode, Captured, Ending, Finished, Launch};
 
 /// Own limit of a version probe. A caller's deadline may be sooner; the probe stops at the
 /// earlier of the two. The result is cached only when the probe succeeds.
@@ -105,6 +106,18 @@ impl From<Failure> for DiscoveryError {
             diagnostic: None,
             redacted: false,
             scanned: false,
+        }
+    }
+}
+
+impl DiscoveryError {
+    fn scanned_probe(mut failure: Failure, diagnostic: Option<String>, redacted: bool) -> Self {
+        failure.message_redacted = Some(redacted);
+        Self {
+            failure,
+            diagnostic,
+            redacted,
+            scanned: true,
         }
     }
 }
@@ -351,8 +364,26 @@ async fn probe(
         capture: CaptureMode::Head(CAPTURE_LIMIT),
         temporary_files: Vec::new(),
     };
-    let outcome = supervise::run(launch, cancel, activity)
-        .await
+    let outcome = supervise::run(launch, cancel, activity).await;
+    probe_result(
+        provider.cli,
+        provider.version.as_ref(),
+        &exe.program,
+        deadline,
+        limit,
+        outcome,
+    )
+}
+
+pub(crate) fn probe_result(
+    cli: &str,
+    format: Option<&VersionFormat>,
+    program: &Path,
+    deadline: Option<Instant>,
+    limit: Instant,
+    outcome: io::Result<Finished>,
+) -> Result<String, DiscoveryError> {
+    let outcome = outcome
         .and_then(|mut done| {
             if matches!(done.ending, Ending::TimedOut) {
                 return Ok(done);
@@ -362,10 +393,7 @@ async fn probe(
         .map_err(|err| {
             DiscoveryError::from(Failure::new(
                 FailureKind::Launch,
-                format!(
-                    "Version check could not run {}: {err}",
-                    exe.program.display()
-                ),
+                format!("Version check could not run {}: {err}", program.display()),
             ))
         })?;
     match outcome.ending {
@@ -395,7 +423,7 @@ async fn probe(
             )))
         }
         Ending::Exited if outcome.code == Some(0) => {
-            verify_version(provider, &outcome.stdout, &outcome.stderr)
+            verify_version(cli, format, &outcome.stdout, &outcome.stderr)
         }
         _ => {
             let detail = if outcome.stderr.bytes.is_empty() {
@@ -407,56 +435,56 @@ async fn probe(
             let (diagnostic, redacted) =
                 crate::envelope::diagnostic_excerpt(raw.trim(), 2048, detail.truncated());
             let status = exit_description(outcome.code, outcome.signal);
-            let message = format!(
-                "Version check for {} failed ({status}).",
-                exe.program.display()
-            );
-            Err(DiscoveryError {
-                failure: Failure::new(FailureKind::Launch, message),
-                diagnostic: (!diagnostic.is_empty()).then_some(diagnostic),
-                redacted,
-                scanned: true,
-            })
+            let message = format!("Version check for {} failed ({status}).", program.display());
+            let mut failure = Failure::new(FailureKind::Launch, message);
+            let message_redacted = crate::envelope::redact_observed_failure(&mut failure);
+            Err(DiscoveryError::scanned_probe(
+                failure,
+                (!diagnostic.is_empty()).then_some(diagnostic),
+                redacted || message_redacted,
+            ))
         }
     }
 }
 
 fn verify_version(
-    provider: &Provider,
+    cli: &str,
+    format: Option<&VersionFormat>,
     stdout: &Captured,
     stderr: &Captured,
 ) -> Result<String, DiscoveryError> {
     for stream in [stdout, stderr] {
         let raw = String::from_utf8_lossy(&stream.bytes);
-        let Some(line) = raw.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        let stripped = strip_ansi_csi(&raw);
+        let Some(line) = stripped
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+        else {
             continue;
         };
-        let identity = providers::identify_version(provider, line);
         let (version, redacted) =
-            crate::envelope::probe_version_excerpt(&raw, line, 2048, stream.truncated());
-        let Err(product) = identity else {
+            crate::envelope::probe_version_excerpt(&raw, &stripped, line, 2048, stream.truncated());
+        let Err(product) = providers::identify_version(format, line) else {
             return Ok(version);
         };
+        let expected = format.map_or(cli, |format| format.product);
         let hint = product.map_or_else(
             || "unrecognised format".to_owned(),
-            |product| format!("looks like {product}"),
+            |product| format!("another product answered (looks like {product})"),
         );
-        return Err(DiscoveryError {
-            failure: Failure::new(
+        return Err(DiscoveryError::scanned_probe(
+            Failure::new(
                 FailureKind::Launch,
-                format!(
-                    "{} answered with a version that is not {}'s ({hint}: {version:?}).",
-                    provider.cli, provider.version.product,
-                ),
+                format!("{cli} version check for {expected} failed ({hint}: {version:?})."),
             ),
-            diagnostic: Some(version),
+            Some(version),
             redacted,
-            scanned: true,
-        });
+        ));
     }
     Err(Failure::new(
         FailureKind::Launch,
-        format!("{} did not report a version.", provider.cli),
+        format!("{cli} did not report a version."),
     )
     .into())
 }

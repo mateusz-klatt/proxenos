@@ -4,10 +4,13 @@ Behavioural tests use the compiled Proxenos stub to replay captured streams and 
 
 ## Provider version probe
 
-A second `grok --version` capture on macOS x86_64 on 2026-12-01 matched
-`captured-usage-version-macos-2026-11-30.stdout.txt` byte for byte, including the
-`[unified]` suffix. The command exited 0 with empty stderr. The doctor tests also
-check the earlier `grok 1.0.92 (b06756fd6256)` format.
+`captured-version-macos-2026-12-01.stdout.txt` preserves stdout from Grok Build
+2.0.5's `agent-host --version` on macOS x86_64 on 2026-12-01. The command was
+invoked through the `cursor-agent` shim pointing to Grok's Unified executable
+and exited 0 with empty stderr. Its stdout matches the direct `grok --version`
+capture in `captured-usage-version-macos-2026-11-30.stdout.txt` byte for byte.
+The doctor tests also check the earlier `grok 1.0.92 (b06756fd6256)` format.
+[Issue #100](https://github.com/mateusz-klatt/proxenos/issues/100)
 
 ## Subscription usage on macOS
 

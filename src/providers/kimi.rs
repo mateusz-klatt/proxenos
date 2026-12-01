@@ -14,11 +14,11 @@ const MAX_SESSION_ID_LEN: usize = 128;
 pub(super) const SPEC: Provider = Provider {
     name: "kimi",
     cli: "kimi",
-    version: VersionFormat {
+    version: Some(VersionFormat {
         product: "Kimi",
         signature: None,
         bare_semver: true,
-    },
+    }),
     #[cfg(unix)]
     install_dirs: &[("HOME", ".local/bin"), ("HOME", ".kimi-code/bin")],
     #[cfg(windows)]

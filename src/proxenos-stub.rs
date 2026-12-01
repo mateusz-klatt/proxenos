@@ -220,7 +220,7 @@ fn replay(root: &Path) -> Result<ExitCode, Box<dyn Error>> {
                 "claude" => "2.1.333 (Claude Code)",
                 "copilot" => "GitHub Copilot CLI 1.0.117.",
                 "grok" => "grok 2.0.5 (d7d7ffad0170, public 1.0.96) [unified]",
-                "cursor-agent" => "2026.11.22-e9042b2",
+                "gh" => "gh version 2.98.0",
                 _ => "1.2.3",
             };
             json!({"stdout": stdout})

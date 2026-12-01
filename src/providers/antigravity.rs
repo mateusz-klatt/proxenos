@@ -15,11 +15,11 @@ use crate::supervise::Finished;
 pub(super) const SPEC: Provider = Provider {
     name: "antigravity",
     cli: "agy",
-    version: VersionFormat {
+    version: Some(VersionFormat {
         product: "Antigravity",
         signature: Some(VersionSignature::Prefixes(&["agy "])),
         bare_semver: true,
-    },
+    }),
     #[cfg(unix)]
     install_dirs: &[("HOME", ".local/bin")],
     #[cfg(windows)]

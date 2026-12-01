@@ -227,15 +227,18 @@ their 2 KiB truncation. The detector also applies to `observed.failure.message`,
   - if `observed.failure.message` matches, the whole field becomes `"Failure details were withheld
     because they matched a sign-in or secret pattern; check the configuration and environment
     directly."` (affecting both `observed.failure.message` and top-level `failure.message` when
-    `source` is `"observed"`) and `observed.redacted` becomes `true`;
+    `source` is `"observed"`) and `observed.redacted` becomes `true`. Failure messages already
+    checked by discovery retain that redaction decision so a truncated identifier is never
+    rescanned as a device code;
   - if `observed.session_save_failure.message` matches, both the envelope message and the message
     in the stderr diagnostic become `"Session-save failure details were withheld because they may
     contain sign-in or secret material; inspect the state directory directly."` and
     `observed.redacted` becomes `true`;
-  - if the selected zero-exit version-probe stream was truncated at the capture limit or matches
-    the detector anywhere in the stream, the version excerpt becomes `"Provider version output was
-    withheld because it may contain sign-in material; run the CLI directly to see it."`. This
-    applies to versions shown by `doctor` and to the excerpt in an identity failure message.
+  - if the selected zero-exit version-probe stream was truncated at the capture limit or the
+    detector matches either the raw stream or the stream with ANSI CSI sequences removed, the
+    version excerpt becomes `"Provider version output was withheld because it may contain sign-in
+    material; run the CLI directly to see it."`. This applies to versions shown by `doctor`
+    and to the excerpt in an identity failure message.
 - When a `Report` or single field is **not** tainted, its original failure text, clean text-derived
   `reset_at`, diagnostics, and `>16 KiB` failure archive (`observed.failure_file`) pass through
   verbatim with `observed.redacted` equal to `false`.
@@ -782,10 +785,10 @@ shell, a line break among them, and every real prompt has one. When the loader i
 `node` is looked for in this order: an explicit override, beside the shim, on `PATH`, then stable
 install locations.
 
-Delegation and `doctor` run `--version` on the located executable. After exit 0 they check the
-first non-empty trimmed line of stdout, falling back to stderr if stdout has no such line. Later
-lines can carry update notices and are ignored for identity. The signatures are case-sensitive
-and match a shape across releases.
+Delegation, `doctor` and command-backed `usage` reads run `--version` on the located executable.
+After exit 0 they remove ANSI CSI sequences and check the first non-empty trimmed line of stdout,
+falling back to stderr if stdout has no such line. Later lines can carry update notices and are
+ignored for identity. The six provider recognisers match case-sensitive shapes across releases.
 
 | Provider | Recognised version line |
 |---|---|
@@ -794,22 +797,22 @@ and match a shape across releases.
 | Kimi | Three dot-separated decimal components with optional prerelease and build suffixes |
 | Claude Code | A version triplet with optional prerelease and build suffixes followed by ` (Claude Code)` |
 | GitHub Copilot CLI | `GitHub Copilot CLI ` followed by a digit |
-| Grok | `grok ` followed by a digit, including the 1.0.92 and 2.0.5 build annotations |
-| Cursor | `YYYY.MM.DD-` followed by a hexadecimal hash in the first token, allowing a suffix after the hash |
+| Grok | `grok ` followed by a digit, including 1.0.92 and 2.0.5 `[unified]` |
 
 A match for another provider's distinctive signature takes priority over an ambiguous bare
-version. For example, Cursor's date-hash also resembles a version with a prerelease suffix.
-A missing or unrecognised version fails with kind `launch`, as does a version identified as
-another provider. The failure names the expected CLI and identifies the other product when
-its signature matches, with an excerpt subject to D2 redaction. Delegation does not remember
-the failed probe. Doctor reports the same reason as `[fail]`.
+version. A CLI without its own recogniser still has to report a version and is refused if
+another provider's signature matches. A missing or mismatched version fails with kind
+`launch`. The failure names the expected CLI and identifies the other product when its
+signature matches, with an excerpt subject to D2 redaction. Delegation does not remember
+the failed probe. Doctor reports the same reason as `[fail]`, and `usage` reports
+`reason: "launch"` with that detail before it runs the account command.
 
 The check relies on self-reported text. A bare version cannot distinguish Antigravity from Kimi
 or from another program printing the same shape. A program can copy any of the signatures, and
-a valid response cannot authenticate the executable or detect replacement after the check. The
-recognisers check text shapes without validating calendar dates or semantic version syntax.
-A release that changes the first version line to a new shape needs a recogniser update.
-The separate usage version gates are described in D9.
+a valid response cannot authenticate the executable or detect replacement after the check.
+The recognisers check text shapes without validating semantic version syntax or establishing
+command compatibility. A release that changes the first version line to a new shape needs a
+recogniser update.
 
 What this cannot do: on macOS, a newly installed or updated CLI binary can incur first-run
 Gatekeeper (`AppleSystemPolicy`) verification on its initial `exec`, which may take several
@@ -881,7 +884,10 @@ percentages. Reset times are Unix seconds when known. `full: true` asks for per-
 The sources below supply none, so successful full reports include `model_prices: null`.
 Proxenos uses child pipes and leaves account authentication and network access to the CLIs.
 
-Each read has a ten-second deadline including CLI lookup, followed by D6 process cleanup.
+Each read has a ten-second deadline including CLI lookup and the D7 version probe, followed by
+D6 process cleanup. Command-backed reads probe on every request under that same deadline.
+Copilot's account reader checks `gh --version` for the `gh version ` prefix because its command
+runs through GitHub CLI. A read with no CLI command does not probe.
 Failure to read one account leaves the other result available. If the OS stalls while creating a process, the
 account read can return while the launch worker still waits for a handle. D6 cleans up a handle
 that arrives while Proxenos is still running, subject to D6's Unix exception: if Proxenos exits
@@ -889,13 +895,12 @@ before a stalled `exec` returns (such as when D4's ten-second shutdown limit exp
 without that handle and the CLI can run afterwards if `exec` later succeeds. On Windows, an invalid
 executable can trigger an OS loader dialog during that wait.
 
-Claude and Antigravity's usage commands use prompt mode. Before sending `/usage`, Proxenos
-runs `--version` on the same located executable under the same deadline. It requires a numeric
-release at or above 2.1.332 for Claude and 1.5.20 for Antigravity. Older or unrecognized version
-output yields `unavailable` with reason `unmeasured_cli_version`. The gate filters out older
-reported releases. An older executable that misreports its version or a changed CLI can still
-spend a model turn before output validation runs, because the version check cannot establish
-how the CLI will handle `/usage`.
+Claude and Antigravity's usage commands use prompt mode. After the identity check, and before
+sending `/usage`, Proxenos requires a numeric release at or above 2.1.332 for Claude and 1.5.20
+for Antigravity. An older release or a matching version line without a usable release number
+yields `unavailable` with reason `unmeasured_cli_version`. An older executable that misreports
+its version or a changed CLI can still spend a model turn before output validation runs, because
+the version check cannot establish how the CLI will handle `/usage`.
 
 - Codex CLI 0.172.0 accepts `account/rateLimits/read` over `app-server --listen stdio://`
   after initialization. Proxenos asks for windows without reset credit details. It prefers the
