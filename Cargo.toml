@@ -63,7 +63,7 @@ required-features = ["test-tools"]
 
 [features]
 # Tools for exercising the MCP layer and its migration comparison through compiled binaries.
-test-tools = []
+test-tools = ["windows-sys/Win32_System_Diagnostics_ToolHelp", "windows-sys/Win32_System_ProcessStatus"]
 
 [lints.rust]
 unsafe_code = "deny"

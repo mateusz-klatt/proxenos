@@ -4,6 +4,8 @@ use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
+#[cfg(any(windows, target_os = "linux"))]
+use std::process::Stdio;
 use std::process::{Command, ExitCode};
 use std::sync::Mutex;
 use std::thread;
@@ -105,25 +107,64 @@ fn initialize_peer(script: &Path) -> Result<ExitCode, Box<dyn Error>> {
     #[derive(serde::Deserialize)]
     struct Fixture {
         reply: String,
+        #[cfg(any(windows, target_os = "linux"))]
+        tools_reply: Option<String>,
+        #[cfg(any(windows, target_os = "linux"))]
+        #[serde(default)]
+        footprint_child: bool,
         #[serde(default)]
         after_eof_bytes: u64,
         #[serde(default)]
         exit_code: u8,
     }
     let fixture: Fixture = serde_json::from_slice(&fs::read(script)?)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    let mut child = if fixture.footprint_child {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .arg("stdin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        Some(command.spawn()?)
+    } else {
+        None
+    };
     let mut input = io::stdin().lock();
     let mut transcript = String::new();
     input.read_line(&mut transcript)?;
     let mut output = io::stdout().lock();
     output.write_all(fixture.reply.as_bytes())?;
     output.flush()?;
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(reply) = fixture.tools_reply {
+        input.read_line(&mut transcript)?;
+        input.read_line(&mut transcript)?;
+        output.write_all(reply.as_bytes())?;
+        output.flush()?;
+    }
     input.read_to_string(&mut transcript)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(child) = &mut child {
+        child.wait()?;
+    }
     let cwd = std::env::current_dir()?;
     let record = serde_json::json!({
         "input": transcript, "script": script.display().to_string(),
         "cwd": cwd, "home": std::env::var("HOME").ok(),
         "codex": cwd.join("bin").join(format!("codex{}", std::env::consts::EXE_SUFFIX)).is_file()
     });
+    #[cfg(any(windows, target_os = "linux"))]
+    let record = {
+        let args: Vec<_> = std::env::args_os()
+            .skip(2)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let mut record = record;
+        record["userprofile"] = serde_json::json!(std::env::var("USERPROFILE").ok());
+        record["path"] = serde_json::json!(std::env::var("PATH").ok());
+        record["args"] = serde_json::json!(args);
+        record
+    };
     let mut log = File::options()
         .create(true)
         .append(true)

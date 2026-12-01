@@ -1,9 +1,10 @@
 # Comparing MCP initialization
 
-The `compare_init` binary measures how long a fresh server process takes to return a valid
-MCP initialize response. It starts Proxenos for the Claude client and claude-delegator's Codex
-bridge under Node. Both receive the same request for revision `2024-11-05`. Initialization
-begins before process spawn and ends when the complete response line reaches the harness.
+In its paired initialize mode, `compare_init` measures how long a fresh server process takes
+to return a valid MCP initialize response. It starts Proxenos for the Claude client and
+claude-delegator's Codex bridge under Node. Both receive the same request for revision
+`2024-11-05`. Initialization begins before process spawn and ends when the complete response
+line reaches the harness.
 Response validation, the initialized notification and shutdown occur outside that measurement.
 A trial succeeds only if the response has the requested revision, a tools capability and a
 server name and version, and the server exits successfully after its input closes. The harness
@@ -16,6 +17,8 @@ advisory turns, timeouts, cancellation, server death, EOF, provider failures and
 This benchmark uses its choice of common protocol revision and isolated Codex stub.
 
 ## Run on a comparison host
+
+### Paired initialization
 
 Use the same quiet machine for both servers. Supply a clean, working local installation of
 claude-delegator with its dependencies already installed and a Node executable compatible
@@ -52,12 +55,95 @@ performs. The initialize response and any preceding notifications share a 1 MiB 
 with a fixture peer and the compiled Proxenos server, run
 `cargo test --locked --features test-tools --test compare_init`.
 
+### Server footprint
+
+Run the `footprint` mode on a quiet Linux (including WSL2) or Windows host with the provider
+CLIs and user profile you want to measure. Launch it from the working directory the servers
+should inherit. The harness keeps the current environment, including `PATH` and profile
+variables. Use native Linux targets inside WSL2. macOS does not support this mode.
+
+Build the harness with `cargo build --locked --release --features test-tools --bin compare_init`.
+Supply the release binaries and installed bridges as labeled commands. For example, on Linux:
+
+```sh
+node_exe="$(command -v node)"
+baseline=/path/to/claude-delegator
+codex="$baseline/server/codex/index.js"
+agy="$baseline/server/agy/index.js"
+target/release/compare_init footprint \
+  --target proxenos-v0.1.1 -- /path/to/v0.1.1/proxenos mcp --client claude \
+  --target proxenos-v0.1.0 -- /path/to/v0.1.0/proxenos mcp --client claude \
+  --target codex --file "$codex" -- "$node_exe" "$codex" \
+  --target agy --file "$agy" -- "$node_exe" "$agy" > footprint.json
+```
+
+On Windows, in PowerShell 7.4 or later:
+
+```powershell
+$nodeExe = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+$baseline = 'C:\bench installs\claude-delegator'
+$codex = Join-Path $baseline 'server/codex/index.js'
+$agy = Join-Path $baseline 'server/agy/index.js'
+$footprintArgs = @(
+    'footprint'
+    '--target', 'proxenos-v0.1.1', '--', 'C:\bench\v0.1.1\proxenos.exe', 'mcp', '--client', 'claude'
+    '--target', 'proxenos-v0.1.0', '--', 'C:\bench\v0.1.0\proxenos.exe', 'mcp', '--client', 'claude'
+    '--target', 'codex', '--file', $codex, '--', $nodeExe, $codex
+    '--target', 'agy', '--file', $agy, '--', $nodeExe, $agy
+)
+& .\target\release\compare_init.exe @footprintArgs > footprint.json
+```
+
+Each target has a unique label and a `--` before its executable and arguments. `--target` is
+reserved to begin the next command. Use an executable path or a command name found on `PATH`.
+On Windows, a name with no extension is resolved as an `.exe`.
+Pass the interpreter as the executable for a script, supply the script path as an argument,
+and add `--file` before `--` to fingerprint that script. Repeat `--file` for any other input
+files to identify. The report includes SHA-256 for each resolved executable (including Node)
+and each supplied file. These hashes cover the named files. Record the machine and OS release,
+build and baseline commits, dependency lock, Node and installed provider CLI versions alongside
+the JSON when preparing results.
+
+Each target runs 21 sessions in command-line order, one cold and 20 warm. The first launch is
+called cold because it precedes the warm runs. Fingerprinting reads files before timing and
+the harness cannot force a cold filesystem cache. Each session sends `initialize`,
+`notifications/initialized` and `tools/list`. The two latency readings begin immediately before
+process spawn and end when the corresponding complete response line reaches the harness. The
+list must fit in a single reply, which supplies the tool count. The harness samples the server
+tree immediately after that reply, then closes stdin and waits for exit. The last warm session stays
+open for three idle samples beginning after 60 seconds, one second apart, before shutdown.
+`--idle-seconds 0` before the first target shortens the wait for a smoke test.
+The handshake through `tools/list` and the shutdown after stdin closes each have a 10-second
+deadline. On failure the harness requests termination of the root server and waits up to 10 seconds
+to reap it. Target stderr is discarded. The harness allows 1 MiB per reply, including preceding
+notifications for that request.
+
+The JSON retains the cold observation, all warm and idle samples, p50 and p95 of the warm
+observations and idle medians. Warm ranks are one-based: p50 uses rank 10 and p95 rank 19 out
+of 20. A failed trial exits with a diagnostic and no complete report.
+
+On Linux, the sampler follows parent IDs from `PPid` in `/proc/<pid>/status`. RSS sums the
+kernel's approximate `VmRSS` fields, and private memory sums `Private_Clean` and `Private_Dirty`
+in `/proc/<pid>/smaps_rollup`. Both memory totals count resident pages. On Windows, the sampler
+follows parent IDs from a Toolhelp process snapshot. The working set sums `WorkingSetSize` and
+private bytes sum `PrivateUsage` from `GetProcessMemoryInfo`, corresponding to `WorkingSet64`
+and `PrivateMemorySize64`. The JSON field `rss_bytes` carries working set bytes on Windows.
+Windows private bytes count private committed memory, so compare private-memory results within an OS.
+All totals include the root server and the live descendants visible during the sample. Summed
+RSS or working set can count a shared page more than once. Sampling can miss transient or
+detached processes and does not measure a peak or system-wide memory cost. The sampler skips
+descendants observed to exit during sampling. An unreadable root or live descendant fails the
+sample. On Windows, comparing creation times requires opening the process. An access denial
+can refer to an elevated descendant, so it fails the sample. The harness sends no `tools/call`.
+A server can still launch its own startup checks, and tool counts depend on the installed CLIs
+and what the target chooses to expose. Cleanup of detached descendants depends on the target.
+
 ## Reading a result
 
-The final argument is an even count of trial pairs between 2 and 1000. Each target runs first
-in half of the pairs. Each pair starts two separate processes in sequence. Fingerprinting reads
-the executables, bridge entry file and manifest before timing. Filesystem caches can stay warm
-between processes. There is no discarded warm-up. The report keeps every trial,
+The final argument in paired initialize mode is an even count of trial pairs between 2 and 1000.
+Each target runs first in half of the pairs. Each pair starts two separate processes in sequence.
+Fingerprinting reads the executables, bridge entry file and manifest before timing. Filesystem
+caches can stay warm between processes. There is no discarded warm-up. The report keeps every trial,
 its target and position, the latency and identity returned on success, and the error on
 failure. Summary medians use successful trials only. A failed trial also makes the harness
 exit unsuccessfully after writing its report. Compare failure counts alongside latencies.
