@@ -13,14 +13,7 @@ use serde_json::json;
 
 #[test]
 fn every_client_name_is_served() {
-    for client in [
-        "claude",
-        "codex",
-        "antigravity",
-        "kimi",
-        "grok",
-        "copilot",
-    ] {
+    for client in ["claude", "codex", "antigravity", "kimi", "grok", "copilot"] {
         let mut server = Server::start(&["mcp", "--client", client]);
         server.wait_for_stderr(&format!("serving MCP for {client}"));
         let (status, _) = server.finish();

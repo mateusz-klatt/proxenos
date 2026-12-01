@@ -116,10 +116,7 @@ fn tools_list_omits_cursor_even_when_cursor_agent_is_on_path() {
     let tools = listed["result"]["tools"].as_array().unwrap();
     assert!(tools.iter().any(|tool| tool["name"] == "codex"), "{listed}");
     for removed in ["cursor", "cursor-reply"] {
-        assert!(
-            tools.iter().all(|tool| tool["name"] != removed),
-            "{listed}"
-        );
+        assert!(tools.iter().all(|tool| tool["name"] != removed), "{listed}");
     }
     assert!(fleet.records().is_empty());
 }
