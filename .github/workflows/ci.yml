@@ -59,8 +59,10 @@ jobs:
 
       # Runs the tests. Each platform must cover every line it compiles. The MCP tests need
       # the `test-tools` feature, which a release is built without.
+      # Job or group termination can interrupt a per-process profile write. LLVM warns about
+      # those inputs and merges the valid profiles. The report still requires full line coverage.
       - name: Test with full line coverage
-        run: cargo llvm-cov --locked --features test-tools --lcov --output-path lcov.info --fail-under-lines 100
+        run: cargo llvm-cov --locked --features test-tools --failure-mode all --lcov --output-path lcov.info --fail-under-lines 100
 
       # SonarCloud reads the Linux profile. The gate above is what holds every platform
       # to 100%; the paths in the other platforms' profiles would not resolve on the

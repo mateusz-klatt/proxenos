@@ -335,12 +335,23 @@ fn closing_the_connection_cancels_and_reaps_the_child() {
 
 #[test]
 fn a_pipe_holding_descendant_gets_a_deadline_after_its_parent_exits() {
+    assert_pipe_holding_descendant_is_stopped("grandchild", "grandchild ready\n");
+}
+
+#[test]
+fn a_silent_descendant_keeps_the_pipe_open_until_cleanup() {
+    // The doctor timeout can stop the launcher mid-exit. Here the supervisor waits for
+    // the launcher to exit before arming the pipe drain deadline.
+    assert_pipe_holding_descendant_is_stopped("quiet-grandchild", "");
+}
+
+fn assert_pipe_holding_descendant_is_stopped(stub_step: &str, expected_stdout: &str) {
     let directory = Directory::new();
     let lock = directory.0.join("grandchild");
     let mut server = server();
     let leader = directory.0.join("leader");
     let args = launch(json!([
-        format!("grandchild:{}", lock.display()),
+        format!("{stub_step}:{}", lock.display()),
         format!("hold:{}", leader.display()),
         format!("until-released:{}", leader.display()),
         "exit:19"
@@ -356,12 +367,7 @@ fn a_pipe_holding_descendant_gets_a_deadline_after_its_parent_exits() {
     let elapsed = started.elapsed();
     assert_eq!(result["ending"], "exited");
     assert_eq!(result["code"], 19);
-    assert!(
-        result["stdout"]
-            .as_str()
-            .unwrap()
-            .contains("grandchild ready")
-    );
+    assert_eq!(result["stdout"], expected_stdout, "{result}");
     assert!(
         elapsed >= Duration::from_millis(1900) && elapsed < WAIT,
         "pipe drain took {elapsed:?}"
