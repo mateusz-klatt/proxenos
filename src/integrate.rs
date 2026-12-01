@@ -872,9 +872,7 @@ fn shared_created_dirs(
     ];
     for &settings_dir in settings_dirs {
         shared_paths.push(settings_dir.to_path_buf());
-        if let Some(parent) = settings_dir.parent() {
-            shared_paths.push(parent.to_path_buf());
-        }
+        shared_paths.extend(settings_dir.parent().map(Path::to_path_buf));
     }
     for name in shared_paths.iter().filter_map(|path| path.to_str()) {
         if !created_dirs.iter().any(|existing| existing == name)

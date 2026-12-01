@@ -2296,4 +2296,13 @@ fn two_file_planning_duplicate_rule_size_caps_shared_target_and_legacy_backups()
             .unwrap()
             .contains("model = 'keep'")
     );
+
+    // 7. Removing after a recorded created_dir was already deleted skips it cleanly and still
+    // removes the remaining owned directories and manifest.
+    let sb_gone = Sandbox::new();
+    assert_success(&run(&sb_gone, INSTALL));
+    fs::remove_dir_all(cli_settings_path(&sb_gone).parent().unwrap()).unwrap();
+    assert_success(&run(&sb_gone, REMOVE));
+    assert!(!sb_gone.manifest_path().exists());
+    assert!(!sb_gone.home.join(".gemini").exists());
 }
