@@ -345,7 +345,7 @@ fn read_verified_backup(
         &mut options,
         windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
     );
-    let file = options.open(backup).map_err(io_err(backup))?;
+    let mut file = options.open(backup).map_err(io_err(backup))?;
     let opened_meta = file.metadata().map_err(io_err(backup))?;
     require_regular_backup(&opened_meta, backup)?;
     let mut bytes = Vec::new();
@@ -708,7 +708,7 @@ fn read_regular_file(
             windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
         );
     }
-    let file = options.open(path).map_err(io_err(path))?;
+    let mut file = options.open(path).map_err(io_err(path))?;
     let opened_meta = file.metadata().map_err(io_err(path))?;
     require_regular_file(&opened_meta, path, no_follow)?;
     let mut bytes = Vec::new();
