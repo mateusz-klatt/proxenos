@@ -33,6 +33,7 @@ const DEPTH: &[&str] = &[
     "CLAUDE_DELEGATOR_COPILOT_DEPTH",
 ];
 const HOST_LOCK_POLL: Duration = Duration::from_millis(25);
+const ANTIGRAVITY_WAIT_REASON: &str = "Returned a running background handle before Antigravity CLI's measured 3-minute MCP tool-call cutoff (agy 1.5.21; client limits may change). The delegation is still running; call await with this handle to check progress or cancel to stop it.";
 
 impl Registry {
     pub async fn delegate(
@@ -58,9 +59,16 @@ impl Registry {
                 return result.outcome();
             }
         };
-        if !turn.wait {
+        let wait_limit = if turn.wait {
+            self.client().foreground_wait_limit()
+        } else {
+            None
+        };
+        if !turn.wait || wait_limit.is_some() {
             #[cfg(feature = "test-tools")]
-            pause_background_handoff(&cancel, call_deadline).await;
+            if !turn.wait {
+                pause_background_handoff(&cancel, call_deadline).await;
+            }
             let bg_cancel = activity.shutdown_token();
             let task = match slot.start(
                 p.name,
@@ -81,6 +89,9 @@ impl Registry {
                 }
             };
             let handle = task.handle().to_owned();
+            let sequence = task.sequence();
+            let started = result.started();
+            let spawn_cancel = bg_cancel.clone();
             let registry = Arc::clone(&self);
             tokio::spawn(async move {
                 let outcome = registry
@@ -89,7 +100,7 @@ impl Registry {
                         reply,
                         turn,
                         call_deadline,
-                        &bg_cancel,
+                        &spawn_cancel,
                         activity,
                         &mut result,
                     )
@@ -99,6 +110,27 @@ impl Registry {
                 }
                 task.finish(result.finalize());
             });
+            if let Some(limit) = wait_limit {
+                if let Some(finalized) = self
+                    .background
+                    .wait_for_foreground(sequence, &bg_cancel, &cancel, started + limit)
+                    .await
+                {
+                    return finalized.outcome();
+                }
+                return ToolOutcome {
+                    is_error: false,
+                    text: json!({
+                        "schema_version": 1,
+                        "handle": handle,
+                        "state": "running",
+                        "provider": p.name,
+                        "wait_limit_ms": limit.as_millis(),
+                        "reason": ANTIGRAVITY_WAIT_REASON,
+                    })
+                    .to_string(),
+                };
+            }
             return ToolOutcome {
                 is_error: false,
                 text: json!({

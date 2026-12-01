@@ -235,6 +235,10 @@ impl BackgroundTask {
         &self.handle
     }
 
+    pub fn sequence(&self) -> u32 {
+        self.sequence
+    }
+
     pub(crate) fn finish(mut self, result: FinalizedEnvelope) {
         self.background
             .complete(self.sequence, self.provider, result);
@@ -366,23 +370,73 @@ impl Background {
         }
     }
 
+    fn take_retained(&self, sequence: u32) -> Option<FinalizedEnvelope> {
+        let mut state = lock(&self.state);
+        let index = state
+            .finished_order
+            .iter()
+            .position(|entry| entry.retention.sequence == sequence)?;
+        let removed = state
+            .finished_order
+            .remove(index)
+            .expect("matched retained index exists");
+        state.retained_bytes -= removed.retention.bytes;
+        Some(removed.result)
+    }
+
+    pub(crate) async fn wait_for_foreground(
+        &self,
+        sequence: u32,
+        bg_cancel: &CancellationToken,
+        request_cancel: &CancellationToken,
+        wait_deadline: Instant,
+    ) -> Option<FinalizedEnvelope> {
+        let mut updates = self.changed.subscribe();
+        let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(wait_deadline));
+        tokio::pin!(deadline);
+        loop {
+            updates.mark_unchanged();
+            if let Some(result) = self.take_retained(sequence) {
+                return Some(result);
+            }
+            tokio::select! {
+                biased;
+                () = request_cancel.cancelled() => {
+                    bg_cancel.cancel();
+                    break;
+                }
+                () = &mut deadline => return self.take_retained(sequence),
+                _ = updates.changed() => {}
+            }
+        }
+        loop {
+            updates.mark_unchanged();
+            if let Some(result) = self.take_retained(sequence) {
+                return Some(result);
+            }
+            let _ = updates.changed().await;
+        }
+    }
+
     pub async fn call_await(
         &self,
         args: &Map<String, Value>,
         cancel: &CancellationToken,
+        client_wait_limit: Option<Duration>,
     ) -> ToolOutcome {
         let (handles, condition) = match parse_await_args(args) {
             Ok(parsed) => parsed,
             Err(message) => return invalid_request(message),
         };
+        let wait_limit = client_wait_limit.map_or(AWAIT_LIMIT, |limit| AWAIT_LIMIT.min(limit));
         let mut updates = self.changed.subscribe();
-        let deadline = tokio::time::sleep(AWAIT_LIMIT);
+        let deadline = tokio::time::sleep(wait_limit);
         tokio::pin!(deadline);
         let timed_out = loop {
             updates.mark_unchanged();
             let (results, satisfied) = self.snapshot(&handles, condition);
             if satisfied {
-                return await_outcome(condition, true, false, results);
+                return await_outcome(condition, true, false, wait_limit, results);
             }
             #[cfg(feature = "test-tools")]
             {
@@ -409,7 +463,13 @@ impl Background {
             }
         };
         let (results, satisfied) = self.snapshot(&handles, condition);
-        await_outcome(condition, satisfied, timed_out && !satisfied, results)
+        await_outcome(
+            condition,
+            satisfied,
+            timed_out && !satisfied,
+            wait_limit,
+            results,
+        )
     }
 
     pub fn call_cancel(&self, args: &Map<String, Value>) -> ToolOutcome {
@@ -568,7 +628,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                 "items": { "type": "string", "minLength": 1 },
                 "minItems": 1,
                 "maxItems": MAX_AWAIT_HANDLES,
-                "description": "Process-local handles returned by delegations started with wait: false."
+                "description": "Process-local handles returned by delegations started with wait: false or handed off after a client wait limit."
             },
             "condition": {
                 "enum": ["any", "all"],
@@ -659,6 +719,7 @@ fn await_outcome(
     condition: Condition,
     satisfied: bool,
     timed_out: bool,
+    wait_limit: Duration,
     results: Vec<Value>,
 ) -> ToolOutcome {
     ToolOutcome {
@@ -668,7 +729,7 @@ fn await_outcome(
             "condition": condition.name(),
             "satisfied": satisfied,
             "timed_out": timed_out,
-            "wait_limit_ms": AWAIT_LIMIT.as_millis(),
+            "wait_limit_ms": wait_limit.as_millis(),
             "results": results,
         })
         .to_string(),

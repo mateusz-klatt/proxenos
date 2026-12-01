@@ -1724,11 +1724,19 @@ A request cancellation observed after the handoff can leave the background task 
 the caller misses the handle response.
 
 If a client times out a `wait: true` start or reply, the caller has no handle for that
-delegation. A caller whose `await` times out keeps its handles. Kimi Code documents a
-default of 60 seconds, as Kimi pointed out in vote 6. What becomes of the delegation depends on
-whether the client also sends a cancellation, which has not been measured for any of the six
-(section 5). Not decided: what to do about it. Kimi's proposals were a handle before a bounded
-wait, or a larger limit for the server, set in the client's registration (D10).
+delegation. A caller whose `await` times out keeps its handles. Antigravity CLI cuts every MCP
+tool call at three minutes (measured on `agy` 1.5.21). Under `--client antigravity`, Proxenos
+therefore bounds `wait: true` start and reply calls at 170 seconds from call start: if the
+delegation finishes before that bound, Proxenos returns the full result envelope directly and does
+not retain a background copy; if it is still running at 170 seconds, Proxenos leaves it running in
+the background and returns a running handle (`schema_version`, `handle`, `state: "running"`,
+`provider`, `wait_limit_ms`, and `reason`) so the caller can continue with `await` or `cancel`.
+`await` stays bounded by `min(20 s, client wait limit)`. If the caller cancels a bounded
+`wait: true` call before the 170-second handoff, Proxenos cancels the running delegation and
+drains it just like an unbounded foreground call. Kimi Code documents a default of 60 seconds, as
+Kimi pointed out in vote 6; what becomes of an unhanded-off delegation on other clients depends on
+whether the client also sends a cancellation, which has not been measured for all six clients
+(section 5).
 
 MCP defines a task mechanism of its own for long calls. Not every client implements it, so
 Proxenos uses plain tool calls, which all of them do.
@@ -1938,6 +1946,11 @@ scope of Iris claims.
   its arguments. A nested Proxenos started that way sees no marker and accepts the call. Nor can
   the guard stop a nested call made through a different delegator that does not check these
   variables.
+- Under `--client antigravity`, the 170-second `wait: true` handoff limit targets the
+  three-minute MCP tool-call cutoff measured on `agy` 1.5.21. Proxenos cannot read or control the
+  client's actual timeout: if a future `agy` release lowers its cutoff below 170 seconds, or if
+  preflight stalls past the client's cutoff before the background handoff runs, `agy` can still
+  drop the tool call without returning a handle.
 - A start without an explicit model or a user-configured default leaves selection to the
   provider's CLI (D8). The CLI may run its own default or refuse to start. A CLI update or
   configuration change can change the default. Replies follow D19. A named model is a request,
