@@ -797,13 +797,16 @@ ignored for identity. The six provider recognisers match case-sensitive shapes a
 | Kimi | Three dot-separated decimal components with optional prerelease and build suffixes |
 | Claude Code | A version triplet with optional prerelease and build suffixes followed by ` (Claude Code)` |
 | GitHub Copilot CLI | `GitHub Copilot CLI ` followed by a digit |
-| Grok | `grok ` followed by a digit, including 1.0.92 and 2.0.5 `[unified]` |
+| Grok | `grok ` followed by a digit (such as 1.0.92), excluding the unmeasured `[unified]` generation |
 
 A match for another provider's distinctive signature takes priority over an ambiguous bare
-version. A CLI without its own recogniser still has to report a version and is refused if
-another provider's signature matches. A missing or mismatched version fails with kind
-`launch`. The failure names the expected CLI and identifies the other product when its
-signature matches, with an excerpt subject to D2 redaction. Delegation does not remember
+version. For `grok` and `cursor-agent`, a `grok <digit>... [unified]` version line is recognised
+as a new, unmeasured generation of the unified Cursor+Grok CLI (issue #106) and refused as
+unsupported until captured, rather than reported as another product. A CLI without its own
+recogniser still has to report a version and is refused if another provider's signature matches.
+A missing, unmeasured-generation, or mismatched version fails with kind `launch`. The failure names
+the expected CLI and identifies the other product when a foreign signature matches (or `#106` for
+the unified CLI generation), with an excerpt subject to D2 redaction. Delegation does not remember
 the failed probe. Doctor reports the same reason as `[fail]`, and `usage` reports
 `reason: "launch"` with that detail before it runs the account command.
 
@@ -1861,7 +1864,7 @@ scope of Iris claims.
   call may end it first and leave the caller without a handle (D17).
 - Diagnostic redaction (D2) is a heuristic all-or-nothing detector over failure messages,
   `reset_at`, diagnostics, `observed.session_save_failure`, failure archives, session-save stderr
-  lines, and `doctor` version-probe text, never a guarantee: unknown token formats and unrecognised
+  lines, and zero-exit version-probe text, never a guarantee: unknown token formats and unrecognised
   sign-in prompts pass through verbatim, conservative triggers (such as `"error code EACCES"` or
   any truncated failed capture) withhold text that may not contain secrets, `reported.content` (of
   turns without `reported.failure`, including `observed.content_file`) is not inspected, and files

@@ -36,7 +36,14 @@ fn copilot_reports_the_captured_overage_and_hides_account_details() {
         }],
         "model_prices":null
     });
-    for _ in 0..2 {
+    for step in 0..2 {
+        if step == 1 {
+            super::stub_version(
+                &fleet,
+                "gh",
+                include_str!("../fixtures/copilot/captured-usage-macos-gh-version.stdout.txt"),
+            );
+        }
         let mut report = usage(&mut server, json!({"providers":["copilot"],"full":true}));
         // The synthetic responses below test freshness independently of the capture date.
         let quota = report["copilot"].as_object_mut().unwrap();

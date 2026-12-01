@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::client::Client;
 use crate::envelope::{Failure, FailureKind};
 use crate::mcp::Activity;
-use crate::providers::{self, Provider, VersionFormat};
+use crate::providers::{self, Provider, VersionFormat, VersionMismatch};
 use crate::supervise::{self, CAPTURE_LIMIT, CaptureMode, Captured, Ending, Finished, Launch};
 
 /// Own limit of a version probe. A caller's deadline may be sooner; the probe stops at the
@@ -465,14 +465,19 @@ fn verify_version(
         };
         let (version, redacted) =
             crate::envelope::probe_version_excerpt(&raw, &stripped, line, 2048, stream.truncated());
-        let Err(product) = providers::identify_version(format, line) else {
+        let Err(mismatch) = providers::identify_version(format, line) else {
             return Ok(version);
         };
         let expected = format.map_or(cli, |format| format.product);
-        let hint = product.map_or_else(
-            || "unrecognised format".to_owned(),
-            |product| format!("another product answered (looks like {product})"),
-        );
+        let hint = match mismatch {
+            VersionMismatch::OtherProduct(product) => {
+                format!("another product answered (looks like {product})")
+            }
+            VersionMismatch::UnmeasuredGeneration => {
+                "a new, unmeasured CLI generation, unsupported until captured, see #106".to_owned()
+            }
+            VersionMismatch::Unrecognised => "unrecognised format".to_owned(),
+        };
         return Err(DiscoveryError::scanned_probe(
             Failure::new(
                 FailureKind::Launch,

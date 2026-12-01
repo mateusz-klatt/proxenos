@@ -1,18 +1,10 @@
 pub(crate) struct VersionFormat {
     pub(crate) product: &'static str,
-    pub(super) signature: Option<VersionSignature>,
-    pub(super) bare_semver: bool,
+    pub(crate) signature: Option<VersionSignature>,
+    pub(crate) bare_semver: bool,
 }
 
 impl VersionFormat {
-    pub(crate) const fn prefixed(product: &'static str, prefixes: &'static [&'static str]) -> Self {
-        Self {
-            product,
-            signature: Some(VersionSignature::Prefixes(prefixes)),
-            bare_semver: false,
-        }
-    }
-
     fn matches_signature(&self, line: &str) -> bool {
         self.signature
             .as_ref()
@@ -20,7 +12,7 @@ impl VersionFormat {
     }
 }
 
-pub(super) enum VersionSignature {
+pub(crate) enum VersionSignature {
     Prefixes(&'static [&'static str]),
     AfterVersion(&'static str),
 }
@@ -39,11 +31,27 @@ impl VersionSignature {
     }
 }
 
+pub(crate) enum VersionMismatch {
+    OtherProduct(&'static str),
+    UnmeasuredGeneration,
+    Unrecognised,
+}
+
+fn is_unified_grok(line: &str) -> bool {
+    line.strip_prefix("grok ").is_some_and(|rest| {
+        rest.starts_with(|c: char| c.is_ascii_digit())
+            && rest.split_whitespace().any(|token| token == "[unified]")
+    })
+}
+
 /// Check distinctive signatures before accepting an ambiguous version.
 pub(crate) fn identify(
     expected: Option<&VersionFormat>,
     line: &str,
-) -> Result<(), Option<&'static str>> {
+) -> Result<(), VersionMismatch> {
+    if expected.is_none_or(|format| format.product == "Grok") && is_unified_grok(line) {
+        return Err(VersionMismatch::UnmeasuredGeneration);
+    }
     if expected.is_some_and(|format| format.matches_signature(line)) {
         return Ok(());
     }
@@ -52,12 +60,12 @@ pub(crate) fn identify(
         .filter_map(|provider| provider.version.as_ref())
         .find(|version| version.matches_signature(line))
     {
-        return Err(Some(other.product));
+        return Err(VersionMismatch::OtherProduct(other.product));
     }
     if expected.is_none_or(|format| format.bare_semver && semver_shape(line)) {
         return Ok(());
     }
-    Err(None)
+    Err(VersionMismatch::Unrecognised)
 }
 
 fn semver_shape(version: &str) -> bool {

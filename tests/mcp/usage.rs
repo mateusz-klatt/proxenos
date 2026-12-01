@@ -28,7 +28,7 @@ fn usage(server: &mut Server, args: Value) -> Value {
     body["providers"].clone()
 }
 
-fn stub_version(fleet: &Fleet, cli: &str, stdout: &str) {
+pub(super) fn stub_version(fleet: &Fleet, cli: &str, stdout: &str) {
     std::fs::write(
         fleet.root.join(format!("{cli}.version")),
         json!({"stdout": stdout}).to_string(),
@@ -336,20 +336,26 @@ fn local_usage_checks_the_version_before_passing_the_slash_command() {
         fleet.script(cli, json!([{"stdout":stdout}]));
         let mut server = fleet.server("codex");
         let args = json!({"providers":[provider]});
-        for (rejected, reason) in [
+        let mut rejected_cases = vec![
             (old, "unmeasured_cli_version"),
             (prerelease, "unmeasured_cli_version"),
             ("unrecognized version", "launch"),
             ("99.1", "launch"),
-        ] {
+        ];
+        if provider == "claude" {
+            rejected_cases.push(("99.1.0", "launch"));
+        }
+        let expected_probes = rejected_cases.len();
+        for (rejected, reason) in rejected_cases {
             stub_version(&fleet, cli, rejected);
             let reports = usage(&mut server, args.clone());
             assert_eq!(reports[provider]["status"], "unavailable");
             assert_eq!(reports[provider]["reason"], reason);
             assert_eq!(reports[provider]["routable"], false);
+            assert_eq!(reports[provider]["detail"].is_string(), reason == "launch");
             fleet.assert_steps_remaining(cli, 1);
         }
-        assert_eq!(fleet.records().len(), 4);
+        assert_eq!(fleet.records().len(), expected_probes);
         assert!(
             fleet
                 .records()
@@ -371,6 +377,10 @@ fn usage_refuses_a_substituted_cli_before_starting_an_account_command() {
     for (provider, cli, version, other) in [
         ("codex", "codex", grok, "Grok"),
         ("antigravity", "agy", "99.1.0 (Claude Code)", "Claude Code"),
+        ("claude", "claude", "agy 99.1.0", "Antigravity"),
+        ("cursor", "cursor-agent", "codex-cli 0.172.0", "Codex"),
+        ("grok", "grok", "codex-cli 0.172.0", "Codex"),
+        ("copilot", "gh", "codex-cli 0.172.0", "Codex"),
     ] {
         let fleet = Fleet::new(&[cli]);
         stub_version(&fleet, cli, version);
@@ -380,7 +390,40 @@ fn usage_refuses_a_substituted_cli_before_starting_an_account_command() {
         assert_eq!(reports[provider]["status"], "unavailable");
         assert_eq!(reports[provider]["reason"], "launch");
         let detail = reports[provider]["detail"].as_str().unwrap();
+        assert!(detail.contains("another product answered"), "{detail}");
         assert!(detail.contains(&format!("looks like {other}")), "{detail}");
+        let records = fleet.records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["args"], json!(["--version"]));
+
+        if provider != "copilot" {
+            let reply = server.call(8, provider, json!({"prompt": "verify the same refusal"}));
+            let delegation: Value = serde_json::from_str(text(&reply)).unwrap();
+            assert_eq!(delegation["failure"]["kind"], "launch", "{delegation}");
+            assert_eq!(delegation["failure"]["message"], detail);
+        }
+        fleet.assert_steps_remaining(cli, 1);
+    }
+}
+
+#[test]
+fn usage_refuses_unified_cursor_grok_cli_and_unrecognised_gh_before_running_commands() {
+    let unified = include_str!("../fixtures/grok/captured-version-macos-2026-12-01.stdout.txt");
+    for (provider, cli) in [("grok", "grok"), ("cursor", "cursor-agent")] {
+        let fleet = Fleet::new(&[cli]);
+        stub_version(&fleet, cli, unified);
+        fleet.script(cli, json!([{"stdout": "unexpected account command"}]));
+        let mut server = fleet.server("kimi");
+        let reports = usage(&mut server, json!({"providers":[provider]}));
+        assert_eq!(reports[provider]["status"], "unavailable");
+        assert_eq!(reports[provider]["reason"], "launch");
+        let detail = reports[provider]["detail"].as_str().unwrap();
+        assert!(
+            detail
+                .contains("a new, unmeasured CLI generation, unsupported until captured, see #106"),
+            "{detail}"
+        );
+        assert!(!detail.contains("another product answered"), "{detail}");
         let records = fleet.records();
         assert_eq!(records.len(), 1, "{records:?}");
         assert_eq!(records[0]["args"], json!(["--version"]));
@@ -391,6 +434,20 @@ fn usage_refuses_a_substituted_cli_before_starting_an_account_command() {
         assert_eq!(delegation["failure"]["message"], detail);
         fleet.assert_steps_remaining(cli, 1);
     }
+
+    let gh_fleet = Fleet::new(&["gh"]);
+    stub_version(&gh_fleet, "gh", "1.2.3");
+    gh_fleet.script("gh", json!([{"stdout": "unexpected gh api"}]));
+    let mut server = gh_fleet.server("kimi");
+    let reports = usage(&mut server, json!({"providers":["copilot"]}));
+    assert_eq!(reports["copilot"]["status"], "unavailable");
+    assert_eq!(reports["copilot"]["reason"], "launch");
+    assert_eq!(reports["copilot"]["routable"], false);
+    let detail = reports["copilot"]["detail"].as_str().unwrap();
+    assert!(detail.contains("unrecognised format"), "{detail}");
+    assert_eq!(gh_fleet.records().len(), 1);
+    assert_eq!(gh_fleet.records()[0]["args"], json!(["--version"]));
+    gh_fleet.assert_steps_remaining("gh", 1);
 }
 
 #[test]

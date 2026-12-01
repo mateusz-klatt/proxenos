@@ -219,7 +219,7 @@ fn replay(root: &Path) -> Result<ExitCode, Box<dyn Error>> {
                 "codex" => "codex-cli 0.172.0",
                 "claude" => "2.1.333 (Claude Code)",
                 "copilot" => "GitHub Copilot CLI 1.0.117.",
-                "grok" => "grok 2.0.5 (d7d7ffad0170, public 1.0.96) [unified]",
+                "grok" => "grok 1.0.92 (b06756fd6256)",
                 "gh" => "gh version 2.98.0",
                 _ => "1.2.3",
             };

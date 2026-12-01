@@ -9,7 +9,9 @@ Behavioural tests use the compiled Proxenos stub to replay captured streams and 
 invoked through the `cursor-agent` shim pointing to Grok's Unified executable
 and exited 0 with empty stderr. Its stdout matches the direct `grok --version`
 capture in `captured-usage-version-macos-2026-11-30.stdout.txt` byte for byte.
-The doctor tests also check the earlier `grok 1.0.92 (b06756fd6256)` format.
+The doctor tests also check the earlier `grok 1.0.92 (b06756fd6256)` format. Proxenos refuses
+the `grok 2.0.5 ... [unified]` generation as an unmeasured unified Cursor+Grok CLI generation,
+unsupported until captured (issue #106).
 [Issue #100](https://github.com/mateusz-klatt/proxenos/issues/100)
 
 ## Subscription usage on macOS

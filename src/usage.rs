@@ -17,13 +17,17 @@ use tokio_util::sync::CancellationToken;
 use crate::discovery::{self, Executable};
 use crate::envelope::{FailureKind, redact_observed_failure};
 use crate::mcp::{Activity, ToolOutcome, ToolSpec};
-use crate::providers::{self, Provider, VersionFormat};
+use crate::providers::{self, Provider, VersionFormat, VersionSignature};
 use crate::supervise::cleanup::DirectoryLease;
 use crate::supervise::{self, CAPTURE_LIMIT, CaptureMode, Ending, Finished, Launch};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const REPORT_LIMIT: usize = 256 << 10;
-const GH_VERSION: VersionFormat = VersionFormat::prefixed("GitHub CLI", &["gh version "]);
+const GH_VERSION: VersionFormat = VersionFormat {
+    product: "GitHub CLI",
+    signature: Some(VersionSignature::Prefixes(&["gh version "])),
+    bare_semver: false,
+};
 type CommandReport = fn(&[u8]) -> Result<Value, &'static str>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]

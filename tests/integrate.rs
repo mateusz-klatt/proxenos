@@ -2488,11 +2488,6 @@ mod with_stubs {
                 "copilot",
                 include_str!("fixtures/copilot/captured-usage-macos-copilot-version.stdout.txt"),
             ),
-            (
-                "grok",
-                "grok",
-                include_str!("fixtures/grok/captured-version-macos-2026-12-01.stdout.txt"),
-            ),
         ];
         for (_, cli, stdout) in captures {
             install_stub(&bin_dir, cli);
@@ -2548,6 +2543,76 @@ mod with_stubs {
                     && line.contains(stdout.trim())
             }),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn doctor_reports_unified_cli_generation_as_unmeasured_not_impostor() {
+        let sb = Sandbox::new();
+        let bin_dir = sb.root.join("stub-bin");
+        let unified = include_str!("fixtures/grok/captured-version-macos-2026-12-01.stdout.txt");
+        for cli in ["grok", "cursor-agent"] {
+            install_stub(&bin_dir, cli);
+            fs::write(
+                sb.root.join(format!("{cli}.version")),
+                json!({"stdout": format!("\x1b[32m{}\x1b[0m\n", unified.trim())}).to_string(),
+            )
+            .unwrap();
+        }
+        install_stub(&bin_dir, "claude");
+        fs::write(
+            sb.root.join("claude.version"),
+            json!({"stdout": "\x1b[32m2.1.332 (Claude Code)\x1b[0m\n"}).to_string(),
+        )
+        .unwrap();
+
+        assert!(sb.run(&["integrate", "claude-code"]).status.success());
+        let out = sb
+            .command(&["doctor", "--json"])
+            .env("PATH", &bin_dir)
+            .env("PROXENOS_STUB_DIR", &sb.root)
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{report}");
+        let claude = find_check(&report, "cli.claude");
+        assert_eq!(claude["status"], "ok", "{claude}");
+        assert_eq!(claude["details"]["version"], "2.1.332 (Claude Code)");
+        for provider in ["grok", "cursor"] {
+            let check = find_check(&report, &format!("cli.{provider}"));
+            assert_eq!(check["status"], "fail", "{check}");
+            let message = check["message"].as_str().unwrap();
+            assert!(
+                message.contains(
+                    "a new, unmeasured CLI generation, unsupported until captured, see #106"
+                ),
+                "{check}"
+            );
+            assert!(message.contains(unified.trim()), "{check}");
+            assert!(!message.contains("another product answered"), "{check}");
+            assert!(!message.contains("looks like"), "{check}");
+        }
+
+        fs::write(
+            sb.root.join("grok.version"),
+            json!({"stdout": "codex-cli 0.172.0\n"}).to_string(),
+        )
+        .unwrap();
+        let foreign_out = sb
+            .command(&["doctor"])
+            .env("PATH", &bin_dir)
+            .env("PROXENOS_STUB_DIR", &sb.root)
+            .output()
+            .unwrap();
+        let foreign_text = String::from_utf8_lossy(&foreign_out.stdout);
+        assert_eq!(foreign_out.status.code(), Some(1), "{foreign_text}");
+        assert!(
+            foreign_text.lines().any(|line| {
+                line.starts_with("[fail] cli.grok:")
+                    && line.contains("another product answered")
+                    && line.contains("looks like Codex")
+            }),
+            "{foreign_text}"
         );
     }
 

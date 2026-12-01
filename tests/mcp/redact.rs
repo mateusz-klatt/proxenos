@@ -1882,7 +1882,41 @@ fn a_version_identity_refusal_withholds_sign_in_material_from_the_entire_stream(
         assert!(!wire.contains(secret), "{refused}");
         assert!(!wire.contains("PROBE-1"), "{refused}");
         assert!(!wire.contains("b06756fd6256"), "{refused}");
+
+        let usage_frame = server.call(9, "usage", json!({"providers": ["codex"]}));
+        let usage_body: Value = serde_json::from_str(text(&usage_frame)).unwrap();
+        assert_eq!(usage_body["providers"]["codex"]["reason"], "launch");
+        let detail = usage_body["providers"]["codex"]["detail"].as_str().unwrap();
+        assert!(detail.contains(WITHHELD_PROBE_VERSION), "{usage_body}");
+        let usage_wire = usage_body.to_string();
+        assert!(!usage_wire.contains(secret), "{usage_body}");
+        assert!(!usage_wire.contains("PROBE-1"), "{usage_body}");
+        assert!(!usage_wire.contains("b06756fd6256"), "{usage_body}");
     }
+
+    let unified_fleet = Fleet::new(&["grok"]);
+    let unified = include_str!("../fixtures/grok/captured-version-macos-2026-12-01.stdout.txt");
+    fs::write(
+        unified_fleet.root.join("grok.version"),
+        json!({"stdout": format!("{}\nVisit https://probe.example.invalid/oauth?code=PROBE-1\n", unified.trim())}).to_string(),
+    )
+    .unwrap();
+    let mut unified_server = unified_fleet.server("claude");
+    let refused = call(&mut unified_server, "grok", json!({"prompt": "probe"}));
+    assert_observed_failure(&refused, "launch", WITHHELD_PROBE_VERSION);
+    assert!(
+        refused["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("#106"),
+        "{refused}"
+    );
+    assert_eq!(refused["observed"]["redacted"], true, "{refused}");
+    assert_eq!(refused["reported"]["diagnostic"], WITHHELD_DIAGNOSTIC);
+    let wire = refused.to_string();
+    assert!(!wire.contains("probe.example.invalid"), "{refused}");
+    assert!(!wire.contains("PROBE-1"), "{refused}");
+    assert!(!wire.contains("d7d7ffad0170"), "{refused}");
 }
 
 #[test]
@@ -1904,17 +1938,22 @@ fn identity_refusal_preserves_the_excerpt_of_an_already_scanned_build_id() {
     )
     .unwrap();
 
-    let refused = call(
-        &mut fleet.server("claude"),
-        "codex",
-        json!({"prompt": "probe cut id"}),
-    );
+    let mut server = fleet.server("claude");
+    let refused = call(&mut server, "codex", json!({"prompt": "probe cut id"}));
     assert_observed_failure(&refused, "launch", excerpt);
     assert_eq!(refused["observed"]["redacted"], false, "{refused}");
     assert_eq!(refused["reported"]["diagnostic"], excerpt);
     assert_eq!(
         refused["failure"]["message"],
         refused["observed"]["failure"]["message"]
+    );
+
+    let usage_frame = server.call(10, "usage", json!({"providers": ["codex"]}));
+    let usage_body: Value = serde_json::from_str(text(&usage_frame)).unwrap();
+    assert_eq!(usage_body["providers"]["codex"]["reason"], "launch");
+    assert_eq!(
+        usage_body["providers"]["codex"]["detail"],
+        refused["failure"]["message"]
     );
 }
 
