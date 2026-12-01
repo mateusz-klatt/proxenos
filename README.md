@@ -222,6 +222,25 @@ Run the registration command for the client you use, then start a new client ses
 a local plugin through Claude Code's `settings.json`, backing up existing settings files before the
 first registration edit; `--remove` removes only entries Proxenos still owns.
 
+For Antigravity CLI (`agy`):
+
+- `proxenos integrate antigravity` edits `~/.gemini/config/mcp_config.json` (`%USERPROFILE%\.gemini\config\mcp_config.json`
+  on Windows, inferred from `USERPROFILE`; not measured on Windows) and does not read or migrate
+  the legacy `~/.gemini/antigravity/mcp_config.json` path.
+- `mcp_config.json` and `settings.json` must use strict, value-lossless JSON: JSONC comments,
+  trailing commas, UTF-8 BOMs, duplicate keys, and numbers that do not round-trip are refused with
+  a strict-JSON hint before modifying anything.
+- For headless `agy -p`, `proxenos integrate antigravity` also adds `"mcp(proxenos/*)"` to
+  `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` (inferred
+  `%USERPROFILE%\.gemini\antigravity-cli\settings.json` on Windows), backing up an existing file
+  first and tracking ownership so `--remove` removes only what Proxenos added. Measured on macOS
+  `agy` 1.5.21, running headless `agy -p` without it reports `"auto-denied … headless mode cannot
+  prompt"` with empty output, exit code 0, and status `SUCCESS`; `proxenos doctor` reports a
+  read-only warning (`antigravity.permissions`) when the rule is missing or unreadable (note that
+  a matching `permissions.deny` rule can still block MCP tools).
+- Antigravity enforces a 3-minute MCP tool-call cutoff; pass `wait: false` and poll with `await`
+  for longer delegations ([#123](https://github.com/mateusz-klatt/proxenos/issues/123)).
+
 To check the setup without spending a model turn, run `proxenos doctor` (or `proxenos doctor
 --json`). It checks the registration, probes provider CLI versions and launches the registered
 Proxenos command for an MCP handshake (`initialize` and `tools/list`). In JSON output, look for

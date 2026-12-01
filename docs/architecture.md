@@ -1220,12 +1220,13 @@ still matches the bytes written when the backup was taken. Otherwise it removes 
 pointwise. An interrupted write is recoverable using the pending manifest.
 
 Antigravity CLI registration uses `proxenos integrate antigravity [--remove]`. Measured on `agy`
-1.5.21 (2026-12-01), `agy mcp` persists global stdio server entries in
-`<HOME>/.gemini/config/mcp_config.json` (`%USERPROFILE%\.gemini\config\mcp_config.json` on
-Windows, migrated from legacy `~/.gemini/antigravity/mcp_config.json`;
-`~/.gemini/antigravity-cli/mcp/<server>/` caches per-session tool schemas when a session
-connects). `HOME=/nonexistent-... agy mcp list` confirmed that `agy mcp` reads the home
-directory directly and ignores `ANTIGRAVITY_GEMINI_DIR`.
+1.5.21 on macOS (2026-12-01), `agy mcp` persists global stdio server entries in
+`<HOME>/.gemini/config/mcp_config.json` (inferred `%USERPROFILE%\.gemini\config\mcp_config.json`
+on Windows from `USERPROFILE`; not measured with `agy` on Windows). Legacy
+`~/.gemini/antigravity/mcp_config.json` is not read or migrated by Proxenos.
+`~/.gemini/antigravity-cli/mcp/<server>/` caches per-session tool schemas when a session connects.
+`HOME=/nonexistent-... agy mcp list` confirmed that `agy mcp` reads the home directory directly and
+ignores `ANTIGRAVITY_GEMINI_DIR`.
 
 Proxenos edits `mcpServers.proxenos` directly in `mcp_config.json` rather than shelling out to
 `agy mcp add/remove/list` because the CLI route cannot satisfy D10's ownership and backup rules:
@@ -1242,18 +1243,39 @@ Proxenos edits `mcpServers.proxenos` directly in `mcp_config.json` rather than s
 - Direct file management keeps the same atomic write, symlink-target preservation, file mode
   preservation, pending manifest recovery, and `PATH`-independence as `claude-code` and `codex`.
 
-Proxenos writes `mcpServers.proxenos` with `command` set to the invoked absolute binary path and
-`args` set to `["mcp", "--client", "antigravity"]`, records ownership under `clients.antigravity`,
-saves any pre-existing `mcp_config.json` verbatim to
+Proxenos resolves `<HOME>/.gemini/config` through existing directory links (matching Codex's
+default-directory binding) and refuses retargeted or dangling parent directory links on rerun,
+`--remove`, and `doctor`. It requires strict, lossless JSON in `mcp_config.json` (refusing JSONC
+comments, trailing commas, UTF-8 BOMs, duplicate keys, and numbers that do not round-trip
+losslessly before writing anything), writes `mcpServers.proxenos` with `command` set to the
+invoked absolute binary path and `args` set to `["mcp", "--client", "antigravity"]`, records
+ownership under `clients.antigravity`, saves any pre-existing `mcp_config.json` verbatim to
 `<state_dir>/integrate/backups/antigravity-mcp-config.json`, preserves unrelated keys and key
 order, and restores the backup verbatim on `--remove` while the file matches the bytes Proxenos
-wrote when taking the backup (editing semantically otherwise).
+wrote when taking the backup (editing semantically otherwise). Immediately before replacing or
+unlinking `mcp_config.json`, Proxenos re-reads the file and aborts without modifying it if its
+target or bytes changed since inspection (rolling back any pending manifest or new backup created
+by that install call).
+
+Proxenos does not edit `~/.gemini/antigravity-cli/settings.json` (inferred
+`%USERPROFILE%\.gemini\antigravity-cli\settings.json` on Windows; not measured with `agy` on
+Windows). For headless `agy -p`, a user must manually add `"mcp(proxenos/*)"` to
+`permissions.allow` in that file. Measured on macOS `agy` 1.5.21 (2026-12-01), headless `agy -p`
+without that allow rule reports `"auto-denied … headless mode cannot prompt"` with empty output,
+exit code 0, and status `SUCCESS` (a silent false success). When Antigravity is integrated,
+`integrate antigravity` prints a hint and `doctor` performs a read-only `antigravity.permissions`
+check that warns (never failing the run and never printing the settings file's contents) when that
+file is missing, unreadable, malformed JSON, or lacks an allow rule matching `mcp(proxenos/*)`.
+Antigravity enforces a 3-minute (180 s) MCP tool-call cutoff; callers running longer delegations
+from `agy` should pass `wait: false` and poll with `await` (issue #123).
 
 Doctor reports registration and handshake checks for each recorded supported client
 (`claude-code`, `codex`, `antigravity`). It checks state permissions, the catalogue overlay, and
-provider CLIs once. Without any recorded `codex` or `antigravity` client, it still checks the
-legacy Claude Code registration. Managed Codex and Antigravity registrations must match their
-ownership records before doctor launches the handshake.
+provider CLIs once (probing `agy --version` separately under `cli.antigravity`). Without any
+recorded `codex` or `antigravity` client, it still checks the legacy Claude Code registration.
+Managed Codex and Antigravity registrations must match their ownership records before doctor
+launches the configured MCP server binary directly for the handshake (`antigravity.handshake` runs
+`proxenos mcp --client antigravity` directly rather than starting `agy`).
 
 What this cannot do:
 
@@ -1283,18 +1305,27 @@ What this cannot do:
   It cannot establish the effective registration after trusted project configuration, command
   line overrides, or managed policy are applied.
 - For Antigravity, an already-open `agy` session does not reload `mcp_config.json` when
-  `integrate` or `--remove` runs. `proxenos integrate antigravity` requires standard JSON in
-  `mcp_config.json`: although `agy` 1.5.21 accepts JSONC comments (`//`, `/* */`), trailing commas,
-  and a UTF-8 BOM, Proxenos refuses non-JSON files cleanly rather than stripping comments or
-  formatting. Running `agy mcp disable proxenos` or `agy mcp enable proxenos` adds a `"disabled"`
-  field to `mcpServers.proxenos`, which Proxenos treats as a post-integrate edit and refuses to
-  overwrite, remove, or launch in `doctor`. `doctor` inspects only the global
-  `<HOME>/.gemini/config/mcp_config.json`; it does not start `agy` and cannot detect conflicts with
-  plugin or workspace MCP configurations or verify whether `agy` forwards depth markers (`PROXENOS_DEPTH`,
+  `integrate` or `--remove` runs, and Proxenos neither reads nor migrates legacy
+  `~/.gemini/antigravity/mcp_config.json`. `proxenos integrate antigravity` and `--remove` require
+  strict, lossless JSON in `mcp_config.json`: although `agy` 1.5.21 accepts JSONC comments
+  (`//`, `/* */`), trailing commas, and a UTF-8 BOM, Proxenos refuses non-strict JSON, duplicate
+  keys, and non-round-tripping numbers cleanly with a strict-JSON error hint rather than stripping
+  comments or losing data. An otherwise exact owned `mcpServers.proxenos` entry with `"disabled":
+  false` or without `"disabled"` (`agy mcp enable proxenos`) is treated as owned; an otherwise exact
+  owned entry with `"disabled": true` (`agy mcp disable proxenos`) is refused by `integrate` and
+  reported by `doctor` as a distinct disabled registration failure, while `integrate antigravity
+  --remove` still removes it. `doctor` inspects only the global
+  `<HOME>/.gemini/config/mcp_config.json` and read-only `~/.gemini/antigravity-cli/settings.json`;
+  it starts Proxenos directly for the handshake while separately probing `agy --version`, so it
+  does not start `agy` itself and cannot detect conflicts with plugin or workspace MCP
+  configurations or verify whether `agy` forwards depth markers (`PROXENOS_DEPTH`,
   `CLAUDE_DELEGATOR_*_DEPTH`) to stdio servers.
-- An external edit to `config.toml` or `mcp_config.json` can race the read and atomic replacement.
-  The integration lock coordinates Proxenos processes sharing a state directory while its path and
-  permissions are stable.
+- External writers (`agy`, Codex, or manual editors) do not honour Proxenos's integration lock.
+  For Antigravity, re-reading `mcp_config.json` immediately before replacing or unlinking closes the
+  window across inspection and serialization, but a residual race remains between that final
+  re-read and the atomic `rename` or `unlink`. For `config.toml` and `settings.json`, an external
+  edit can race the read and atomic replacement. The integration lock coordinates Proxenos processes
+  sharing a state directory while its path and permissions are stable.
 - An entry edited by hand after `integrate` is reported and left untouched by
   both `integrate` and `--remove`, never forced or overwritten.
 - On Windows, Unix mode bits do not apply; `<state_dir>` relies on the user profile's `%LOCALAPPDATA%`
