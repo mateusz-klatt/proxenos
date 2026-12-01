@@ -368,8 +368,14 @@ reading `status` at discovery time separately from `smaps_rollup` during the tre
 historical data leave their relative contributions unknown (approximate `VmRSS` lag is most likely
 the main factor since the inversion persisted after 60 s idle, though changes between reads could
 also contribute). #115 fixes both by reading `Rss` alongside `Private_Clean` and `Private_Dirty`
-from the same `smaps_rollup` read and flagging any remaining excess without clamping; this build
-has not yet been re-measured on WSL2.
+from the same `smaps_rollup` read and flagging any remaining excess without clamping.
+
+A re-run on 2026-12-01 on the same WSL2 host used the #115 sampler: 21 runs, 3 of them after
+the idle period. At p50, v0.1.1 measured 5.12 MiB private and 5.13 MiB RSS (idle 5.09 and
+5.10 MiB). v0.1.2 measured 1.29 MiB private and 5.42 MiB RSS (idle 1.20 and 5.33 MiB). Neither
+version raised `private_exceeded_rss`. With RSS read from the same `smaps_rollup` as private
+memory, private memory no longer exceeds RSS. That points to the separate `status` `VmRSS` read
+as the source of the inversion. The table above stays as measured by the `1ab47a1` run.
 
 At warm p50 the Antigravity bridge took 554.1 ms to answer `initialize` (p95 573.5 ms, cold
 627.7 ms). The Codex bridge on the same Node took 35.6 ms (p95 37.7 ms, cold 79.4 ms). This run
