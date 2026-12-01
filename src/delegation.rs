@@ -329,6 +329,9 @@ impl Registry {
             if let Some((id, notes)) = recovery
                 && finished.spawned
                 && (matches!(finished.ending, Ending::TimedOut | Ending::Cancelled)
+                    || attempt.error.as_ref().is_some_and(|error| {
+                        matches!(error.kind, FailureKind::Timeout | FailureKind::Cancellation)
+                    })
                     || finished.signal.is_some()
                     || is_memory_limit(finished))
             {
@@ -841,6 +844,8 @@ async fn launch(
         && !is_memory_limit(&done)
         && matches!(done.ending, Ending::Exited)
     {
+        #[cfg(feature = "test-tools")]
+        let deadline = done.test_deadline;
         read_output(output, deadline, cancel, activity).await
     } else {
         Ok((Vec::new(), 0))

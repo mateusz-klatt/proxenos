@@ -71,6 +71,11 @@ remembered, so later calls run it again until one succeeds. A call's deadline an
 are checked after native spawn returns, so if the operating system does not return from spawn
 the call can stay pending past its deadline. Main has the same behaviour. Tracked in #76.
 
+When no stop reason has been recorded, supervision attributes a probe error to the effective
+launch deadline if `Instant::now() >= launch.deadline` when it observes the error. A pipe or reap
+error observed after a normal probe exit uses the deadline's classification if cleanup has
+crossed that deadline. An error observed just before the deadline is a `launch` failure.
+
 Why: one registration for each client instead of seven or eight, and nothing to repair when a CLI
 is installed or removed. A crash now takes every provider's tools with it for that session, which
 the per-provider processes of claude-delegator avoided; a panic in one call is therefore caught
@@ -735,6 +740,17 @@ the temporary input and its reservation directory behind.
 On Windows a CLI that opens `CONIN$` directly can wait on the hidden console until its deadline.
 If Proxenos dies between creating the suspended process and assigning it to the job, the process
 can remain suspended before it runs any CLI code. Stopping a child does not undo what it wrote.
+
+When no stop reason has been recorded, supervision decides deadline attribution using
+`Instant::now() >= launch.deadline` when it observes the error. A pipe or reap error can be
+observed after a normal exit and after cleanup has crossed the deadline. The turn then reports
+`timeout`. The same error observed before the deadline is `unknown` for a turn or `launch` for a
+version probe. A version probe whose own cap controls uses the classification in D1.
+
+After a normal exit, delegation checks the call deadline again when reading the provider output
+file. The turn can still report `timeout` if its exit won the same supervisor poll as the deadline.
+When that output read times out or is cancelled, Grok keeps the dispatched session UUID and the
+interrupted-session notes described in D5.
 
 ### D7. A CLI is found by reading `PATH`, and a batch file is never run
 

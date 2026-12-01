@@ -26,6 +26,17 @@ use crate::supervise::{self, Ending, Launch};
 /// earlier of the two. The result is cached only when the probe succeeds.
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
 
+fn probe_limit() -> Duration {
+    #[cfg(feature = "test-tools")]
+    if let Some(ms) = env::var("PROXENOS_TEST_PROBE_LIMIT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    PROBE_LIMIT
+}
+
 #[cfg(windows)]
 mod windows;
 
@@ -328,7 +339,7 @@ async fn probe(
 ) -> Result<String, DiscoveryError> {
     let mut args = exe.prefix.clone();
     args.push("--version".into());
-    let limit = Instant::now() + PROBE_LIMIT;
+    let limit = Instant::now() + probe_limit();
     let launch = Launch {
         program: exe.program.clone(),
         args,
