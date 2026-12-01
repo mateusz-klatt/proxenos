@@ -235,6 +235,46 @@ fn version_probe_strips_colour_and_retries_after_a_foreign_version() {
 }
 
 #[test]
+fn version_probe_preserves_incomplete_csi_sequences() {
+    let fleet = Fleet::new(&["codex"]);
+    fleet.script(
+        "codex",
+        json!([{"stdout": include_str!("../fixtures/codex/finished.jsonl")}]),
+    );
+
+    let mut server = fleet.server("claude");
+    for (stdout, expected_line) in [
+        ("\x1b[3\ncodex-cli 0.172.0\n", "\x1b[3"),
+        ("Other Product \x1b[1", "Other Product \x1b[1"),
+    ] {
+        version(&fleet, "codex", json!({"stdout": stdout}));
+        let rejected = call(&mut server, "codex", json!({"prompt": "incomplete csi"}));
+        assert_observed_failure(
+            &rejected,
+            "launch",
+            &format!("unrecognised format: {expected_line:?}"),
+        );
+        assert_eq!(rejected["reported"]["diagnostic"], expected_line);
+        fleet.assert_steps_remaining("codex", 1);
+    }
+
+    version(
+        &fleet,
+        "codex",
+        json!({"stdout": "codex-cli 0.172.0 \x1b[1"}),
+    );
+    let accepted = call(
+        &mut server,
+        "codex",
+        json!({"prompt": "trailing incomplete csi"}),
+    );
+    assert_eq!(accepted["observed"]["state"], "finished", "{accepted}");
+    assert_eq!(accepted["reported"]["content"], "The two paragraphs agree.");
+    assert_eq!(version_probes(&fleet), 3);
+    fleet.assert_steps_remaining("codex", 0);
+}
+
+#[test]
 fn unified_grok_cli_reports_unmeasured_generation_and_recovers() {
     let fleet = Fleet::new(&["grok"]);
     let unified =
