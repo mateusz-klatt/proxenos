@@ -17,9 +17,17 @@ use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use uuid::Uuid;
 
+#[cfg(any(target_os = "linux", windows, test))]
+#[path = "compare_init/tree.rs"]
+mod tree;
+
 #[cfg(any(target_os = "linux", windows))]
 #[path = "compare_init/footprint.rs"]
 mod footprint;
+
+#[cfg(all(not(target_os = "linux"), test))]
+#[path = "compare_init/linux.rs"]
+mod linux_tests;
 
 const REVISION: &str = "2024-11-05";
 const LIMIT: Duration = Duration::from_secs(10);

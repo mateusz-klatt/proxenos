@@ -143,8 +143,21 @@ mod supported {
 
     fn assert_tree(tree: &Value, processes: usize) {
         assert_eq!(tree["processes"], processes);
-        assert!(tree["private_bytes"].as_u64().unwrap() > 0);
-        assert!(tree["rss_bytes"].as_u64().unwrap() > 0);
+        let private_bytes = tree["private_bytes"].as_u64().unwrap();
+        let rss_bytes = tree["rss_bytes"].as_u64().unwrap();
+        assert!(private_bytes > 0);
+        assert!(rss_bytes > 0);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                private_bytes <= rss_bytes,
+                "expected Linux private_bytes <= rss_bytes, got {private_bytes} > {rss_bytes}: {tree}"
+            );
+            assert!(
+                tree.get("private_exceeded_rss").is_none(),
+                "unexpected private_exceeded_rss flag: {tree}"
+            );
+        }
     }
 
     fn assert_transcripts(fixture: &Fixture, script: &Path, args: &[&str]) {
@@ -238,7 +251,7 @@ mod supported {
         assert_eq!(report["idle_sample_interval_seconds"], 1);
         let counters = report["memory_counters"].as_str().unwrap();
         #[cfg(target_os = "linux")]
-        for counter in ["VmRSS", "Private_Clean", "Private_Dirty"] {
+        for counter in ["Rss", "Private_Clean", "Private_Dirty"] {
             assert!(counters.contains(counter), "{counters}");
         }
         #[cfg(windows)]
@@ -273,6 +286,8 @@ mod supported {
                 assert_rank(warm, &target["warm_p50"], 10, pointer);
                 assert_rank(warm, &target["warm_p95"], 19, pointer);
             }
+            assert_tree(&target["warm_p50"]["tree"], processes);
+            assert_tree(&target["warm_p95"]["tree"], processes);
             let idle = target["idle_samples"].as_array().unwrap();
             assert_eq!(idle.len(), 3);
             for sample in idle {
@@ -281,6 +296,7 @@ mod supported {
             for pointer in ["/processes", "/private_bytes", "/rss_bytes"] {
                 assert_rank(idle, &target["idle_p50"], 2, pointer);
             }
+            assert_tree(&target["idle_p50"], processes);
         }
         assert_transcripts(&fixture, &tree, &args);
         assert_transcripts(&fixture, &single, &[]);

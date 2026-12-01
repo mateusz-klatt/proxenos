@@ -16,6 +16,8 @@ use super::{
     server_identity, write_report,
 };
 
+use crate::tree::{TreeSample, ranked, ranked_tree};
+
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 mod platform;
@@ -24,13 +26,6 @@ const USAGE: &str = "usage: compare_init footprint [--idle-seconds N] --target L
 const TOOLS_LIST: &str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
 const WARM_RUNS: usize = 20;
 const IDLE_INTERVAL: Duration = Duration::from_secs(1);
-
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-struct TreeSample {
-    processes: usize,
-    private_bytes: u64,
-    rss_bytes: u64,
-}
 
 struct Target {
     label: String,
@@ -294,27 +289,13 @@ async fn measure(
     result
 }
 
-fn ranked<T: PartialOrd>(values: impl Iterator<Item = T>, index: usize) -> T {
-    let mut values: Vec<_> = values.collect();
-    values.sort_unstable_by(|a, b| a.partial_cmp(b).expect("measurements are finite"));
-    values.swap_remove(index)
-}
-
-fn ranked_tree(samples: &[TreeSample], index: usize) -> TreeSample {
-    TreeSample {
-        processes: ranked(samples.iter().map(|sample| sample.processes), index),
-        private_bytes: ranked(samples.iter().map(|sample| sample.private_bytes), index),
-        rss_bytes: ranked(samples.iter().map(|sample| sample.rss_bytes), index),
-    }
-}
-
 fn summary(warm: &[Observation], index: usize) -> Value {
     let trees: Vec<_> = warm.iter().map(|sample| sample.tree).collect();
     json!({
         "initialize_ms": ranked(warm.iter().map(|sample| sample.initialize_ms), index),
         "tools_list_ms": ranked(warm.iter().map(|sample| sample.tools_list_ms), index),
         "tool_count": ranked(warm.iter().map(|sample| sample.tool_count), index),
-        "tree": ranked_tree(&trees, index),
+        "tree": ranked_tree(&trees, index, platform::PRIVATE_WITHIN_RSS),
     })
 }
 
@@ -342,7 +323,7 @@ async fn measure_target(target: Target, request: &str, idle: Duration) -> Result
         "label": target.label, "command": target.command,
         "executable": target.executable, "files": target.files,
         "cold": cold, "warm": warm, "warm_p50": summary(&warm, p50), "warm_p95": summary(&warm, p95),
-        "idle_samples": idle_samples, "idle_p50": ranked_tree(&idle_samples, 1),
+        "idle_samples": idle_samples, "idle_p50": ranked_tree(&idle_samples, 1, platform::PRIVATE_WITHIN_RSS),
     }))
 }
 

@@ -18,9 +18,10 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject,
 };
 
-use super::TreeSample;
+use crate::tree::{ProcessMemory, TreeAccumulator, TreeSample};
 
 pub(super) const COUNTERS: &str = "PROCESS_MEMORY_COUNTERS_EX.PrivateUsage (private committed bytes) and WorkingSetSize (working set), in bytes";
+pub(super) const PRIVATE_WITHIN_RSS: bool = false;
 
 pub(super) fn sample(root: u32) -> io::Result<TreeSample> {
     sum_tree(root, process_snapshot()?, sample_process)
@@ -87,21 +88,22 @@ fn sum_tree(
         ));
     }
 
-    let mut tree = TreeSample::default();
+    let mut tree = TreeAccumulator::new(PRIVATE_WITHIN_RSS);
     let mut pending = vec![(root, 0)];
     while let Some((pid, parent_created)) = pending.pop() {
         let process = read(pid, parent_created, pid == root)
             .map_err(|error| io::Error::new(error.kind(), format!("PID {pid}: {error}")))?;
         if let Some(process) = process {
-            tree.processes += 1;
-            tree.private_bytes += process.private_bytes;
-            tree.rss_bytes += process.rss_bytes;
+            tree.add(ProcessMemory {
+                private_bytes: process.private_bytes,
+                rss_bytes: process.rss_bytes,
+            });
             if let Some(children) = children.remove(&pid) {
                 pending.extend(children.into_iter().map(|child| (child, process.created)));
             }
         }
     }
-    Ok(tree)
+    Ok(tree.finish())
 }
 
 fn open_process(pid: u32) -> io::Result<OwnedHandle> {
