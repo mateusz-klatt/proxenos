@@ -173,7 +173,7 @@ pub(super) async fn snapshot(
     {
         return None;
     }
-    let ignore_case_query = launch(
+    let query = launch(
         root,
         &[
             "--no-pager",
@@ -188,10 +188,8 @@ pub(super) async fn snapshot(
             "core.ignoreCase",
         ],
     );
-    let ignore_case_run = supervise::run(ignore_case_query, cancel, activity.clone())
-        .await
-        .ok()?;
-    let ignore_case = output(&ignore_case_run, &[0])?
+    let ignore_case = supervise::run(query, cancel, activity.clone()).await.ok()?;
+    let ignore_case = output(&ignore_case, &[0])?
         .strip_suffix('\n')
         .filter(|value| matches!(*value, "true" | "false"))?;
     // git status can invoke arbitrary clean filters from repository config. Give it the real
