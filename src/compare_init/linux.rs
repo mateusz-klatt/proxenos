@@ -5,11 +5,9 @@ use std::path::Path;
 
 use crate::tree::{ProcessMemory, TreeAccumulator, TreeSample};
 
-#[cfg(target_os = "linux")]
 pub(super) const COUNTERS: &str = "Linux /proc: PPid tree (status), Rss and Private_Clean + Private_Dirty (smaps_rollup), in bytes";
 pub(super) const PRIVATE_WITHIN_RSS: bool = true;
 
-#[cfg(target_os = "linux")]
 pub(super) fn sample(root: u32) -> io::Result<TreeSample> {
     sample_in(Path::new("/proc"), root)
 }
@@ -55,7 +53,7 @@ fn sum_tree(
             continue;
         }
         if let Some(memory) = read_memory(procfs, process.pid, process.pid == root_pid)? {
-            total.add(memory);
+            total.add(memory)?;
         }
     }
     Ok(total.finish())
@@ -131,11 +129,7 @@ fn children_by_parent(procfs: &Path, root: u32) -> io::Result<HashMap<u32, Vec<P
 
 fn disappeared(error: &io::Error) -> bool {
     // procfs can return ESRCH if the file opened but the task exited before the read.
-    #[cfg(unix)]
-    if error.raw_os_error() == Some(libc::ESRCH) {
-        return true;
-    }
-    error.kind() == io::ErrorKind::NotFound
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
 }
 
 fn read_status(path: &Path) -> io::Result<String> {
@@ -372,11 +366,21 @@ mod tests {
         assert!(error.to_string().contains("PPid:"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn proc_status_lookup_distinguishes_exit_from_permission_failure() {
         assert!(disappeared(&io::Error::from_raw_os_error(libc::ESRCH)));
         assert!(!disappeared(&io::Error::from_raw_os_error(libc::EACCES)));
+    }
+
+    #[test]
+    fn fails_when_tree_sum_overflows_u64() {
+        let procfs = Procfs::new();
+        let half = "Rss: 9007199254740992 kB\nPrivate_Clean: 1 kB\nPrivate_Dirty: 0 kB\n";
+        procfs.process(10, "State: R (running)\nPPid: 1\nVmRSS: 1 kB\n", half);
+        procfs.process(20, "State: S (sleeping)\nPPid: 10\nVmRSS: 1 kB\n", half);
+        let error = sample_in(&procfs.0, 10).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("rss_bytes"), "{error}");
     }
 
     #[test]
@@ -407,7 +411,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn reads_current_process_counters_from_proc() {
         for counter in ["Rss", "Private_Clean", "Private_Dirty"] {

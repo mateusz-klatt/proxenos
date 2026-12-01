@@ -97,7 +97,7 @@ fn sum_tree(
             tree.add(ProcessMemory {
                 private_bytes: process.private_bytes,
                 rss_bytes: process.rss_bytes,
-            });
+            })?;
             if let Some(children) = children.remove(&pid) {
                 pending.extend(children.into_iter().map(|child| (child, process.created)));
             }
@@ -249,6 +249,17 @@ mod tests {
         assert_eq!(tree.processes, 3);
         assert_eq!(tree.private_bytes, 6 * 1024);
         assert_eq!(tree.rss_bytes, 6 * 2048);
+
+        let overflow = sum_tree(1, vec![(1, 0), (2, 1)], |pid, _, _| {
+            Ok(Some(ProcessSample {
+                created: u64::from(pid),
+                private_bytes: 1 << 63,
+                rss_bytes: 1,
+            }))
+        })
+        .unwrap_err();
+        assert_eq!(overflow.kind(), io::ErrorKind::InvalidData);
+        assert!(overflow.to_string().contains("private_bytes"), "{overflow}");
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use std::io;
+
 use serde::Serialize;
 
 /// Resident and private memory sample for one process in a measured tree.
@@ -32,16 +34,34 @@ impl TreeAccumulator {
         }
     }
 
-    /// Adds one live process sample and checks the per-process invariant without clamping.
-    pub(super) fn add(&mut self, memory: ProcessMemory) {
-        self.sample.processes += 1;
-        self.sample.private_bytes = self
+    /// Adds one live process sample, failing on counter overflow and recording per-process excess.
+    pub(super) fn add(&mut self, memory: ProcessMemory) -> io::Result<()> {
+        let private_bytes = self
             .sample
             .private_bytes
-            .saturating_add(memory.private_bytes);
-        self.sample.rss_bytes = self.sample.rss_bytes.saturating_add(memory.rss_bytes);
+            .checked_add(memory.private_bytes)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "process tree private_bytes total overflowed u64",
+                )
+            })?;
+        let rss_bytes = self
+            .sample
+            .rss_bytes
+            .checked_add(memory.rss_bytes)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "process tree rss_bytes total overflowed u64",
+                )
+            })?;
+        self.sample.processes += 1;
+        self.sample.private_bytes = private_bytes;
+        self.sample.rss_bytes = rss_bytes;
         self.sample.private_exceeded_rss |=
             self.private_within_rss && memory.private_bytes > memory.rss_bytes;
+        Ok(())
     }
 
     /// Returns the accumulated totals and records whether the sum exceeded RSS.
@@ -88,11 +108,13 @@ mod tests {
         tree.add(ProcessMemory {
             private_bytes: 3 * 1024,
             rss_bytes: 8 * 1024,
-        });
+        })
+        .unwrap();
         tree.add(ProcessMemory {
             private_bytes: 5 * 1024,
             rss_bytes: 5 * 1024,
-        });
+        })
+        .unwrap();
         let sample = tree.finish();
         assert_eq!(sample.processes, 2);
         assert_eq!(sample.private_bytes, 8 * 1024);
@@ -108,14 +130,18 @@ mod tests {
     fn flags_per_process_and_sum_violations_honestly_without_clamping() {
         // Per-process violation masked at the sum level by another process's shared pages.
         let mut masked = TreeAccumulator::new(true);
-        masked.add(ProcessMemory {
-            private_bytes: 6 * 1024,
-            rss_bytes: 4 * 1024,
-        });
-        masked.add(ProcessMemory {
-            private_bytes: 2 * 1024,
-            rss_bytes: 12 * 1024,
-        });
+        masked
+            .add(ProcessMemory {
+                private_bytes: 6 * 1024,
+                rss_bytes: 4 * 1024,
+            })
+            .unwrap();
+        masked
+            .add(ProcessMemory {
+                private_bytes: 2 * 1024,
+                rss_bytes: 12 * 1024,
+            })
+            .unwrap();
         let masked = masked.finish();
         assert_eq!(masked.processes, 2);
         assert_eq!(masked.private_bytes, 8 * 1024);
@@ -124,10 +150,12 @@ mod tests {
 
         // Sum-level violation when private exceeds RSS across the tree.
         let mut exceeded = TreeAccumulator::new(true);
-        exceeded.add(ProcessMemory {
-            private_bytes: 7 * 1024,
-            rss_bytes: 5 * 1024,
-        });
+        exceeded
+            .add(ProcessMemory {
+                private_bytes: 7 * 1024,
+                rss_bytes: 5 * 1024,
+            })
+            .unwrap();
         let exceeded = exceeded.finish();
         assert_eq!(exceeded.private_bytes, 7 * 1024);
         assert_eq!(exceeded.rss_bytes, 5 * 1024);
@@ -139,10 +167,12 @@ mod tests {
 
         // When private is committed memory (Windows), private > working set is not a violation.
         let mut committed = TreeAccumulator::new(false);
-        committed.add(ProcessMemory {
-            private_bytes: 9 * 1024,
-            rss_bytes: 4 * 1024,
-        });
+        committed
+            .add(ProcessMemory {
+                private_bytes: 9 * 1024,
+                rss_bytes: 4 * 1024,
+            })
+            .unwrap();
         let committed = committed.finish();
         assert_eq!(committed.private_bytes, 9 * 1024);
         assert_eq!(committed.rss_bytes, 4 * 1024);
@@ -150,7 +180,44 @@ mod tests {
     }
 
     #[test]
+    fn fails_on_counter_overflow_with_counter_specific_diagnostic() {
+        let mut rss_overflow = TreeAccumulator::new(true);
+        rss_overflow
+            .add(ProcessMemory {
+                private_bytes: 1,
+                rss_bytes: 1 << 63,
+            })
+            .unwrap();
+        let error = rss_overflow
+            .add(ProcessMemory {
+                private_bytes: 1,
+                rss_bytes: 1 << 63,
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("rss_bytes"), "{error}");
+
+        let mut private_overflow = TreeAccumulator::new(false);
+        private_overflow
+            .add(ProcessMemory {
+                private_bytes: 1 << 63,
+                rss_bytes: 1,
+            })
+            .unwrap();
+        let error = private_overflow
+            .add(ProcessMemory {
+                private_bytes: 1 << 63,
+                rss_bytes: 1,
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("private_bytes"), "{error}");
+    }
+
+    #[test]
     fn ranked_tree_preserves_consistent_invariant_and_flags_violations() {
+        assert_eq!(ranked([3.5_f64, 1.25, 2.75].into_iter(), 1), 2.75);
+
         let ok = [
             TreeSample {
                 processes: 1,

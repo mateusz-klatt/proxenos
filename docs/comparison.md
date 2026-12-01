@@ -126,8 +126,9 @@ On Linux, the sampler follows parent IDs from `PPid` in `/proc/<pid>/status` and
 `Private_Clean` and `Private_Dirty` together from each live process's `/proc/<pid>/smaps_rollup`
 (`private_bytes` sums `Private_Clean` and `Private_Dirty`, and `rss_bytes` sums `Rss`). Both memory
 totals count resident pages over the exact same set of live processes from the same kernel VMA
-page-table walk, avoiding the skew where `status`'s approximate `VmRSS` (`percpu_counter` / split
-RSS accounting) can lag below `smaps_rollup` even when idle. What this can guarantee: within one
+page-table walk, avoiding both the read-time gap between `status` and `smaps_rollup` and the skew
+where `status`'s approximate `VmRSS` (`percpu_counter` / split RSS accounting) can lag below
+`smaps_rollup` even when idle. What this can guarantee: within one
 process's `smaps_rollup` read, `Rss` and private resident pages come from one kernel pass, and the
 tree sums include the exact same processes for both counters. What it cannot guarantee: `/proc`
 tree discovery (`status`) and per-process `smaps_rollup` reads are not atomic across the tree or
@@ -361,9 +362,14 @@ Windows tables. The private column has the same name as in the Windows tables bu
 something different: Windows private bytes are committed memory. Compare private memory within
 one OS only. For the v0.1.1 control the
 private figure (5.1 MiB) is above its RSS (4.5 MiB) and above the v0.1.2 private figure
-(1.4 MiB). The run records these values as read; #115 later traced the mismatch to reading
-approximate `status` `VmRSS` rather than `Rss` from `smaps_rollup` and switched the Linux sampler
-to `smaps_rollup` `Rss`.
+(1.4 MiB). The run records these values as read. That `1ab47a1` sampler had two sources of
+skew—reading approximate `status` `VmRSS` rather than `smaps_rollup`'s page-table walk, and
+reading `status` at discovery time separately from `smaps_rollup` during the tree walk—and the
+historical data leave their relative contributions unknown (approximate `VmRSS` lag is most likely
+the main factor since the inversion persisted after 60 s idle, though changes between reads could
+also contribute). #115 fixes both by reading `Rss` alongside `Private_Clean` and `Private_Dirty`
+from the same `smaps_rollup` read and flagging any remaining excess without clamping; this build
+has not yet been re-measured on WSL2.
 
 At warm p50 the Antigravity bridge took 554.1 ms to answer `initialize` (p95 573.5 ms, cold
 627.7 ms). The Codex bridge on the same Node took 35.6 ms (p95 37.7 ms, cold 79.4 ms). This run
