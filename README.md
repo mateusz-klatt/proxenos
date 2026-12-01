@@ -108,10 +108,6 @@ It should print `proxenos 0.1.1`. Then [connect a client](#connect-a-client).
 [windows-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/proxenos_0.1.1_windows_amd64.zip
 [windows-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.1/proxenos_0.1.1_windows_arm64.zip
 
-## Install from crates.io
-
-Once Proxenos is published on crates.io, install it with `cargo install proxenos --locked`.
-
 ## Install from source
 
 From the repository root, build and install Proxenos with Cargo. With rustup, Cargo uses
