@@ -45,24 +45,20 @@ fn is_unified_grok(line: &str) -> bool {
 }
 
 /// Check distinctive signatures before accepting an ambiguous version.
-pub(crate) fn identify(
-    expected: Option<&VersionFormat>,
-    line: &str,
-) -> Result<(), VersionMismatch> {
-    if expected.is_none_or(|format| format.product == "Grok") && is_unified_grok(line) {
+pub(crate) fn identify(expected: &VersionFormat, line: &str) -> Result<(), VersionMismatch> {
+    if expected.product == "Grok" && is_unified_grok(line) {
         return Err(VersionMismatch::UnmeasuredGeneration);
     }
-    if expected.is_some_and(|format| format.matches_signature(line)) {
+    if expected.matches_signature(line) {
         return Ok(());
     }
     if let Some(other) = super::ALL
         .iter()
-        .filter_map(|provider| provider.version.as_ref())
-        .find(|version| version.matches_signature(line))
+        .find(|provider| provider.version.matches_signature(line))
     {
-        return Err(VersionMismatch::OtherProduct(other.product));
+        return Err(VersionMismatch::OtherProduct(other.version.product));
     }
-    if expected.is_none_or(|format| format.bare_semver && semver_shape(line)) {
+    if expected.bare_semver && semver_shape(line) {
         return Ok(());
     }
     Err(VersionMismatch::Unrecognised)

@@ -373,12 +373,11 @@ fn local_usage_checks_the_version_before_passing_the_slash_command() {
 
 #[test]
 fn usage_refuses_a_substituted_cli_before_starting_an_account_command() {
-    let grok = include_str!("../fixtures/grok/captured-version-macos-2026-12-01.stdout.txt");
+    let grok = include_str!("../fixtures/grok/captured-usage-version-macos-2026-11-30.stdout.txt");
     for (provider, cli, version, other) in [
         ("codex", "codex", grok, "Grok"),
         ("antigravity", "agy", "99.1.0 (Claude Code)", "Claude Code"),
         ("claude", "claude", "agy 99.1.0", "Antigravity"),
-        ("cursor", "cursor-agent", "codex-cli 0.172.0", "Codex"),
         ("grok", "grok", "codex-cli 0.172.0", "Codex"),
         ("copilot", "gh", "codex-cli 0.172.0", "Codex"),
     ] {
@@ -407,33 +406,31 @@ fn usage_refuses_a_substituted_cli_before_starting_an_account_command() {
 }
 
 #[test]
-fn usage_refuses_unified_cursor_grok_cli_and_unrecognised_gh_before_running_commands() {
-    let unified = include_str!("../fixtures/grok/captured-version-macos-2026-12-01.stdout.txt");
-    for (provider, cli) in [("grok", "grok"), ("cursor", "cursor-agent")] {
-        let fleet = Fleet::new(&[cli]);
-        stub_version(&fleet, cli, unified);
-        fleet.script(cli, json!([{"stdout": "unexpected account command"}]));
-        let mut server = fleet.server("kimi");
-        let reports = usage(&mut server, json!({"providers":[provider]}));
-        assert_eq!(reports[provider]["status"], "unavailable");
-        assert_eq!(reports[provider]["reason"], "launch");
-        let detail = reports[provider]["detail"].as_str().unwrap();
-        assert!(
-            detail
-                .contains("a new, unmeasured CLI generation, unsupported until captured, see #106"),
-            "{detail}"
-        );
-        assert!(!detail.contains("another product answered"), "{detail}");
-        let records = fleet.records();
-        assert_eq!(records.len(), 1, "{records:?}");
-        assert_eq!(records[0]["args"], json!(["--version"]));
+fn usage_refuses_unified_grok_cli_and_unrecognised_gh_before_running_commands() {
+    let unified =
+        include_str!("../fixtures/grok/captured-usage-version-macos-2026-11-30.stdout.txt");
+    let fleet = Fleet::new(&["grok"]);
+    stub_version(&fleet, "grok", unified);
+    fleet.script("grok", json!([{"stdout": "unexpected account command"}]));
+    let mut server = fleet.server("kimi");
+    let reports = usage(&mut server, json!({"providers":["grok"]}));
+    assert_eq!(reports["grok"]["status"], "unavailable");
+    assert_eq!(reports["grok"]["reason"], "launch");
+    let detail = reports["grok"]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("a new, unmeasured CLI generation, unsupported until captured, see #106"),
+        "{detail}"
+    );
+    assert!(!detail.contains("another product answered"), "{detail}");
+    let records = fleet.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["args"], json!(["--version"]));
 
-        let reply = server.call(8, provider, json!({"prompt": "verify the same refusal"}));
-        let delegation: Value = serde_json::from_str(text(&reply)).unwrap();
-        assert_eq!(delegation["failure"]["kind"], "launch", "{delegation}");
-        assert_eq!(delegation["failure"]["message"], detail);
-        fleet.assert_steps_remaining(cli, 1);
-    }
+    let reply = server.call(8, "grok", json!({"prompt": "verify the same refusal"}));
+    let delegation: Value = serde_json::from_str(text(&reply)).unwrap();
+    assert_eq!(delegation["failure"]["kind"], "launch", "{delegation}");
+    assert_eq!(delegation["failure"]["message"], detail);
+    fleet.assert_steps_remaining("grok", 1);
 
     let gh_fleet = Fleet::new(&["gh"]);
     stub_version(&gh_fleet, "gh", "1.2.3");

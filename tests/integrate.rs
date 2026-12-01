@@ -2519,7 +2519,8 @@ mod with_stubs {
         let sb = Sandbox::new();
         let bin_dir = sb.root.join("stub-bin");
         install_stub(&bin_dir, "codex");
-        let stdout = include_str!("fixtures/grok/captured-version-macos-2026-12-01.stdout.txt");
+        let stdout =
+            include_str!("fixtures/grok/captured-usage-version-macos-2026-11-30.stdout.txt");
         fs::write(
             sb.root.join("codex.version"),
             json!({"stdout": stdout}).to_string(),
@@ -2547,18 +2548,17 @@ mod with_stubs {
     }
 
     #[test]
-    fn doctor_reports_unified_cli_generation_as_unmeasured_not_impostor() {
+    fn doctor_reports_unified_grok_generation_as_unmeasured_not_impostor() {
         let sb = Sandbox::new();
         let bin_dir = sb.root.join("stub-bin");
-        let unified = include_str!("fixtures/grok/captured-version-macos-2026-12-01.stdout.txt");
-        for cli in ["grok", "cursor-agent"] {
-            install_stub(&bin_dir, cli);
-            fs::write(
-                sb.root.join(format!("{cli}.version")),
-                json!({"stdout": format!("\x1b[32m{}\x1b[0m\n", unified.trim())}).to_string(),
-            )
-            .unwrap();
-        }
+        let unified =
+            include_str!("fixtures/grok/captured-usage-version-macos-2026-11-30.stdout.txt");
+        install_stub(&bin_dir, "grok");
+        fs::write(
+            sb.root.join("grok.version"),
+            json!({"stdout": format!("\x1b[32m{}\x1b[0m\n", unified.trim())}).to_string(),
+        )
+        .unwrap();
         install_stub(&bin_dir, "claude");
         fs::write(
             sb.root.join("claude.version"),
@@ -2578,20 +2578,17 @@ mod with_stubs {
         let claude = find_check(&report, "cli.claude");
         assert_eq!(claude["status"], "ok", "{claude}");
         assert_eq!(claude["details"]["version"], "2.1.332 (Claude Code)");
-        for provider in ["grok", "cursor"] {
-            let check = find_check(&report, &format!("cli.{provider}"));
-            assert_eq!(check["status"], "fail", "{check}");
-            let message = check["message"].as_str().unwrap();
-            assert!(
-                message.contains(
-                    "a new, unmeasured CLI generation, unsupported until captured, see #106"
-                ),
-                "{check}"
-            );
-            assert!(message.contains(unified.trim()), "{check}");
-            assert!(!message.contains("another product answered"), "{check}");
-            assert!(!message.contains("looks like"), "{check}");
-        }
+        let grok = find_check(&report, "cli.grok");
+        assert_eq!(grok["status"], "fail", "{grok}");
+        let message = grok["message"].as_str().unwrap();
+        assert!(
+            message
+                .contains("a new, unmeasured CLI generation, unsupported until captured, see #106"),
+            "{grok}"
+        );
+        assert!(message.contains(unified.trim()), "{grok}");
+        assert!(!message.contains("another product answered"), "{grok}");
+        assert!(!message.contains("looks like"), "{grok}");
 
         fs::write(
             sb.root.join("grok.version"),

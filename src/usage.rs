@@ -99,7 +99,7 @@ impl Source {
                 CommandRead {
                     cli: "gh",
                     dirs: &[],
-                    version: Some(&GH_VERSION),
+                    version: &GH_VERSION,
                     args: copilot::COMMAND,
                     env_set: &[("GH_PROMPT_DISABLED", "1"), ("NO_COLOR", "1")],
                     env_remove: &["GH_DEBUG"],
@@ -243,7 +243,7 @@ impl ReadError {
 struct CommandRead {
     cli: &'static str,
     dirs: &'static [(&'static str, &'static str)],
-    version: Option<&'static VersionFormat>,
+    version: &'static VersionFormat,
     args: &'static [&'static str],
     env_set: &'static [(&'static str, &'static str)],
     env_remove: &'static [&'static str],
@@ -256,7 +256,7 @@ impl CommandRead {
         Self {
             cli: provider.cli,
             dirs: provider.install_dirs,
-            version: provider.version.as_ref(),
+            version: &provider.version,
             args,
             env_set: &[],
             env_remove: &[],

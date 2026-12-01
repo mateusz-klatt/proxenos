@@ -40,7 +40,7 @@ const MAX_MODEL_LEN: usize = 256;
 pub struct Provider {
     pub name: &'static str,
     pub cli: &'static str,
-    pub version: Option<VersionFormat>,
+    pub version: VersionFormat,
     /// Pairs of environment roots and stable subdirectories, in fallback order.
     pub install_dirs: &'static [(&'static str, &'static str)],
     /// Environment overrides for delegated turns.
@@ -93,7 +93,7 @@ macro_rules! full_access_print {
         $crate::providers::Provider {
             name: $name,
             cli: $name,
-            version: Some($version),
+            version: $version,
             #[cfg(unix)]
             install_dirs: $dirs,
             #[cfg(windows)]

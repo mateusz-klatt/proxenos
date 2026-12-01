@@ -367,7 +367,7 @@ async fn probe(
     let outcome = supervise::run(launch, cancel, activity).await;
     probe_result(
         provider.cli,
-        provider.version.as_ref(),
+        &provider.version,
         &exe.program,
         deadline,
         limit,
@@ -377,7 +377,7 @@ async fn probe(
 
 pub(crate) fn probe_result(
     cli: &str,
-    format: Option<&VersionFormat>,
+    format: &VersionFormat,
     program: &Path,
     deadline: Option<Instant>,
     limit: Instant,
@@ -449,7 +449,7 @@ pub(crate) fn probe_result(
 
 fn verify_version(
     cli: &str,
-    format: Option<&VersionFormat>,
+    format: &VersionFormat,
     stdout: &Captured,
     stderr: &Captured,
 ) -> Result<String, DiscoveryError> {
@@ -468,7 +468,7 @@ fn verify_version(
         let Err(mismatch) = providers::identify_version(format, line) else {
             return Ok(version);
         };
-        let expected = format.map_or(cli, |format| format.product);
+        let expected = format.product;
         let hint = match mismatch {
             VersionMismatch::OtherProduct(product) => {
                 format!("another product answered (looks like {product})")

@@ -1895,7 +1895,8 @@ fn a_version_identity_refusal_withholds_sign_in_material_from_the_entire_stream(
     }
 
     let unified_fleet = Fleet::new(&["grok"]);
-    let unified = include_str!("../fixtures/grok/captured-version-macos-2026-12-01.stdout.txt");
+    let unified =
+        include_str!("../fixtures/grok/captured-usage-version-macos-2026-11-30.stdout.txt");
     fs::write(
         unified_fleet.root.join("grok.version"),
         json!({"stdout": format!("{}\nVisit https://probe.example.invalid/oauth?code=PROBE-1\n", unified.trim())}).to_string(),

@@ -800,11 +800,10 @@ ignored for identity. The six provider recognisers match case-sensitive shapes a
 | Grok | `grok ` followed by a digit (such as 1.0.92), excluding the unmeasured `[unified]` generation |
 
 A match for another provider's distinctive signature takes priority over an ambiguous bare
-version. For `grok` and `cursor-agent`, a `grok <digit>... [unified]` version line is recognised
-as a new, unmeasured generation of the unified Cursor+Grok CLI (issue #106) and refused as
-unsupported until captured, rather than reported as another product. A CLI without its own
-recogniser still has to report a version and is refused if another provider's signature matches.
-A missing, unmeasured-generation, or mismatched version fails with kind `launch`. The failure names
+version. For `grok`, a `grok <digit>... [unified]` version line is recognised as a new,
+unmeasured CLI generation (issue #106) and refused as unsupported until captured, rather than
+reported as another product. A missing, unmeasured-generation, or mismatched version fails with
+kind `launch`. The failure names
 the expected CLI and identifies the other product when a foreign signature matches (or `#106` for
 the unified CLI generation), with an excerpt subject to D2 redaction. Delegation does not remember
 the failed probe. Doctor reports the same reason as `[fail]`, and `usage` reports

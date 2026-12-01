@@ -198,7 +198,8 @@ fn failed_version_check_stays_listed_and_recovers_on_call() {
 #[test]
 fn version_probe_strips_colour_and_retries_after_a_foreign_version() {
     let fleet = Fleet::new(&["codex"]);
-    let foreign = include_str!("../fixtures/grok/captured-version-macos-2026-12-01.stdout.txt");
+    let foreign =
+        include_str!("../fixtures/grok/captured-usage-version-macos-2026-11-30.stdout.txt");
     version(
         &fleet,
         "codex",
@@ -234,9 +235,10 @@ fn version_probe_strips_colour_and_retries_after_a_foreign_version() {
 }
 
 #[test]
-fn unified_cursor_grok_cli_reports_unmeasured_generation_and_recovers() {
-    let fleet = Fleet::new(&["grok", "cursor-agent"]);
-    let unified = include_str!("../fixtures/grok/captured-version-macos-2026-12-01.stdout.txt");
+fn unified_grok_cli_reports_unmeasured_generation_and_recovers() {
+    let fleet = Fleet::new(&["grok"]);
+    let unified =
+        include_str!("../fixtures/grok/captured-usage-version-macos-2026-11-30.stdout.txt");
     let grok_start = include_str!("../fixtures/grok/captured-start.stdout.json");
     let mut grok_turn: Value = serde_json::from_str(grok_start).unwrap();
     grok_turn["sessionId"] = json!("{{arg}}");
@@ -244,64 +246,48 @@ fn unified_cursor_grok_cli_reports_unmeasured_generation_and_recovers() {
         "grok",
         json!([{"stdout": grok_turn.to_string(), "stdout_arg": "--session-id"}]),
     );
-    fleet.script(
-        "cursor-agent",
-        json!([{"stdout": include_str!("../fixtures/cursor/synthetic-start.stdout.json")}]),
-    );
 
     let mut server = fleet.server("claude");
-    for (provider, cli, foreign_answer, foreign_product, own_version, expected_content) in [
-        (
-            "grok",
-            "grok",
-            "codex-cli 0.172.0",
-            "Codex",
-            "grok 1.0.92 (b06756fd6256)",
-            "Proxenos fixture answer 1.",
-        ),
-        (
-            "cursor",
-            "cursor-agent",
-            "grok 1.0.92 (b06756fd6256)",
-            "Grok",
-            "2026.11.22-e9042b2",
-            "Stored the sample word.",
-        ),
-    ] {
-        version(
-            &fleet,
-            cli,
-            json!({"stdout": format!("\x1b[32m{}\x1b[0m\n", unified.trim())}),
-        );
-        let unmeasured = call(&mut server, provider, json!({"prompt": "unified"}));
-        assert_observed_failure(
-            &unmeasured,
-            "launch",
-            "a new, unmeasured CLI generation, unsupported until captured, see #106",
-        );
-        let msg = unmeasured["failure"]["message"].as_str().unwrap();
-        assert!(msg.contains(unified.trim()), "{unmeasured}");
-        assert!(!msg.contains("another product answered"), "{unmeasured}");
-        assert!(!msg.contains("looks like"), "{unmeasured}");
-        assert_eq!(unmeasured["reported"]["diagnostic"], unified.trim());
-        fleet.assert_steps_remaining(cli, 1);
+    version(
+        &fleet,
+        "grok",
+        json!({"stdout": format!("\x1b[32m{}\x1b[0m\n", unified.trim())}),
+    );
+    let unmeasured = call(&mut server, "grok", json!({"prompt": "unified"}));
+    assert_observed_failure(
+        &unmeasured,
+        "launch",
+        "a new, unmeasured CLI generation, unsupported until captured, see #106",
+    );
+    let msg = unmeasured["failure"]["message"].as_str().unwrap();
+    assert!(msg.contains(unified.trim()), "{unmeasured}");
+    assert!(!msg.contains("another product answered"), "{unmeasured}");
+    assert!(!msg.contains("looks like"), "{unmeasured}");
+    assert_eq!(unmeasured["reported"]["diagnostic"], unified.trim());
+    fleet.assert_steps_remaining("grok", 1);
 
-        version(&fleet, cli, json!({"stdout": foreign_answer}));
-        let foreign = call(&mut server, provider, json!({"prompt": "foreign"}));
-        assert_observed_failure(
-            &foreign,
-            "launch",
-            &format!("another product answered (looks like {foreign_product})"),
-        );
-        fleet.assert_steps_remaining(cli, 1);
+    version(&fleet, "grok", json!({"stdout": "codex-cli 0.172.0"}));
+    let foreign = call(&mut server, "grok", json!({"prompt": "foreign"}));
+    assert_observed_failure(
+        &foreign,
+        "launch",
+        "another product answered (looks like Codex)",
+    );
+    fleet.assert_steps_remaining("grok", 1);
 
-        version(&fleet, cli, json!({"stdout": own_version}));
-        let repaired = call(&mut server, provider, json!({"prompt": "repaired"}));
-        assert_eq!(repaired["observed"]["state"], "finished", "{repaired}");
-        assert_eq!(repaired["reported"]["content"], expected_content);
-        fleet.assert_steps_remaining(cli, 0);
-    }
-    assert_eq!(version_probes(&fleet), 6);
+    version(
+        &fleet,
+        "grok",
+        json!({"stdout": "grok 1.0.92 (b06756fd6256)"}),
+    );
+    let repaired = call(&mut server, "grok", json!({"prompt": "repaired"}));
+    assert_eq!(repaired["observed"]["state"], "finished", "{repaired}");
+    assert_eq!(
+        repaired["reported"]["content"],
+        "Proxenos fixture answer 1."
+    );
+    fleet.assert_steps_remaining("grok", 0);
+    assert_eq!(version_probes(&fleet), 3);
 }
 
 #[test]
