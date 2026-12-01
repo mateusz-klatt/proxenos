@@ -1,8 +1,8 @@
-//! Measure a new server process through its first successful MCP initialize response.
-//! See docs/comparison.md for the two server commands, artifact identity and boundaries.
+//! Measure MCP server initialization and process-tree footprint. See docs/comparison.md.
 
 use std::env;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -17,9 +17,14 @@ use tokio::process::{Child, Command};
 use tokio::time::timeout;
 use uuid::Uuid;
 
+#[cfg(any(target_os = "linux", windows))]
+#[path = "compare_init/footprint.rs"]
+mod footprint;
+
 const REVISION: &str = "2024-11-05";
 const LIMIT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE: u64 = 1024 * 1024;
+const INITIALIZED: &str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
 const USAGE: &str = "usage: compare_init <proxenos> <node> <claude-delegator-dir> <proxenos-stub> <even-pairs: 2..1000>";
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -105,9 +110,8 @@ struct Inputs {
 }
 
 impl Inputs {
-    fn parse() -> Result<Self> {
-        let args: Vec<_> = env::args_os().skip(1).collect();
-        let [proxenos, node, root, stub, pairs] = args.as_slice() else {
+    fn parse(args: &[OsString]) -> Result<Self> {
+        let [proxenos, node, root, stub, pairs] = args else {
             return Err(USAGE.into());
         };
         let pairs: usize = pairs.to_str().and_then(|v| v.parse().ok()).ok_or(USAGE)?;
@@ -231,6 +235,19 @@ fn initialize_request() -> String {
     format!("{request}\n")
 }
 
+fn server_identity(result: &Value) -> Result<(&str, &str)> {
+    let info = &result["serverInfo"];
+    let name = info["name"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or("missing server name")?;
+    let version = info["version"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or("missing server version")?;
+    Ok((name, version))
+}
+
 async fn exchange(
     child: &mut Child,
     start: Instant,
@@ -267,15 +284,7 @@ async fn exchange(
                 "invalid initialize response, protocol revision, or tools capability".into(),
             );
         }
-        let info = &result["serverInfo"];
-        let name = info["name"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .ok_or("missing server name")?;
-        let version = info["version"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .ok_or("missing server version")?;
+        let (name, version) = server_identity(result)?;
         let matches_target = match target {
             Target::Proxenos => name == "proxenos",
             Target::ClaudeDelegator => {
@@ -285,9 +294,7 @@ async fn exchange(
         if !matches_target {
             return Err("initialize response does not match the selected server".into());
         }
-        input
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-            .await?;
+        input.write_all(INITIALIZED.as_bytes()).await?;
         drop(input);
         // Drain anything emitted at shutdown so a write cannot block exit.
         tokio::io::copy(&mut stream.into_inner(), &mut tokio::io::sink()).await?;
@@ -349,8 +356,8 @@ fn summary(trials: &[Trial], target: Target) -> Value {
     json!({"successful":n,"failed":selected.len()-n,"median_ms":median})
 }
 
-async fn run() -> Result<ExitCode> {
-    let inputs = Inputs::parse()?;
+async fn run_initialize(args: &[OsString]) -> Result<ExitCode> {
+    let inputs = Inputs::parse(args)?;
     let request = initialize_request();
     let mut trials = Vec::new();
     for pair in 0..inputs.pairs {
@@ -380,14 +387,34 @@ async fn run() -> Result<ExitCode> {
         "summary":{"proxenos":summary(&trials, Target::Proxenos),"claude_delegator":summary(&trials, Target::ClaudeDelegator)},
         "trials":trials
     });
-    let mut out = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut out, &report)?;
-    writeln!(out)?;
+    write_report(&report)?;
     Ok(if all_ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
+}
+
+fn write_report(report: &Value) -> Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, report)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+async fn run() -> Result<ExitCode> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.first().is_some_and(|mode| mode == "footprint") {
+        #[cfg(any(target_os = "linux", windows))]
+        return footprint::run(&args[1..]).await;
+        #[cfg(not(any(target_os = "linux", windows)))]
+        return Err(format!(
+            "footprint is not supported on this platform ({})",
+            env::consts::OS
+        )
+        .into());
+    }
+    run_initialize(&args).await
 }
 
 #[tokio::main(flavor = "current_thread")]
