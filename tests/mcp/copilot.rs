@@ -927,7 +927,7 @@ fn completed_turn_with_late_nonzero_exit_returns_answer_preserves_exit_code_and_
         turn1_end.clone(),
         json!({"type":"result","exitCode":null,"sessionId":SESSION}),
     ]);
-    let malformed_after_answer = format!("{completed_with_result}{{malformed json\n");
+    let malformed_after_answer = format!("{completed_with_result}\n{{malformed json\n");
     let conflicting_results_fail_first = stream(&[
         session_start.clone(),
         turn1_start.clone(),
@@ -1375,6 +1375,61 @@ fn exit_zero_with_completed_answer_and_session_error_keeps_answer_and_surfaces_r
     assert_eq!(secret_res["reported"]["diagnostic"], WITHHELD_DIAGNOSTIC);
     assert_eq!(secret_res["observed"]["redacted"], true);
     assert!(!secret_res.to_string().contains("copilot-secret-999"));
+
+    fleet.assert_steps_remaining("copilot", 0);
+}
+
+#[test]
+fn malformed_line_before_final_answer_is_ignored() {
+    let fleet = Fleet::new(&["copilot"]);
+    let session_start = json!({"type":"session.start","data":{"sessionId":SESSION}});
+    let turn1_start = json!({"type":"assistant.turn_start","data":{"turnId":"1"}});
+    let turn1_end = json!({"type":"assistant.turn_end","data":{"turnId":"1"}});
+    let ok_result = json!({"type":"result","exitCode":0,"sessionId":SESSION});
+
+    let exit_zero_with_noise = format!(
+        "Notice: non-json preamble\n{session_start}\n{turn1_start}\n{{malformed before answer\n{}\n",
+        stream(&[
+            json!({"type":"assistant.message","data":{"turnId":"1","model":"gpt-6.2-sol","content":"Pre-answer noise ignored.","toolRequests":[]}}),
+            turn1_end.clone(),
+            ok_result.clone(),
+        ]),
+    );
+    let late_exit_with_pre_answer_noise = format!(
+        "{session_start}\n{{malformed before turn\n{}\n",
+        stream(&[
+            turn1_start,
+            json!({"type":"assistant.message","data":{"turnId":"1","content":"Late exit with pre-answer noise.","toolRequests":[]}}),
+            turn1_end,
+            ok_result,
+        ]),
+    );
+
+    fleet.script(
+        "copilot",
+        json!([
+            {"code": 0, "stdout": exit_zero_with_noise},
+            {"code": 1, "stdout": late_exit_with_pre_answer_noise}
+        ]),
+    );
+    let mut server = fleet.server("codex");
+
+    let zero_res = call(&mut server, "copilot", json!({"prompt": "noise exit 0"}));
+    assert_eq!(zero_res["observed"]["state"], "finished", "{zero_res}");
+    assert!(zero_res["failure"].is_null(), "{zero_res}");
+    assert_eq!(zero_res["reported"]["thread_id"], SESSION);
+    assert_eq!(zero_res["reported"]["content"], "Pre-answer noise ignored.");
+    assert_eq!(zero_res["reported"]["model"], "gpt-6.2-sol");
+
+    let late_res = call(&mut server, "copilot", json!({"prompt": "noise late exit"}));
+    assert_eq!(late_res["observed"]["state"], "finished", "{late_res}");
+    assert!(late_res["failure"].is_null(), "{late_res}");
+    assert_eq!(late_res["observed"]["attempts"][0]["exit_code"], 1);
+    assert_eq!(late_res["reported"]["thread_id"], SESSION);
+    assert_eq!(
+        late_res["reported"]["content"],
+        "Late exit with pre-answer noise."
+    );
 
     fleet.assert_steps_remaining("copilot", 0);
 }
