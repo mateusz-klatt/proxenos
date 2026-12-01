@@ -301,61 +301,12 @@ pub(super) async fn snapshot(
     Some(json!({"commit":commit,"changed":changed,"untracked":untracked}))
 }
 
-fn symlink_metadata_optional(path: &Path) -> io::Result<Option<fs::Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some(meta)),
-        Err(error) => (error.kind() == ErrorKind::NotFound)
-            .then_some(None)
-            .ok_or(error),
-    }
-}
-
-fn require_non_link(meta: &fs::Metadata, expect_dir: bool) -> io::Result<()> {
-    let kind_ok = if expect_dir {
-        meta.file_type().is_dir()
-    } else {
-        meta.file_type().is_file()
-    };
-    #[cfg(windows)]
-    let kind_ok = {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        kind_ok && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
-    };
-    if !kind_ok {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "info/exclude is not a regular file",
-        ));
-    }
-    Ok(())
-}
-
 fn read_exclude_bounded(common_dir: &Path) -> io::Result<Option<Vec<u8>>> {
-    let info_dir = common_dir.join("info");
-    let Some(info_meta) = symlink_metadata_optional(&info_dir)? else {
+    let Some(file) =
+        crate::platform::open_readonly_regular_in_dir(&common_dir.join("info"), "exclude")?
+    else {
         return Ok(None);
     };
-    require_non_link(&info_meta, true)?;
-    let path = info_dir.join("exclude");
-    let Some(meta) = symlink_metadata_optional(&path)? else {
-        return Ok(None);
-    };
-    require_non_link(&meta, false)?;
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(
-        &mut options,
-        libc::O_NONBLOCK | libc::O_NOFOLLOW,
-    );
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::custom_flags(
-        &mut options,
-        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
-    );
-    let file = options.open(&path)?;
-    require_non_link(&file.metadata()?, false)?;
     let mut bytes = Vec::new();
     file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > LIMIT {

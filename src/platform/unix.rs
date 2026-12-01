@@ -106,6 +106,51 @@ pub fn open_private_lock_in_dir(dir: &Path, filename: &str) -> io::Result<fs::Fi
     Ok(file)
 }
 
+/// Opens `dir` without following symlinks (`O_DIRECTORY | O_NOFOLLOW`), then opens `filename`
+/// relative to that held directory descriptor via `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
+/// O_CLOEXEC)` and verifies the opened descriptor refers to a regular file. Returns `Ok(None)`
+/// only when `dir` or `filename` does not exist (`ENOENT`).
+pub fn open_readonly_regular_in_dir(dir: &Path, filename: &str) -> io::Result<Option<fs::File>> {
+    let dir_file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            return (error.kind() == io::ErrorKind::NotFound)
+                .then_some(None)
+                .ok_or(error);
+        }
+    };
+    let name = CString::new(filename).expect("relative filename contains no interior NUL");
+    // SAFETY: `dir_file` is an open directory fd and `name` is a valid NUL-terminated C string;
+    // `O_CREAT` is not set so `openat` takes no variadic mode argument.
+    let fd = unsafe {
+        libc::openat(
+            dir_file.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return (error.kind() == io::ErrorKind::NotFound)
+            .then_some(None)
+            .ok_or(error);
+    }
+    // SAFETY: `fd` is a newly opened owned file descriptor returned by `openat`.
+    let file = unsafe { fs::File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    Ok(Some(file))
+}
+
 pub fn empty_accounting(memory_limit_bytes: Option<u64>) -> Accounting {
     Accounting {
         method: METHOD,

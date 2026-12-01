@@ -30,10 +30,14 @@ mod session;
 mod unix;
 #[cfg(unix)]
 pub use unix::{
-    Child, current_uid, empty_accounting, exit_signal, open_private_lock_in_dir, spawn,
+    Child, current_uid, empty_accounting, exit_signal, open_private_lock_in_dir,
+    open_readonly_regular_in_dir, spawn,
 };
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{Child, empty_accounting, exit_signal, open_private_lock_in_dir, spawn};
+pub use windows::{
+    Child, empty_accounting, exit_signal, open_private_lock_in_dir, open_readonly_regular_in_dir,
+    spawn,
+};
