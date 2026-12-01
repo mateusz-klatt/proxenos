@@ -2,7 +2,6 @@
 
 use std::path::Path;
 
-use serde_json::Value;
 
 use super::{
     CommandLine, CompletionEvidence, Failure, Provider, Report, Stdout, Turn, jsonl_events,
