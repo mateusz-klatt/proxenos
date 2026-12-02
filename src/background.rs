@@ -156,13 +156,14 @@ pub struct SlotGuard {
 impl SlotGuard {
     /// Transfers this admitted slot to a background task while the request is still live.
     pub fn start(
-        mut self,
+        &mut self,
         provider: &'static str,
         background_cancel: CancellationToken,
         activity: Activity,
         request_cancel: &CancellationToken,
         deadline: Instant,
     ) -> Result<BackgroundTask, Failure> {
+        assert!(!self.transferred, "slot already transferred");
         let mut state = lock(&self.background.state);
         // Check after taking the lock so time spent waiting for it counts against the call.
         if request_cancel.is_cancelled() {
@@ -370,19 +371,21 @@ impl Background {
         &self,
         args: &Map<String, Value>,
         cancel: &CancellationToken,
+        client_wait_limit: Option<Duration>,
     ) -> ToolOutcome {
         let (handles, condition) = match parse_await_args(args) {
             Ok(parsed) => parsed,
             Err(message) => return invalid_request(message),
         };
+        let wait_limit = client_wait_limit.map_or(AWAIT_LIMIT, |limit| AWAIT_LIMIT.min(limit));
         let mut updates = self.changed.subscribe();
-        let deadline = tokio::time::sleep(AWAIT_LIMIT);
+        let deadline = tokio::time::sleep(wait_limit);
         tokio::pin!(deadline);
         let timed_out = loop {
             updates.mark_unchanged();
             let (results, satisfied) = self.snapshot(&handles, condition);
             if satisfied {
-                return await_outcome(condition, true, false, results);
+                return await_outcome(condition, true, false, wait_limit, results);
             }
             #[cfg(feature = "test-tools")]
             {
@@ -409,7 +412,13 @@ impl Background {
             }
         };
         let (results, satisfied) = self.snapshot(&handles, condition);
-        await_outcome(condition, satisfied, timed_out && !satisfied, results)
+        await_outcome(
+            condition,
+            satisfied,
+            timed_out && !satisfied,
+            wait_limit,
+            results,
+        )
     }
 
     pub fn call_cancel(&self, args: &Map<String, Value>) -> ToolOutcome {
@@ -568,7 +577,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                 "items": { "type": "string", "minLength": 1 },
                 "minItems": 1,
                 "maxItems": MAX_AWAIT_HANDLES,
-                "description": "Process-local handles returned by delegations started with wait: false."
+                "description": "Process-local handles returned by delegations started with wait: false or handed off after a client wait limit."
             },
             "condition": {
                 "enum": ["any", "all"],
@@ -659,6 +668,7 @@ fn await_outcome(
     condition: Condition,
     satisfied: bool,
     timed_out: bool,
+    wait_limit: Duration,
     results: Vec<Value>,
 ) -> ToolOutcome {
     ToolOutcome {
@@ -668,7 +678,7 @@ fn await_outcome(
             "condition": condition.name(),
             "satisfied": satisfied,
             "timed_out": timed_out,
-            "wait_limit_ms": AWAIT_LIMIT.as_millis(),
+            "wait_limit_ms": wait_limit.as_millis(),
             "results": results,
         })
         .to_string(),

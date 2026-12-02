@@ -1666,8 +1666,8 @@ opaque, that puts the whole answer into the context, and that dies with the sess
 
 - An admitted start or reply with `wait: false` returns a handle after preflight succeeds and
   the server checks request cancellation and the call deadline at the handoff to a background
-  task. A call with `wait: true` waits for the delegation's result. `wait` is true by default,
-  so one consultation can still be one call.
+  task. A call with `wait: true` waits for the delegation's result, subject to the Antigravity
+  client limit below. `wait` is true by default.
 - `await` takes handles and a condition, any or all, and waits up to a limit set by the server:
   20 seconds. A client may give up sooner. When a wait runs out, no unfinished delegation is
   cancelled, and waiting longer is another call. `await` reports one state per handle: `running`,
@@ -1723,12 +1723,26 @@ client that does not call `await`: an Iris message that a provider has finished 
 A request cancellation observed after the handoff can leave the background task running even if
 the caller misses the handle response.
 
-If a client times out a `wait: true` start or reply, the caller has no handle for that
-delegation. A caller whose `await` times out keeps its handles. Kimi Code documents a
-default of 60 seconds, as Kimi pointed out in vote 6. What becomes of the delegation depends on
-whether the client also sends a cancellation, which has not been measured for any of the six
-(section 5). Not decided: what to do about it. Kimi's proposals were a handle before a bounded
-wait, or a larger limit for the server, set in the client's registration (D10).
+Antigravity CLI cuts MCP tool calls at three minutes (measured on `agy` 1.5.21). Under
+`--client antigravity`, the foreground wait limit for a `wait: true` start or reply is 170
+seconds from call start, including preflight. If preflight is still pending at the limit, the
+call reports a timeout without launching the provider. A blocking preflight worker may finish
+later under the server's shutdown budget. Once preflight has finished, a delegation that
+completes within the foreground wait returns its full envelope directly. It never uses the
+background result cache. At the limit, a live delegation takes a background handle
+(`schema_version`, `handle`, `state: "running"`, `provider`, `wait_limit_ms`, and `reason`) and
+continues under its original `timeout_ms` deadline. A rejected handoff cancels and drains
+the delegation before reporting the failure.
+
+The request's cancellation and foreground panic handling apply until handoff. The client can
+then use `await` or `cancel` on the same connection. Closing stdio or ending the MCP session
+cancels and drains that background work within D4's shutdown limit. `await` itself waits up to
+`min(20 s, client wait limit)` and the caller keeps its handles after it times out. Later
+Antigravity versions may change the client cutoff.
+
+If another client times out a `wait: true` call before it receives a result, it has no
+handle. Kimi Code documents a default of 60 seconds, as Kimi pointed out in vote 6. Whether
+the client also sends a cancellation has not been measured for all six clients (section 5).
 
 MCP defines a task mechanism of its own for long calls. Not every client implements it, so
 Proxenos uses plain tool calls, which all of them do.
@@ -1938,6 +1952,11 @@ scope of Iris claims.
   its arguments. A nested Proxenos started that way sees no marker and accepts the call. Nor can
   the guard stop a nested call made through a different delegator that does not check these
   variables.
+- Under `--client antigravity`, the 170-second `wait: true` handoff limit targets the
+  three-minute MCP tool-call cutoff measured on `agy` 1.5.21. Proxenos cannot read or control the
+  client's actual timeout: if a future `agy` release lowers its cutoff below 170 seconds, or if
+  preflight stalls past the client's cutoff before the background handoff runs, `agy` can still
+  drop the tool call without returning a handle.
 - A start without an explicit model or a user-configured default leaves selection to the
   provider's CLI (D8). The CLI may run its own default or refuse to start. A CLI update or
   configuration change can change the default. Replies follow D19. A named model is a request,

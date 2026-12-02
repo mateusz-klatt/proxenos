@@ -258,6 +258,10 @@ impl Registry {
             .clone()
     }
 
+    pub(crate) fn client(&self) -> Client {
+        self.client
+    }
+
     fn provider_for(&self, name: &str) -> Option<(&'static providers::Provider, bool)> {
         let bare = name.strip_suffix("-reply").unwrap_or(name);
         providers::ALL
@@ -296,7 +300,10 @@ impl Service for Registry {
         activity: Activity,
     ) -> Result<ToolOutcome, UnknownTool> {
         if name == "await" {
-            return Ok(self.background.call_await(&arguments, &cancel).await);
+            return Ok(self
+                .background
+                .call_await(&arguments, &cancel, self.client.foreground_wait_limit())
+                .await);
         }
         if name == "cancel" {
             return Ok(self.background.call_cancel(&arguments));

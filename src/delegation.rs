@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
-use crate::background::MAX_CONCURRENT;
+use crate::background::{BackgroundTask, MAX_CONCURRENT};
 use crate::discovery::{Executable, exit_description};
 use crate::envelope::{Envelope, Failure, FailureKind};
 use crate::mcp::{Activity, ToolOutcome};
@@ -33,6 +33,7 @@ const DEPTH: &[&str] = &[
     "CLAUDE_DELEGATOR_COPILOT_DEPTH",
 ];
 const HOST_LOCK_POLL: Duration = Duration::from_millis(25);
+const ANTIGRAVITY_WAIT_REASON: &str = "Returned a running background handle before Antigravity CLI's measured 3-minute MCP tool-call cutoff (agy 1.5.21; client limits may change). The delegation is still running; call await with this handle to check progress or cancel to stop it.";
 
 impl Registry {
     pub async fn delegate(
@@ -44,32 +45,51 @@ impl Registry {
         activity: Activity,
     ) -> ToolOutcome {
         let mut result = Envelope::new(p, &args);
-        let Some(slot) = self.background.try_acquire_slot() else {
+        let Some(mut slot) = self.background.try_acquire_slot() else {
             result.fail(busy_failure());
             return result.outcome();
         };
-        let (turn, call_deadline) = match self
-            .prepare_turn(p, reply, &args, &cancel, activity.clone(), result.started())
-            .await
-        {
+        let started = result.started();
+        let wait_limit = self.client().foreground_wait_limit().filter(|_| {
+            args.get("wait")
+                .is_none_or(|value| value.as_bool() == Some(true))
+        });
+        let prepare = self.prepare_turn(p, reply, &args, &cancel, activity.clone(), started);
+        let prepared = if let Some(limit) = wait_limit {
+            tokio::time::timeout_at((started + limit).into(), prepare)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Failure::new(
+                        FailureKind::Timeout,
+                        "Preparing the delegation exceeded the foreground wait limit.",
+                    ))
+                })
+        } else {
+            prepare.await
+        };
+        let (turn, call_deadline) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 result.fail(error);
                 return result.outcome();
             }
         };
-        if !turn.wait {
+        let execution_cancel = if !turn.wait || wait_limit.is_some() {
+            activity.shutdown_token()
+        } else {
+            cancel.clone()
+        };
+        let task = if !turn.wait {
             #[cfg(feature = "test-tools")]
             pause_background_handoff(&cancel, call_deadline).await;
-            let bg_cancel = activity.shutdown_token();
-            let task = match slot.start(
+            match slot.start(
                 p.name,
-                bg_cancel.clone(),
+                execution_cancel.clone(),
                 activity.clone(),
                 &cancel,
                 call_deadline,
             ) {
-                Ok(task) => task,
+                Ok(task) => Some(task),
                 Err(error) => {
                     #[cfg(feature = "test-tools")]
                     write_test_marker(&format!(
@@ -79,53 +99,71 @@ impl Registry {
                     result.fail(error);
                     return result.outcome();
                 }
-            };
-            let handle = task.handle().to_owned();
-            let registry = Arc::clone(&self);
-            tokio::spawn(async move {
-                let outcome = registry
-                    .execute(
-                        p,
-                        reply,
-                        turn,
-                        call_deadline,
-                        &bg_cancel,
-                        activity,
-                        &mut result,
-                    )
-                    .await;
-                if let Err(error) = outcome {
-                    result.fail(error);
-                }
-                task.finish(result.finalize());
-            });
-            return ToolOutcome {
-                is_error: false,
-                text: json!({
-                    "schema_version": 1,
-                    "handle": handle,
-                    "state": "running",
-                    "provider": p.name,
-                })
-                .to_string(),
-            };
+            }
+        } else {
+            None
+        };
+        let worker_cancel = execution_cancel.clone();
+        let worker_activity = activity.clone();
+        let work = async move {
+            let outcome = self
+                .execute(
+                    p,
+                    reply,
+                    turn,
+                    call_deadline,
+                    &worker_cancel,
+                    worker_activity,
+                    &mut result,
+                )
+                .await;
+            if let Err(error) = outcome {
+                result.fail(error);
+            }
+            result
+        };
+        if let Some(task) = task {
+            return hand_off(p.name, task, work, None);
         }
-        let outcome = self
-            .execute(
-                p,
-                reply,
-                turn,
-                call_deadline,
-                &cancel,
-                activity,
-                &mut result,
-            )
-            .await;
-        if let Err(error) = outcome {
-            result.fail(error);
+        let Some(limit) = wait_limit else {
+            let result = work.await;
+            drop(slot);
+            return result.outcome();
+        };
+
+        // Poll the same job here and after handoff. Until then its result and any panic
+        // belong to the request, and there is no entry in the background registry.
+        let mut work = Box::pin(work);
+        let completed = tokio::select! {
+            biased;
+            result = &mut work => Some(result),
+            () = cancel.cancelled() => {
+                execution_cancel.cancel();
+                Some(work.as_mut().await)
+            }
+            () = tokio::time::sleep_until((started + limit).into()) => None,
+        };
+        if let Some(result) = completed {
+            drop(slot);
+            return result.outcome();
         }
-        drop(slot);
-        result.outcome()
+        match slot.start(
+            p.name,
+            execution_cancel.clone(),
+            activity,
+            &cancel,
+            call_deadline,
+        ) {
+            Ok(task) => hand_off(p.name, task, work, Some(limit)),
+            Err(error) => {
+                // A failed handoff still owns the slot until the running job is stopped.
+                execution_cancel.cancel();
+                let mut result = work.await;
+                result.fail(error);
+                drop(slot);
+                result.outcome()
+            }
+        }
     }
 
     async fn prepare_turn(
@@ -808,6 +846,36 @@ fn ambiguous_thread_failure() -> Failure {
         FailureKind::InvalidRequest,
         "Multiple starts reported this thread_id with conflicting settings. Start a new session instead.",
     )
+}
+
+fn hand_off(
+    provider: &str,
+    task: BackgroundTask,
+    work: impl Future<Output = Envelope> + Send + 'static,
+    wait_limit: Option<Duration>,
+) -> ToolOutcome {
+    let response = running_handle(provider, task.handle(), wait_limit);
+    tokio::spawn(async move {
+        task.finish(work.await.finalize());
+    });
+    response
+}
+
+fn running_handle(provider: &str, handle: &str, wait_limit: Option<Duration>) -> ToolOutcome {
+    let mut response = json!({
+        "schema_version": 1,
+        "handle": handle,
+        "state": "running",
+        "provider": provider,
+    });
+    if let Some(limit) = wait_limit {
+        response["wait_limit_ms"] = json!(limit.as_millis());
+        response["reason"] = json!(ANTIGRAVITY_WAIT_REASON);
+    }
+    ToolOutcome {
+        is_error: false,
+        text: response.to_string(),
+    }
 }
 
 fn busy_failure() -> Failure {

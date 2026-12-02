@@ -241,8 +241,12 @@ For example, Claude Code can call `codex` with a `prompt`, then call `codex-repl
 new prompt and the `thread_id` from `reported.thread_id`.
 
 Calls wait for a result by default. Set `wait` to `false` to get a background handle, pass
-it in the `handles` list to `await`, or pass it as `handle` to `cancel`. An `await` call
-waits up to 20 seconds. If the task is still running, call `await` again on the same server.
+it in the `handles` list to `await`, or pass it as `handle` to `cancel`. Under
+`--client antigravity`, a `wait: true` call still running after 170 seconds returns a background
+handle if preflight has finished. If preflight is still pending, the call reports a timeout.
+The limit is below the three-minute cutoff measured on `agy` 1.5.21. Later versions may change
+that cutoff. Ending the MCP connection cancels and drains handed-off delegations.
+An `await` call waits up to 20 seconds. If the task is still running, call `await` again on the same server.
 If `await` returns `expired`, the result body is gone. Its tombstone, while available, includes
 the terminal state and any provider thread ID. After a server restart, old handles return `unknown`.
 The [architecture](docs/architecture.md) describes results, provider permissions and session limits.
