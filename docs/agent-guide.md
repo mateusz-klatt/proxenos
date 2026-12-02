@@ -19,13 +19,13 @@ than the calling client, plus `await`, `cancel`, and `usage`.
   [Provider behavior](architecture.md#d5-six-providers-each-with-the-same-four-seams)
 
 `mode`, `expert`, and `instructions` are guidance. New delegations default to `access: "full"`,
-including those started in advisory mode. For a consultation that needs write restrictions,
-choose a provider and an environment that supply them.
+including those started in advisory mode. For consultations that require operating-system write
+isolation, choose an environment that enforces it.
 
 | Provider tool | Effect of `access` |
 | --- | --- |
 | `codex` | `read-only` selects the CLI's read-only sandbox. `full` selects its unrestricted sandbox mode. |
-| `claude` | `read-only` selects plan mode and forwards project and local deny rules. `full` bypasses permission prompts. |
+| `claude` | `read-only` applies plan mode as a Claude Code policy. `--setting-sources user` skips project and local sandbox settings. Proxenos forwards project and local `permissions.deny` rules separately. `full` bypasses permission prompts. |
 | `antigravity` | `read-only` denies shell permission in print mode. File writes, search and URL fetching can still be available. `full` requests that the CLI skip permission checks. |
 | `kimi`, `copilot`, `grok` | Only `full` is supported. Consider the CLI's own controls and workspace isolation before use. |
 
