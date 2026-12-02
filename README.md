@@ -5,6 +5,11 @@ Antigravity CLI, Kimi Code, Grok CLI or GitHub Copilot CLI hands a task to anoth
 provider CLI and gets the answer back in the same conversation. (In a Greek city, a proxenos
 looked after envoys from other cities.)
 
+![Proxenos 0.1.3 doctor output and a recorded Agy response](docs/demo/proxenos.webp)
+
+*Proxenos 0.1.3 with a direct stdio MCP client using `--client codex`. The last scene
+replays a recorded Agy response.*
+
 One Rust process per client serves every other installed provider CLI, where claude-delegator
 runs one Node.js bridge per provider. Proxenos supervises each delegated process tree with a
 deadline and cleanup, and separates what it `observed` from what the provider `reported`. On
