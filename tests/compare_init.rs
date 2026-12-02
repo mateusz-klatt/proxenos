@@ -1,7 +1,7 @@
 #![cfg(feature = "test-tools")]
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Mutex;
@@ -18,9 +18,9 @@ const REVISION: &str = "2024-11-05";
 // descriptor to that executable until exec. Linux rejects a concurrent exec with ETXTBSY.
 static COPY_OR_SPAWN: Mutex<()> = Mutex::new(());
 
-fn spawn(command: &mut Command) -> Child {
+fn spawn(command: &mut Command) -> io::Result<Child> {
     let _guard = COPY_OR_SPAWN.lock().unwrap();
-    command.spawn().unwrap()
+    command.spawn()
 }
 
 fn output(command: &mut Command) -> Output {
@@ -30,6 +30,7 @@ fn output(command: &mut Command) -> Output {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
     )
+    .unwrap()
     .wait_with_output()
     .unwrap()
 }
@@ -48,8 +49,11 @@ impl Baseline {
         // Keep the fixture peer on the build filesystem, where executables can run.
         // Each trial hard-links STUB under a different name. macOS can kill a process
         // at exec when Gatekeeper evaluates an executable with hard-link aliases.
-        let _guard = COPY_OR_SPAWN.lock().unwrap();
-        fs::copy(STUB, baseline.node()).unwrap();
+        let copied = {
+            let _guard = COPY_OR_SPAWN.lock().unwrap();
+            fs::copy(STUB, baseline.node())
+        };
+        copied.unwrap();
         baseline
     }
 
@@ -339,7 +343,8 @@ fn fixture_peer_replays_wire_bytes_until_eof() {
             .current_dir(&baseline.0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped()),
-    );
+    )
+    .unwrap();
     child
         .stdin
         .take()
