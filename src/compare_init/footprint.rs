@@ -1,5 +1,7 @@
 use std::env;
+use std::error::Error;
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
@@ -201,7 +203,7 @@ async fn exchange(
         server_name: name.to_owned(),
         server_version: version.to_owned(),
         tool_count: tools.len(),
-        tree: platform::sample(root)?,
+        tree: at_stage("sampling startup process tree", platform::sample(root))?,
     })
 }
 
@@ -216,7 +218,7 @@ async fn idle_samples(
         let mut due = first;
         for sample in &mut samples {
             sleep_until(due).await;
-            *sample = platform::sample(root)?;
+            *sample = at_stage("sampling idle process tree", platform::sample(root))?;
             due += IDLE_INTERVAL;
         }
         Ok(samples)
@@ -225,20 +227,51 @@ async fn idle_samples(
     tokio::select! {
         samples = collect => samples,
         drained = tokio::io::copy(output, &mut sink) => {
-            drained?;
+            at_stage("draining idle server stdout", drained)?;
             Err("server closed stdout while idle".into())
         }
     }
 }
 
+#[derive(Debug)]
+struct StageError {
+    stage: &'static str,
+    cause: Box<dyn Error>,
+}
+
+impl fmt::Display for StageError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}: {}", self.stage, self.cause)
+    }
+}
+
+impl Error for StageError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
+fn at_stage<T, E>(stage: &'static str, result: std::result::Result<T, E>) -> Result<T>
+where
+    E: Into<Box<dyn Error>>,
+{
+    result.map_err(|cause| {
+        Box::new(StageError {
+            stage,
+            cause: cause.into(),
+        }) as Box<dyn Error>
+    })
+}
+
 async fn bounded<T>(
-    stage: &str,
+    stage: &'static str,
     limit: Duration,
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    timeout(limit, work)
+    let result = timeout(limit, work)
         .await
-        .map_err(|_| format!("timed out {stage}"))?
+        .map_err(|_| format!("timed out during {stage}"))?;
+    at_stage(stage, result)
 }
 
 async fn measure(
@@ -254,13 +287,13 @@ async fn measure(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     let start = Instant::now();
-    let mut child = command.spawn()?;
+    let mut child = at_stage("spawning server", command.spawn())?;
     let root = child.id().expect("new child has a process ID");
     let mut input = child.stdin.take().expect("piped stdin");
     let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
     let result: Result<_> = async {
         let startup = bounded(
-            "waiting for initialize or tools/list",
+            "MCP startup",
             LIMIT,
             exchange(&mut input, &mut output, start, request, root),
         )
@@ -270,7 +303,7 @@ async fn measure(
             None => None,
         };
         drop(input);
-        bounded("waiting for server shutdown", LIMIT, async {
+        bounded("server shutdown", LIMIT, async {
             tokio::io::copy(&mut output, &mut tokio::io::sink()).await?;
             if !child.wait().await?.success() {
                 return Err("server exited unsuccessfully".into());
@@ -336,26 +369,70 @@ pub(super) async fn run(args: &[OsString]) -> Result<ExitCode> {
             measure_target(target, &request, Duration::from_secs(idle_seconds.into())).await?,
         );
     }
-    write_report(&json!({
+    let report = json!({
         "schema_version": 1, "scenario": "startup_and_idle_footprint",
         "os": env::consts::OS, "architecture": env::consts::ARCH, "protocol_revision": REVISION,
         "memory_counters": platform::COUNTERS, "idle_seconds": idle_seconds,
         "idle_sample_interval_seconds": IDLE_INTERVAL.as_secs(), "targets": results,
-    }))?;
+    });
+    at_stage("writing footprint report", write_report(&report))?;
     Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::ReadBuf;
+
+    struct BrokenStdout;
+
+    impl AsyncRead for BrokenStdout {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::from_raw_os_error(5)))
+        }
+    }
 
     #[tokio::test]
-    async fn stalled_io_reports_the_stage_when_the_deadline_expires() {
-        let stalled = std::future::pending::<Result<()>>();
-        let failure = bounded("testing a stalled peer", Duration::ZERO, stalled).await;
+    async fn idle_stdout_read_failure_keeps_the_stage_and_native_error() {
+        let failure = idle_samples(&mut BrokenStdout, std::process::id(), LIMIT)
+            .await
+            .unwrap_err();
+        let source = failure
+            .source()
+            .unwrap()
+            .downcast_ref::<io::Error>()
+            .unwrap();
+        assert_eq!(source.raw_os_error(), Some(5));
+        assert_eq!(
+            failure.to_string(),
+            format!("draining idle server stdout: {source}")
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_io_returns_a_value_or_reports_its_stage_on_timeout() {
+        let work = |stalls| async move {
+            if stalls {
+                std::future::pending::<()>().await;
+            }
+            Ok(42)
+        };
+        assert_eq!(
+            bounded("MCP startup", LIMIT, work(false)).await.unwrap(),
+            42
+        );
+
+        let failure = bounded("MCP startup", Duration::ZERO, work(true)).await;
         assert_eq!(
             failure.unwrap_err().to_string(),
-            "timed out testing a stalled peer"
+            "timed out during MCP startup"
         );
     }
 

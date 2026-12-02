@@ -303,6 +303,31 @@ mod supported {
     }
 
     #[test]
+    fn a_closed_report_pipe_reports_a_write_failure() {
+        let fixture = Fixture::new();
+        let script = fixture.write(
+            "closed-report",
+            json!({
+                "reply": format!("{}\n", initialize()),
+                "tools_reply": format!("{}\n", listed()),
+            }),
+        );
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = fixture
+            .command()
+            .args(["--idle-seconds", "0", "--target", "peer", "--"])
+            .arg(fixture.executable())
+            .arg(script)
+            .stdout(writer)
+            .output()
+            .unwrap();
+
+        assert_eq!(out.status.code(), Some(1));
+        assert_failure(out, "writing footprint report");
+    }
+
+    #[test]
     fn invalid_setup_stops_before_a_session_starts() {
         let fixture = Fixture::new();
         for args in [
@@ -376,7 +401,10 @@ mod supported {
             !diagnostic.contains("fixture target diagnostic"),
             "{diagnostic}"
         );
-        assert_failure(out, "hung-peer cold session: invalid initialize response");
+        assert_failure(
+            out,
+            "hung-peer cold session: MCP startup: invalid initialize response",
+        );
     }
 
     #[test]
@@ -422,7 +450,7 @@ mod supported {
                 "tools_reply": format!("{}\n", listed()),
                 "exit_code": 9,
             }),
-            "server exited unsuccessfully",
+            "server shutdown: server exited unsuccessfully",
         );
     }
 }
