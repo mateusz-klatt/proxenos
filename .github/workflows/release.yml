@@ -241,8 +241,7 @@ jobs:
           readelf -h dist/proxenos_x86_64-unknown-linux-musl/proxenos | grep -q 'X86-64'
           readelf -h dist/proxenos_aarch64-unknown-linux-musl/proxenos | grep -q 'AArch64'
           ./dist/proxenos_x86_64-unknown-linux-musl/proxenos --version | grep -E '^proxenos '
-          python3 -I scripts/verify_pe_icons.py --ico assets/proxenos.ico --machine 0x8664 --check-version dist/proxenos_x86_64-pc-windows-gnu/proxenos.exe
-          python3 -I scripts/verify_pe_icons.py --ico assets/proxenos.ico --machine 0xAA64 --check-version dist/proxenos_aarch64-pc-windows-gnullvm/proxenos.exe
+          python3 -I scripts/verify_pe_icons.py
           python3 -I - <<'PY'
           import hashlib
           import json
@@ -584,8 +583,7 @@ jobs:
           readelf -h dist/proxenos_x86_64-unknown-linux-musl/proxenos | grep -q 'X86-64'
           readelf -h dist/proxenos_aarch64-unknown-linux-musl/proxenos | grep -q 'AArch64'
           test "$(./dist/proxenos_x86_64-unknown-linux-musl/proxenos --version)" = "proxenos $RELEASE_VERSION"
-          python3 -I scripts/verify_pe_icons.py --ico assets/proxenos.ico --machine 0x8664 --check-version dist/proxenos_x86_64-pc-windows-gnu/proxenos.exe
-          python3 -I scripts/verify_pe_icons.py --ico assets/proxenos.ico --machine 0xAA64 --check-version dist/proxenos_aarch64-pc-windows-gnullvm/proxenos.exe
+          python3 -I scripts/verify_pe_icons.py
           echo "linux-amd64-sha256=$(sha256sum dist/proxenos_x86_64-unknown-linux-musl/proxenos | awk '{print $1}')" >> "$GITHUB_OUTPUT"
           echo "linux-arm64-sha256=$(sha256sum dist/proxenos_aarch64-unknown-linux-musl/proxenos | awk '{print $1}')" >> "$GITHUB_OUTPUT"
           echo "windows-amd64-sha256=$(sha256sum dist/proxenos_x86_64-pc-windows-gnu/proxenos.exe | awk '{print $1}')" >> "$GITHUB_OUTPUT"

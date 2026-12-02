@@ -3,6 +3,7 @@
 
 Release verification tool invoked in isolation (`python3 -I`) by
 `.github/workflows/release.yml` to check cross-built `proxenos.exe` binaries.
+It reads the checked-in icon and the two expected build paths from its checkout.
 
 Stricter than the inline checks it replaced
 ------------------------------------------
@@ -42,6 +43,10 @@ DIR_FLAG = 0x8000_0000
 PE32_MAGIC = 0x010B
 PE32_PLUS_MAGIC = 0x020B
 VS_FFI_SIGNATURE = 0xFEEF_04BD
+WINDOWS_BINARIES = (
+    ("dist/proxenos_x86_64-pc-windows-gnu/proxenos.exe", 0x8664),
+    ("dist/proxenos_aarch64-pc-windows-gnullvm/proxenos.exe", 0xAA64),
+)
 
 
 class IconVerificationError(AssertionError):
@@ -249,66 +254,49 @@ def verify_version_resource(path: Path | str, resources: dict[tuple[int, int, in
 
 
 def verify_pe(
-    path: Path,
+    data: bytes,
     ico_bytes: bytes,
     *,
+    label: str = "<pe>",
     expected_machine: int | None = None,
     check_version: bool = False,
 ) -> None:
     """Verify a PE executable's icon group (and optionally machine type and `RT_VERSION`)."""
-    data = path.read_bytes()
-    resources = parse_pe_resources(data, path=path, expected_machine=expected_machine)
-    verify_icon_group(path, resources, ico_bytes)
+    resources = parse_pe_resources(data, path=label, expected_machine=expected_machine)
+    verify_icon_group(label, resources, ico_bytes)
     if check_version:
-        verify_version_resource(path, resources)
+        verify_version_resource(label, resources)
         ico_count = struct.unpack_from("<H", ico_bytes, 4)[0]
         for idx in range(ico_count):
             size, off = struct.unpack_from("<II", ico_bytes, 6 + idx * 16 + 8)
             if resources.get((RT_ICON, idx + 1, LANG_EN_US)) != ico_bytes[off : off + size]:
-                raise IconVerificationError(f"{path}: RT_ICON {idx + 1} mismatch")
+                raise IconVerificationError(f"{label}: RT_ICON {idx + 1} mismatch")
 
 
-def _parse_int(value: str) -> int:
-    return int(value, 0)
+def _read_release_file(checkout: Path, name: str) -> bytes:
+    path = checkout / name
+    resolved = path.resolve(strict=True)
+    if resolved != path or not resolved.is_file():
+        raise IconVerificationError(f"{name}: expected a regular file at the build path")
+    return resolved.read_bytes()
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify Windows PE RT_GROUP_ICON / RT_ICON resources against an .ico file."
+        description="Verify both Proxenos Windows builds in dist against assets/proxenos.ico."
     )
-    parser.add_argument(
-        "pe_paths",
-        nargs="+",
-        type=Path,
-        help="Path(s) to Windows PE executable(s) to verify.",
-    )
-    parser.add_argument(
-        "--ico",
-        type=Path,
-        default=Path("assets/proxenos.ico"),
-        help="Reference .ico file (default: assets/proxenos.ico).",
-    )
-    parser.add_argument(
-        "--machine",
-        type=_parse_int,
-        default=None,
-        help="Expected COFF machine type (e.g. 0x8664 or 0xAA64).",
-    )
-    parser.add_argument(
-        "--check-version",
-        action="store_true",
-        help="Also verify RT_VERSION and sequential RT_ICON IDs 1..N.",
-    )
-    args = parser.parse_args(argv)
+    parser.parse_args(argv)
 
     try:
-        ico_bytes = args.ico.read_bytes()
-        for pe_path in args.pe_paths:
+        checkout = Path(__file__).resolve().parents[1]
+        ico_bytes = _read_release_file(checkout, "assets/proxenos.ico")
+        for name, machine in WINDOWS_BINARIES:
             verify_pe(
-                pe_path,
+                _read_release_file(checkout, name),
                 ico_bytes,
-                expected_machine=args.machine,
-                check_version=args.check_version,
+                label=name,
+                expected_machine=machine,
+                check_version=True,
             )
     except (IconVerificationError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)

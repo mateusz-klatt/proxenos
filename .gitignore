@@ -2,5 +2,6 @@
 /dist/
 .DS_Store
 lcov.info
+python-coverage.xml
 __pycache__/
 *.py[cod]

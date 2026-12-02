@@ -8,16 +8,21 @@ and optionally writes the exact same PE fixtures plus the extracted PowerShell
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr
 from dataclasses import dataclass
 import importlib.util
+import io
 import json
 from pathlib import Path
 import re
+import runpy
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ICO_PATH = REPO_ROOT / "assets" / "proxenos.ico"
@@ -497,10 +502,10 @@ class VerifyPeIconsTests(unittest.TestCase):
                 pe_path = tmp_dir / entry["file"]
                 with self.subTest(case=entry["name"]):
                     if entry["expect_ok"]:
-                        verify_pe_icons.verify_pe(pe_path, self.ico_bytes, check_version=True)
+                        verify_pe_icons.verify_pe(pe_path.read_bytes(), self.ico_bytes, check_version=True)
                     else:
                         with self.assertRaises(IconVerificationError) as ctx:
-                            verify_pe_icons.verify_pe(pe_path, self.ico_bytes, check_version=True)
+                            verify_pe_icons.verify_pe(pe_path.read_bytes(), self.ico_bytes, check_version=True)
                         self.assertIn(entry["expected_error"], str(ctx.exception))
 
     def test_rejects_unexpected_optional_header_magic(self) -> None:
@@ -510,8 +515,64 @@ class VerifyPeIconsTests(unittest.TestCase):
             pe_path = Path(tmp) / "bad_magic.exe"
             pe_path.write_bytes(bytes(pe))
             with self.assertRaises(IconVerificationError) as ctx:
-                verify_pe_icons.verify_pe(pe_path, self.ico_bytes)
+                verify_pe_icons.verify_pe(pe_path.read_bytes(), self.ico_bytes)
             self.assertIn("unexpected PE optional header magic 0x9999", str(ctx.exception))
+
+    def test_reports_which_pe_header_is_missing_or_incomplete(self) -> None:
+        pe = _make_pe_from_parts(self.base_icons, bytes(self.base_group))
+        optional_header = 0x40 + 24
+        section_table = optional_header + 240
+        for size, diagnostic in (
+            (0x40, "missing PE signature"),
+            (optional_header + 2, "truncated PE optional header"),
+            (section_table + 8, "truncated section header 0"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                with self.assertRaisesRegex(IconVerificationError, diagnostic):
+                    verify_pe_icons.verify_pe(pe[:size], self.ico_bytes)
+
+    def test_rejects_a_resource_directory_with_no_section_mapping(self) -> None:
+        pe = bytearray(_make_pe_from_parts(self.base_icons, bytes(self.base_group)))
+        struct.pack_into("<H", pe, 0x40 + 6, 0)  # COFF NumberOfSections.
+        with self.assertRaisesRegex(IconVerificationError, "unmapped RVA 0x1000"):
+            verify_pe_icons.verify_pe(bytes(pe), self.ico_bytes)
+
+    def test_loads_numeric_resource_leaves_and_skips_entries_at_the_wrong_depth(self) -> None:
+        pe = bytearray(
+            build_synthetic_pe(
+                [
+                    (
+                        RT_ICON,
+                        [
+                            (1, LANG_EN_US, b"icon"),
+                            (2, LANG_EN_US, b"extra"),
+                            (3, LANG_EN_US, b"extra"),
+                        ],
+                    ),
+                    (10, [(1, LANG_EN_US, b"extra")]),  # RT_RCDATA.
+                ]
+            )
+        )
+        resource_start = 0x40 + 24 + 240 + 40
+
+        def target_field(directory: int, index: int) -> int:
+            return resource_start + directory + 16 + index * 8 + 4
+
+        def directory_offset(field: int) -> int:
+            return struct.unpack_from("<I", pe, field)[0] & ~DIR_FLAG
+
+        root_extra = target_field(0, 1)
+        icon_type = directory_offset(target_field(0, 0))
+        extra_item = target_field(icon_type, 1)
+        extra_language = target_field(directory_offset(target_field(icon_type, 2)), 0)
+        # Put leaves at the type and item levels and a subdirectory at the language level.
+        struct.pack_into("<I", pe, root_extra, directory_offset(root_extra))
+        struct.pack_into("<I", pe, extra_item, directory_offset(extra_item))
+        struct.pack_into("<I", pe, extra_language, DIR_FLAG | directory_offset(extra_language))
+
+        self.assertEqual(
+            verify_pe_icons.parse_pe_resources(bytes(pe)), {(RT_ICON, 1, LANG_EN_US): b"icon"}
+        )
 
     def test_rejects_resource_directory_outside_optional_header(self) -> None:
         section_va = 0x1000
@@ -565,7 +626,7 @@ class VerifyPeIconsTests(unittest.TestCase):
             pe_path = Path(tmp) / "rsrc_dd_outside_opt_header.exe"
             pe_path.write_bytes(bytes(image) + rsrc)
             with self.assertRaises(IconVerificationError) as ctx:
-                verify_pe_icons.verify_pe(pe_path, self.ico_bytes)
+                verify_pe_icons.verify_pe(pe_path.read_bytes(), self.ico_bytes)
             self.assertIn("truncated PE data directory", str(ctx.exception))
 
     def test_rejects_resource_span_extending_one_byte_past_eof(self) -> None:
@@ -581,7 +642,7 @@ class VerifyPeIconsTests(unittest.TestCase):
             pe_path = Path(tmp) / "rsrc_one_byte_past_eof.exe"
             pe_path.write_bytes(bytes(pe))
             with self.assertRaises(IconVerificationError) as ctx:
-                verify_pe_icons.verify_pe(pe_path, self.ico_bytes)
+                verify_pe_icons.verify_pe(pe_path.read_bytes(), self.ico_bytes)
             self.assertIn("RVA 0x1000 out of raw section", str(ctx.exception))
 
     def test_rejects_ico_with_nonzero_reserved_field(self) -> None:
@@ -590,7 +651,7 @@ class VerifyPeIconsTests(unittest.TestCase):
             pe_path = Path(tmp) / "valid.exe"
             pe_path.write_bytes(_make_pe_from_parts(self.base_icons, bytes(self.base_group)))
             with self.assertRaises(IconVerificationError) as ctx:
-                verify_pe_icons.verify_pe(pe_path, bad_ico)
+                verify_pe_icons.verify_pe(pe_path.read_bytes(), bad_ico)
             self.assertIn("ICO idReserved is 1, expected 0", str(ctx.exception))
 
     def test_rejects_ico_with_non_icon_type(self) -> None:
@@ -599,7 +660,7 @@ class VerifyPeIconsTests(unittest.TestCase):
             pe_path = Path(tmp) / "valid.exe"
             pe_path.write_bytes(_make_pe_from_parts(self.base_icons, bytes(self.base_group)))
             with self.assertRaises(IconVerificationError) as ctx:
-                verify_pe_icons.verify_pe(pe_path, bad_ico)
+                verify_pe_icons.verify_pe(pe_path.read_bytes(), bad_ico)
             self.assertIn("ICO idType is 2, expected 1 (icon)", str(ctx.exception))
 
     def test_rejects_zero_frame_ico_with_zero_count_group(self) -> None:
@@ -610,8 +671,19 @@ class VerifyPeIconsTests(unittest.TestCase):
             pe_path = Path(tmp) / "zero_frames.exe"
             pe_path.write_bytes(pe_bytes)
             with self.assertRaises(IconVerificationError) as ctx:
-                verify_pe_icons.verify_pe(pe_path, empty_ico)
+                verify_pe_icons.verify_pe(pe_path.read_bytes(), empty_ico)
             self.assertIn("ICO idCount is 0, expected at least 1 frame", str(ctx.exception))
+
+    def test_distinguishes_incomplete_ico_directory_and_frame_bytes(self) -> None:
+        pe = _make_pe_from_parts(self.base_icons, bytes(self.base_group))
+        size, offset = struct.unpack_from("<II", self.ico_bytes, 6 + 8)
+        for ico, diagnostic in (
+            (self.ico_bytes[:6], "ICO directory truncated"),
+            (self.ico_bytes[: offset + size - 1], "ICO frame 0 is out of range"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                with self.assertRaisesRegex(IconVerificationError, diagnostic):
+                    verify_pe_icons.verify_pe(pe, ico)
 
     def test_checks_machine_version_and_sequential_icon_ids(self) -> None:
         pe_aarch64 = _make_pe_from_parts(self.base_icons, bytes(self.base_group), machine=0xAA64)
@@ -629,30 +701,30 @@ class VerifyPeIconsTests(unittest.TestCase):
             arm64_path = tmp_dir / "arm64.exe"
             arm64_path.write_bytes(pe_aarch64)
             verify_pe_icons.verify_pe(
-                arm64_path, self.ico_bytes, expected_machine=0xAA64, check_version=True
+                arm64_path.read_bytes(), self.ico_bytes, expected_machine=0xAA64, check_version=True
             )
             with self.assertRaises(IconVerificationError) as ctx:
-                verify_pe_icons.verify_pe(arm64_path, self.ico_bytes, expected_machine=0x8664)
+                verify_pe_icons.verify_pe(arm64_path.read_bytes(), self.ico_bytes, expected_machine=0x8664)
             self.assertIn("wrong PE machine 0xaa64, expected 0x8664", str(ctx.exception))
 
             no_ver_path = tmp_dir / "no_version.exe"
             no_ver_path.write_bytes(no_version)
-            verify_pe_icons.verify_pe(no_ver_path, self.ico_bytes, check_version=False)
+            verify_pe_icons.verify_pe(no_ver_path.read_bytes(), self.ico_bytes, check_version=False)
             with self.assertRaises(IconVerificationError) as ctx:
-                verify_pe_icons.verify_pe(no_ver_path, self.ico_bytes, check_version=True)
+                verify_pe_icons.verify_pe(no_ver_path.read_bytes(), self.ico_bytes, check_version=True)
             self.assertIn("missing RT_VERSION", str(ctx.exception))
 
             non_seq_path = tmp_dir / "non_seq.exe"
             non_seq_path.write_bytes(pe_non_seq)
-            verify_pe_icons.verify_pe(non_seq_path, self.ico_bytes, check_version=False)
+            verify_pe_icons.verify_pe(non_seq_path.read_bytes(), self.ico_bytes, check_version=False)
             with self.assertRaises(IconVerificationError) as ctx:
-                verify_pe_icons.verify_pe(non_seq_path, self.ico_bytes, check_version=True)
+                verify_pe_icons.verify_pe(non_seq_path.read_bytes(), self.ico_bytes, check_version=True)
             self.assertIn("RT_ICON 1 mismatch", str(ctx.exception))
 
             no_rsrc_path = tmp_dir / "no_rsrc.exe"
             no_rsrc_path.write_bytes(no_rsrc)
             with self.assertRaises(IconVerificationError) as ctx:
-                verify_pe_icons.verify_pe(no_rsrc_path, self.ico_bytes)
+                verify_pe_icons.verify_pe(no_rsrc_path.read_bytes(), self.ico_bytes)
             self.assertIn("missing PE .rsrc directory", str(ctx.exception))
 
             no_ffi_pe = build_synthetic_pe(
@@ -665,7 +737,7 @@ class VerifyPeIconsTests(unittest.TestCase):
             no_ffi_path = tmp_dir / "no_ffi.exe"
             no_ffi_path.write_bytes(no_ffi_pe)
             with self.assertRaises(IconVerificationError) as ctx:
-                verify_pe_icons.verify_pe(no_ffi_path, self.ico_bytes, check_version=True)
+                verify_pe_icons.verify_pe(no_ffi_path.read_bytes(), self.ico_bytes, check_version=True)
             self.assertIn("missing VS_FIXEDFILEINFO", str(ctx.exception))
 
             no_orig_pe = build_synthetic_pe(
@@ -678,67 +750,77 @@ class VerifyPeIconsTests(unittest.TestCase):
             no_orig_path = tmp_dir / "no_orig.exe"
             no_orig_path.write_bytes(no_orig_pe)
             with self.assertRaises(IconVerificationError) as ctx:
-                verify_pe_icons.verify_pe(no_orig_path, self.ico_bytes, check_version=True)
+                verify_pe_icons.verify_pe(no_orig_path.read_bytes(), self.ico_bytes, check_version=True)
             self.assertIn("missing OriginalFilename", str(ctx.exception))
 
             bad_mz_path = tmp_dir / "bad_mz.exe"
             bad_mz_path.write_bytes(b"NOPE" * 32)
             with self.assertRaises(IconVerificationError) as ctx:
-                verify_pe_icons.verify_pe(bad_mz_path, self.ico_bytes)
+                verify_pe_icons.verify_pe(bad_mz_path.read_bytes(), self.ico_bytes)
             self.assertIn("missing MZ header", str(ctx.exception))
 
             with self.assertRaises(IconVerificationError) as ctx:
-                verify_pe_icons.verify_pe(arm64_path, b"short")
+                verify_pe_icons.verify_pe(arm64_path.read_bytes(), b"short")
             self.assertIn("ICO is truncated", str(ctx.exception))
 
-    def test_cli_isolated_mode_accepts_valid_and_reports_specific_error_on_stderr(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
-            valid_path = tmp_dir / "valid.exe"
-            valid_path.write_bytes(_make_pe_from_parts(self.base_icons, bytes(self.base_group)))
-
-            ok = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    str(VERIFIER_PATH),
-                    "--ico",
-                    str(ICO_PATH),
-                    "--machine",
-                    "0x8664",
-                    "--check-version",
-                    str(valid_path),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
+    def write_release_fixtures(self, checkout: Path) -> tuple[Path, Path]:
+        ico_path = checkout / "assets/proxenos.ico"
+        ico_path.parent.mkdir(parents=True)
+        ico_path.write_bytes(self.ico_bytes)
+        amd64 = checkout / "dist/proxenos_x86_64-pc-windows-gnu/proxenos.exe"
+        arm64 = checkout / "dist/proxenos_aarch64-pc-windows-gnullvm/proxenos.exe"
+        for binary, machine in ((amd64, 0x8664), (arm64, 0xAA64)):
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(
+                _make_pe_from_parts(self.base_icons, bytes(self.base_group), machine=machine)
             )
+        return amd64, arm64
+
+    def test_cli_isolated_mode_verifies_both_binaries_relative_to_script(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp) / "checkout"
+            amd64, arm64 = self.write_release_fixtures(checkout)
+            script = checkout / "scripts/verify_pe_icons.py"
+            script.parent.mkdir()
+            shutil.copyfile(VERIFIER_PATH, script)
+            cmd = [sys.executable, "-I", str(script)]
+
+            ok = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, check=False)
             self.assertEqual(ok.returncode, 0, msg=ok.stderr)
             self.assertEqual(ok.stdout, "")
+            self.assertEqual(ok.stderr, "")
 
-            bad_group = bytearray(self.base_group)
-            bad_group[9] = 7
-            bad_path = tmp_dir / "bad_reserved.exe"
-            bad_path.write_bytes(_make_pe_from_parts(self.base_icons, bytes(bad_group)))
-            fail = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    str(VERIFIER_PATH),
-                    "--ico",
-                    str(ICO_PATH),
-                    "--machine",
-                    "0x8664",
-                    "--check-version",
-                    str(bad_path),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            arm64.write_bytes(amd64.read_bytes())
+            fail = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, check=False)
             self.assertEqual(fail.returncode, 1)
             self.assertEqual(fail.stdout, "")
-            self.assertIn("GRPICONDIR entry 0 bReserved is 7, expected 0", fail.stderr)
+            self.assertIn("wrong PE machine 0x8664, expected 0xaa64", fail.stderr)
+
+    def test_cli_rejects_file_arguments(self) -> None:
+        with mock.patch.object(sys, "argv", [str(VERIFIER_PATH), "example.exe"]):
+            with redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as failure:
+                    runpy.run_path(str(VERIFIER_PATH), run_name="__main__")
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("unrecognized arguments: example.exe", stderr.getvalue())
+
+    def test_main_reports_missing_and_non_file_release_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp)
+            _, arm64 = self.write_release_fixtures(checkout)
+            script = checkout / "scripts/verify_pe_icons.py"
+            with mock.patch.object(verify_pe_icons, "__file__", str(script)):
+                self.assertEqual(verify_pe_icons.main([]), 0)
+
+                arm64.unlink()
+                with redirect_stderr(io.StringIO()) as missing_error:
+                    self.assertEqual(verify_pe_icons.main([]), 1)
+                self.assertIn("proxenos_aarch64-pc-windows-gnullvm", missing_error.getvalue())
+
+                arm64.mkdir()
+                with redirect_stderr(io.StringIO()) as directory_error:
+                    self.assertEqual(verify_pe_icons.main([]), 1)
+                self.assertIn("expected a regular file", directory_error.getvalue())
 
     def test_extracts_powershell_verifier_from_release_workflow(self) -> None:
         ps1 = extract_powershell_verifier(RELEASE_YML_PATH)
