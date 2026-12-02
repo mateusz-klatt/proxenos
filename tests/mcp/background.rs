@@ -1717,11 +1717,48 @@ fn rejected_antigravity_handoff_stops_the_child_and_releases_capacity() {
     assert!(server.finish().0.success());
 }
 
+fn await_antigravity_terminal(
+    server: &mut Server,
+    next_id: &mut i64,
+    handle: &str,
+    wait_limit_ms: u64,
+) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "delegation {handle} did not finish"
+        );
+        let id = *next_id;
+        *next_id += 1;
+        server.start_call(id, "await", json!({"handles": [handle]}));
+        let response = loop {
+            let frame = server
+                .next_frame(deadline)
+                .unwrap_or_else(|| panic!("no await response for delegation {handle}"));
+            if frame["id"] == id {
+                break frame;
+            }
+        };
+        let body: Value = serde_json::from_str(text(&response)).unwrap();
+        assert_ne!(response["result"]["isError"], true, "{body}");
+        assert_eq!(body["wait_limit_ms"], wait_limit_ms, "{body}");
+        if body["satisfied"] == true {
+            assert_eq!(body["timed_out"], false, "{body}");
+            return body;
+        }
+        assert_eq!(body["satisfied"], false, "{body}");
+        assert_eq!(body["timed_out"], true, "{body}");
+        assert_eq!(body["results"][0]["state"], "running", "{body}");
+    }
+}
+
 #[test]
-fn antigravity_wait_bound_returns_result_when_fast_and_hands_off_when_slow() {
+fn antigravity_wait_bound_hands_off_a_pending_delegation() {
+    // The stubs stay running until released or stopped, so this bound can
+    // leave room for provider discovery, launch and cleanup on a busy host.
+    const WAIT_LIMIT_MS: u64 = 1_000;
     let fleet = Fleet::new(&["kimi"]);
-    let mut fast = kimi_turn("fast answer");
-    fast["sleep_ms"] = json!(50);
 
     let start_lock_path = fleet.root.join("agy-start.lock");
     let start_release = fleet.root.join("agy-start.go");
@@ -1738,30 +1775,23 @@ fn antigravity_wait_bound_returns_result_when_fast_and_hands_off_when_slow() {
     let mut shutdown_step = kimi_turn("the connection will close");
     shutdown_step["hold_file"] = json!(shutdown_lock_path);
     shutdown_step["sleep_ms"] = json!(60_000);
-    fleet.script("kimi", json!([fast, slow_start, slow_reply, shutdown_step]));
+    fleet.script("kimi", json!([slow_start, slow_reply, shutdown_step]));
 
     let mut command = fleet.command("antigravity");
-    command.env("PROXENOS_TEST_ANTIGRAVITY_WAIT_LIMIT_MS", "300");
+    command.env(
+        "PROXENOS_TEST_ANTIGRAVITY_WAIT_LIMIT_MS",
+        WAIT_LIMIT_MS.to_string(),
+    );
     let mut server = Server::start_command(command);
     server.initialize("2025-11-25");
 
-    // 1. Fast wait: true call completes before the bound and returns the full envelope directly.
-    let (fast_body, fast_err) = raw_call(&mut server, 1, "kimi", json!({"prompt": "fast"}));
-    assert!(!fast_err, "{fast_body}");
-    assert_eq!(fast_body["observed"]["state"], "finished", "{fast_body}");
-    assert_eq!(
-        fast_body["reported"]["content"], "fast answer",
-        "{fast_body}"
-    );
-    assert!(fast_body.get("handle").is_none(), "{fast_body}");
-
-    // 2. Slow wait: true start exceeds the bound and hands off a running background handle.
+    // A held wait: true start exceeds the bound and hands off a running handle.
     let (handoff, handoff_err) = raw_call(&mut server, 2, "kimi", json!({"prompt": "slow start"}));
     assert!(!handoff_err, "{handoff}");
     assert_eq!(handoff["schema_version"], 1, "{handoff}");
     assert_eq!(handoff["state"], "running", "{handoff}");
     assert_eq!(handoff["provider"], "kimi", "{handoff}");
-    assert_eq!(handoff["wait_limit_ms"], 300, "{handoff}");
+    assert_eq!(handoff["wait_limit_ms"], WAIT_LIMIT_MS, "{handoff}");
     let reason = handoff["reason"].as_str().unwrap();
     assert!(
         reason.contains("3-minute") && reason.contains("await"),
@@ -1783,15 +1813,12 @@ fn antigravity_wait_bound_returns_result_when_fast_and_hands_off_when_slow() {
     assert!(!waiting_err, "{waiting}");
     assert_eq!(waiting["satisfied"], false, "{waiting}");
     assert_eq!(waiting["timed_out"], true, "{waiting}");
-    assert_eq!(waiting["wait_limit_ms"], 300, "{waiting}");
+    assert_eq!(waiting["wait_limit_ms"], WAIT_LIMIT_MS, "{waiting}");
     assert_eq!(waiting["results"][0]["state"], "running", "{waiting}");
 
     fs::write(&start_release, []).unwrap();
-    let (done, done_err) = raw_call(&mut server, 4, "await", json!({"handles": [&handle]}));
-    assert!(!done_err, "{done}");
-    assert_eq!(done["satisfied"], true, "{done}");
-    assert_eq!(done["timed_out"], false, "{done}");
-    assert_eq!(done["wait_limit_ms"], 300, "{done}");
+    let mut next_await_id = 20;
+    let done = await_antigravity_terminal(&mut server, &mut next_await_id, &handle, WAIT_LIMIT_MS);
     assert_eq!(done["results"][0]["state"], "finished", "{done}");
     assert_eq!(
         done["results"][0]["result"]["reported"]["content"], "slow start answer",
@@ -1803,7 +1830,7 @@ fn antigravity_wait_bound_returns_result_when_fast_and_hands_off_when_slow() {
     );
     wait_until("finished start releases lock", || is_free(&start_lock));
 
-    // 3. Slow wait: true -reply also hands off at the bound and can be stopped with cancel.
+    // Slow wait: true -reply also hands off at the bound and can be stopped with cancel.
     let (reply_handoff, reply_err) = raw_call(
         &mut server,
         5,
@@ -1812,7 +1839,10 @@ fn antigravity_wait_bound_returns_result_when_fast_and_hands_off_when_slow() {
     );
     assert!(!reply_err, "{reply_handoff}");
     assert_eq!(reply_handoff["state"], "running", "{reply_handoff}");
-    assert_eq!(reply_handoff["wait_limit_ms"], 300, "{reply_handoff}");
+    assert_eq!(
+        reply_handoff["wait_limit_ms"], WAIT_LIMIT_MS,
+        "{reply_handoff}"
+    );
     let reply_handle = reply_handoff["handle"].as_str().unwrap().to_owned();
     let reply_lock = lock_file(&reply_lock_path);
     assert!(!is_free(&reply_lock));
@@ -1821,9 +1851,12 @@ fn antigravity_wait_bound_returns_result_when_fast_and_hands_off_when_slow() {
         raw_call(&mut server, 6, "cancel", json!({"handle": &reply_handle}));
     assert!(!cancel_err, "{cancelled}");
     assert_eq!(cancelled["cancel_requested"], true, "{cancelled}");
-    let (after_cancel, after_cancel_err) =
-        raw_call(&mut server, 7, "await", json!({"handles": [&reply_handle]}));
-    assert!(!after_cancel_err, "{after_cancel}");
+    let after_cancel = await_antigravity_terminal(
+        &mut server,
+        &mut next_await_id,
+        &reply_handle,
+        WAIT_LIMIT_MS,
+    );
     assert_eq!(
         after_cancel["results"][0]["state"], "cancelled",
         "{after_cancel}"
@@ -1843,7 +1876,7 @@ fn antigravity_wait_bound_returns_result_when_fast_and_hands_off_when_slow() {
         "server shutdown must stop the child"
     );
 
-    // 4. MCP notifications/cancelled before the wait bound stops the child and drains promptly.
+    // MCP notifications/cancelled before the wait bound stops the child and drains promptly.
     let cancel_fleet = Fleet::new(&["kimi"]);
     let cancel_lock_path = cancel_fleet.root.join("agy-cancel.lock");
     let mut cancel_step = kimi_turn("cancelled before bound");
@@ -1932,6 +1965,7 @@ fn antigravity_wait_bound_uses_default_170s_and_ignores_other_clients() {
     assert!(!fast_err, "{fast}");
     assert_eq!(fast["observed"]["state"], "finished", "{fast}");
     assert_eq!(fast["reported"]["content"], "default bound", "{fast}");
+    assert!(fast.get("handle").is_none(), "{fast}");
 
     let (agy_bg, agy_bg_err) = raw_call(
         &mut agy_server,
