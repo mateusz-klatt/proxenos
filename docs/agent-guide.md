@@ -14,11 +14,13 @@ than the calling client, plus `await`, `cancel`, and `usage`.
 - For implementation, choose a provider permitted to edit the workspace. Use
   `mode: "implementation"`, give the intended scope, and check its actual diff and test results.
 - Select a provider whose CLI and model have been verified on the host. Check the advertised
-  `model` and `effort` parameters for that provider. Antigravity uses a shared host lock, so another
-  provider can be a better fit for parallel work. [Provider behavior](architecture.md#d5-six-providers-each-with-the-same-four-seams)
+  `model` and `effort` parameters for that provider. Antigravity turns started by Proxenos share
+  a lock when they use the same state directory. Choose another provider for parallel work.
+  [Provider behavior](architecture.md#d5-six-providers-each-with-the-same-four-seams)
 
-`mode`, `expert`, and `instructions` are guidance. For a consultation that needs write restrictions,
-choose a provider and an environment that supply the required restrictions independently.
+`mode`, `expert`, and `instructions` are guidance. New delegations default to `access: "full"`,
+including those started in advisory mode. For a consultation that needs write restrictions,
+choose a provider and an environment that supply them.
 
 | Provider tool | Effect of `access` |
 | --- | --- |
@@ -66,9 +68,9 @@ for whether Proxenos observed the failure or classified a provider report, and a
 
 | `failure.kind` | What it means |
 | --- | --- |
-| `not_found` | The provider CLI could not be located or recognized. Check the client's `PATH` and `proxenos doctor`. |
+| `not_found` | The provider CLI could not be located. Check the client's `PATH` and `proxenos doctor`. |
 | `unsupported_launcher` | On Windows, Proxenos found an unsupported launcher format. Use a supported CLI entry point. |
-| `launch` | Discovery or process startup failed. Check the launch diagnostic. |
+| `launch` | Discovery or process startup failed. A located CLI with an unrecognized version signature also returns this failure. Check the launch diagnostic. |
 | `busy` | The server could not admit another delegation. Collect work already running or reduce concurrency. |
 | `timeout` | The turn or a stage of its execution hit a deadline. Inspect where the deadline elapsed before retrying. |
 | `cancellation` | The delegation was stopped after a cancellation. Inspect its result and workspace before retrying. |
@@ -113,3 +115,7 @@ start, while the fresh session checks which registrations the client actually lo
 removal restores the prior configuration or removes the newly created entry. Record this as a
 rehearsal and record the cutover separately when the daily profile has switched.
 [Registration and ownership](architecture.md#d10-proxenos-registers-itself-with-each-client)
+
+The isolated state directory has its own Antigravity lock. For a live Antigravity rehearsal,
+coordinate an exclusive window with the daily profile. A different provider can verify the
+Codex registration while Antigravity is in use.
