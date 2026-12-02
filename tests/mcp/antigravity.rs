@@ -355,15 +355,22 @@ fn print_status_and_permission_diagnostics_classify_only_the_failed_turn() {
     let mut server = fleet.server("claude");
     let denial = "jetski: no output produced — a tool required the \"command\" permission";
     let quota = "Quota exhausted. Quota resets at 2030-04-02T15:00:00Z.";
+    let quota_with_timeout_reason = json!({
+        "status": "ERROR", "response": "", "error": quota, "finished_reason": "print_timeout"
+    });
+    let success_with_timeout_reason = json!({
+        "status": "SUCCESS", "response": "quota exceeded", "conversation_id": ID,
+        "finished_reason": "print_timeout"
+    });
     fleet.script("agy", json!([
         {"stdout": PRINT_TIMEOUT, "code":1},
-        {"stdout":failed_json(quota), "code":1},
+        {"stdout":quota_with_timeout_reason.to_string(), "code":1},
         {"stdout":failed_json("Authentication required"), "code":1},
         {"stdout":failed_json("Invalid model selection"), "code":1},
         {"stdout":failed_json(""), "code":1},
         {"stdout":r#"{"status":"SUCCESS","response":""}"#, "stderr":denial},
         {"stdout":r#"{"status":"SUCCESS","response":"  "}"#},
-        {"stdout":"terminal noise {with braces}\n{\"status\":\"SUCCESS\",\"response\":\"quota exceeded\",\"conversation_id\":\"paper-crane\"}\n{}", "stderr":"authentication required"},
+        {"stdout":format!("terminal noise {{with braces}}\n{success_with_timeout_reason}\n{{}}"), "stderr":"authentication required"},
         {"stdout":"{\"response\":\"An answer without a status.\"}"},
         {"stderr":"Unauthenticated", "code":1}
     ]));
@@ -441,6 +448,80 @@ fn print_status_and_permission_diagnostics_classify_only_the_failed_turn() {
     assert_eq!(unconfirmed["reported"]["diagnostic"], "Unauthenticated");
     fleet.assert_steps_remaining("agy", 0);
     assert_eq!(delegated(&fleet).len(), 10);
+}
+
+#[test]
+fn captured_antigravity_success_and_print_timeout_keep_their_distinct_outcomes() {
+    let success_stdout =
+        include_str!("../fixtures/antigravity/captured-hydrogen-success.stdout.json");
+    let success_stderr =
+        include_str!("../fixtures/antigravity/captured-hydrogen-success.stderr.txt");
+    let timeout_stdout =
+        include_str!("../fixtures/antigravity/captured-hydrogen-print-timeout.stdout.json");
+    let timeout_stderr =
+        include_str!("../fixtures/antigravity/captured-hydrogen-print-timeout.stderr.txt");
+    let fleet = Fleet::new(&["agy"]);
+    fleet.script(
+        "agy",
+        json!([
+            {"stdout": success_stdout, "stderr": success_stderr, "code": 0},
+            {"stdout": timeout_stdout, "stderr": timeout_stderr, "code": 3}
+        ]),
+    );
+    let mut server = fleet.server("claude");
+
+    let success = call(&mut server, "antigravity", json!({"prompt": "Reply OK"}));
+    assert_eq!(success["observed"]["state"], "finished", "{success}");
+    assert!(success["failure"].is_null(), "{success}");
+    assert_eq!(
+        success["reported"]["thread_id"],
+        "196f6bf7-3414-4596-ad1d-b8fc8369d24c"
+    );
+    assert_eq!(
+        success["reported"]["content"],
+        "PROXENOS_NATIVE_AGY_SUCCESS\n"
+    );
+    assert!(success["reported"]["model"].is_null(), "{success}");
+
+    let timeout = call(&mut server, "antigravity", json!({"prompt": "Reply OK"}));
+    assert_reported_failure(
+        &timeout,
+        Some(("abnormal_exit", "exit code 3")),
+        "timeout",
+        "print timeout after 1s with the turn still in progress; the response is partial",
+    );
+    assert_eq!(
+        timeout["reported"]["thread_id"],
+        "fa4b0c06-9011-4f6e-8142-056e48d462ff"
+    );
+    assert_eq!(timeout["reported"]["diagnostic"], timeout_stderr);
+    assert!(timeout["reported"]["content"].is_null(), "{timeout}");
+    fleet.assert_steps_remaining("agy", 0);
+}
+
+#[test]
+fn structured_print_timeout_without_error_text_omits_partial_content() {
+    let fleet = Fleet::new(&["agy"]);
+    let stdout = json!({
+        "status": "ERROR",
+        "response": "A partial answer",
+        "finished_reason": "print_timeout",
+        "conversation_id": ID
+    })
+    .to_string();
+    fleet.script("agy", json!([{"stdout": stdout, "code": 3}]));
+    let mut server = fleet.server("claude");
+
+    let timeout = call(&mut server, "antigravity", json!({"prompt": "Reply OK"}));
+    assert_reported_failure(
+        &timeout,
+        Some(("abnormal_exit", "exit code 3")),
+        "timeout",
+        "Antigravity print timeout",
+    );
+    assert_eq!(timeout["reported"]["thread_id"], ID);
+    assert!(timeout["reported"]["content"].is_null(), "{timeout}");
+    fleet.assert_steps_remaining("agy", 0);
 }
 
 #[test]
@@ -812,13 +893,14 @@ fn exact_sign_in_line_fills_in_an_unclassified_or_missing_json_error() {
             {"stdout": failed_json(" \t "), "stderr": mixed_stderr, "code": 1},
             {"stderr": stderr, "code": 1},
             {"stdout": r#"{"status":"SUCCESS","response":""}"#, "stderr": stderr, "code": 1},
+            {"stdout": r#"{"status":"ERROR","response":"","error":"request aborted","finished_reason":"print_timeout"}"#, "stderr": stderr, "code": 1},
             {"stdout": PRINT_TIMEOUT, "stderr": SIGN_IN_PROMPT, "code": 1},
             {"stderr": quota_stderr, "code": 1}
         ]),
     );
     let mut server = fleet.server("claude");
 
-    for _ in 0..5 {
+    for _ in 0..6 {
         let failure = call(&mut server, "antigravity", json!({"prompt": "Reply OK"}));
         assert_sign_in_failure(&failure);
         assert!(!failure.to_string().contains("code=fake"), "{failure}");

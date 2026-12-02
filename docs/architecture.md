@@ -595,10 +595,21 @@ URL) to standard error, and writes a single JSON object to standard output with 
 `num_turns`, `usage` (`input_tokens`, `output_tokens`, `thinking_tokens`, `cache_read_tokens`,
 `total_tokens`), and `finished_reason` (`"error"`).
 
+On 2026-11-26, a Linux `x86_64` run of `agy` 1.5.18 with `gemini-4-hydrogen-xhigh` and
+`--print-timeout 180s` exited 0 with empty stderr. Its JSON result carried `status: "SUCCESS"`,
+a conversation ID and the response including its trailing newline. A run with `--print-timeout 1s`
+exited 3. Its JSON result carried `status: "ERROR"`, a conversation ID, an empty response and
+`finished_reason: "print_timeout"`. Stderr included `DEADLINE_EXCEEDED` and `reason: "print_timeout"`.
+See the [Antigravity fixtures](../tests/fixtures/antigravity/README.md) for the raw captures.
+
 For a failed Antigravity turn, a classified top-level JSON `error` takes precedence. Standard
 error can establish an authentication failure when that field is absent, blank or unclassified
-and a line starts with the exact `agy` sign-in prompt above. When both the JSON error and the sign-in prompt are absent, Proxenos reads other failure kinds
-from standard error. It never classifies agent-authored `response` text, and every Antigravity
+and a line starts with the exact `agy` sign-in prompt above. If neither source classifies the failure
+and `finished_reason` is `"print_timeout"`, Proxenos reports `timeout`, preserving the observed exit
+and the conversation ID when the usual checks allow it. The timeout message uses a non-blank JSON
+`error` when present and a fixed message otherwise. If the JSON error, sign-in prompt and timeout
+reason are absent, Proxenos reads other failure kinds from standard error. It never classifies
+agent-authored `response` text, and every Antigravity
 record whose reported status is not `"SUCCESS"` (including `authentication`) or whose `response` is
 empty omits `reported.content` (matching the other five providers' handling of provider-reported
 failures; an Antigravity `SUCCESS` record paired with an observed non-zero exit or timeout still
@@ -616,7 +627,6 @@ credential for a local custom provider, `codex exec --json` emitted a thread ID 
 UUID in an empty profile, `codex exec resume --json` exited 1 with an empty stdout and a
 diagnostic on stderr. The [Codex fixtures](../tests/fixtures/codex/README.md) record the
 arguments and raw streams. Native Codex start and resume captures are recorded above.
-Live Antigravity successes and Antigravity print timeouts still use synthetic fixtures.
 
 Measured for Kimi (`kimi 2.8.0` on Linux x86_64, 2026-11-26):
 
