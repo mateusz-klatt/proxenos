@@ -1592,8 +1592,8 @@ Pull requests touching the release files and manual `workflow_dispatch` runs of 
 an empty `version` input exercise the six-target snapshot path across `macos-latest` and
 `ubuntu-latest` with no secrets and read-only permissions, checking pinned tool tarball and binary
 digests, static ELF linking, Mach-O and PE architectures, Windows `GRPICONDIR` icon groups,
-archive members, target-specific SPDX crate metadata (including `rmcp 3.11.0`) and the 12-subject
-`checksums.txt`. Two manual-only
+archive members, target-specific SPDX crate metadata (including the version of `rmcp` pinned in
+`Cargo.lock`) and the 12-subject `checksums.txt`. Two manual-only
 signing-proof workflows (`.github/workflows/signing-proof.yml` for Windows/Certum and
 `.github/workflows/macos-signing-proof.yml` for macOS) run only on `workflow_dispatch` on `main`,
 separate compilation from signing, chain unsigned and signed SHA-256 digests across build, sign and
