@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    Sandbox, absolute_path_string, canonical_path_string, find_check, proxenos_bin, read_json,
-    try_file_symlink,
+    Sandbox, absolute_path_string, assert_agent_guide, canonical_path_string, find_check,
+    proxenos_bin, read_json, try_file_symlink,
 };
 
 const INSTALL: &[&str] = &["integrate", "antigravity"];
@@ -179,6 +179,7 @@ fn fresh_registration_round_trips_through_doctor_and_remove() {
         stdout.contains("Integrated Proxenos with Antigravity.") && stdout.contains("permissions:"),
         "{stdout}"
     );
+    assert_agent_guide(&install.stdout);
     assert!(cli_settings.is_file());
     assert_eq!(
         read_json(&cli_settings),
@@ -200,6 +201,7 @@ fn fresh_registration_round_trips_through_doctor_and_remove() {
 
     let rerun = run(&sb, INSTALL);
     assert_success(&rerun);
+    assert_agent_guide(&rerun.stdout);
     assert!(
         String::from_utf8_lossy(&rerun.stdout)
             .contains("Proxenos Antigravity integration is up to date.")
@@ -252,7 +254,7 @@ fn fresh_registration_round_trips_through_doctor_and_remove() {
 
     let rm = run(&sb, REMOVE);
     assert_success(&rm);
-    assert!(String::from_utf8_lossy(&rm.stdout).contains("Removed Proxenos Antigravity"));
+    assert_eq!(rm.stdout, b"Removed Proxenos Antigravity integration.\n");
     assert!(!path.exists());
     assert!(!cli_settings.exists());
     assert!(!sb.home.join(".gemini").exists());
@@ -378,6 +380,7 @@ fn unowned_backup_is_preserved_and_prevents_taking_ownership() {
 
     let out = run(&sb, INSTALL);
     assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("Refusing to use existing backup"));
     assert_success(&run(&sb, REMOVE));
     assert_eq!(fs::read_to_string(&path).unwrap(), original);

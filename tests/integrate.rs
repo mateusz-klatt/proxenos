@@ -15,6 +15,17 @@ use std::process::{Command, Output};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+fn assert_agent_guide(stdout: &[u8]) {
+    let stdout = std::str::from_utf8(stdout).unwrap();
+    assert_eq!(
+        stdout.lines().last(),
+        Some(
+            "  Agent guide at https://github.com/mateusz-klatt/proxenos/blob/main/docs/agent-guide.md"
+        ),
+        "{stdout}"
+    );
+}
+
 fn proxenos_bin() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_proxenos"))
 }
@@ -234,6 +245,7 @@ fn fresh_integrate_creates_marketplace_settings_and_manifest() {
         stdout.contains("Integrated Proxenos with Claude Code."),
         "{stdout}"
     );
+    assert_agent_guide(&out.stdout);
     assert!(out.stderr.is_empty());
 
     let expected_bin = absolute_path_string(proxenos_bin());
@@ -372,6 +384,7 @@ fn idempotent_rerun_keeps_registration_and_original_backup() {
     );
     let stdout = String::from_utf8_lossy(&second.stdout);
     assert!(stdout.contains("up to date"), "{stdout}");
+    assert_agent_guide(&second.stdout);
     assert!(plugin_meta_dir.join("plugin.json").is_file());
     assert_eq!(
         read_json(&sb.manifest_path())["clients"]["claude-code"]["created_dirs"]
@@ -514,6 +527,7 @@ fn refuses_foreign_marketplace_directory_without_modifying_anything() {
 
     let out = sb.run(&["integrate", "claude-code"]);
     assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("marketplace directory"), "{stderr}");
     assert_eq!(fs::read_to_string(&marker).unwrap(), "foreign content");
@@ -625,7 +639,7 @@ fn remove_cleans_up_fresh_install_and_second_remove_is_idempotent() {
         "stderr: {}",
         String::from_utf8_lossy(&first.stderr)
     );
-    assert!(String::from_utf8_lossy(&first.stdout).contains("Removed Proxenos"));
+    assert_eq!(first.stdout, b"Removed Proxenos Claude Code integration.\n");
     assert!(!sb.settings_path().exists());
     assert!(!sb.home.join(".claude").exists());
     assert!(!sb.marketplace_dir().exists());
