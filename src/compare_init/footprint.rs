@@ -417,9 +417,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stalled_io_reports_the_stage_when_the_deadline_expires() {
-        let stalled = std::future::pending::<Result<()>>();
-        let failure = bounded("MCP startup", Duration::ZERO, stalled).await;
+    async fn bounded_io_returns_a_value_or_reports_its_stage_on_timeout() {
+        let work = |stalls| async move {
+            if stalls {
+                std::future::pending::<()>().await;
+            }
+            Ok(42)
+        };
+        assert_eq!(
+            bounded("MCP startup", LIMIT, work(false)).await.unwrap(),
+            42
+        );
+
+        let failure = bounded("MCP startup", Duration::ZERO, work(true)).await;
         assert_eq!(
             failure.unwrap_err().to_string(),
             "timed out during MCP startup"
