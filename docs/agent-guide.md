@@ -95,8 +95,21 @@ sharing. [Open a Proxenos issue](https://github.com/mateusz-klatt/proxenos/issue
 2. Verify a representative delegation and reply. If your workflow reads usage, call the Proxenos
    `usage` tool with the required provider names and check each reported status. Usage is an
    account probe with provider-specific coverage. [Usage behavior](architecture.md#d9-usage-reads-subscription-metadata)
-3. Use Proxenos by default and keep the previous delegator installed as a fallback. Record the
-   cutover when the last participating client has passed its required checks. Record any workflow
-   that returns to the previous tool during the following week.
+3. Use Proxenos by default in each participating client profile once it passes those checks.
+   Keep the previous delegator's registration, package and user-level rules available as a
+   fallback. Record the client profile, the required checks and the time it switched. Start
+   the observation week when the last participating profile switches. Record the profile and
+   workflow whenever it needs the fallback.
 4. After a full week without a required fallback, give the owner the cutover record and results
    for the decision on retiring the previous registration, package, and user-level rules.
+
+For a Codex CLI rehearsal on Linux, set `CODEX_HOME` and `XDG_STATE_HOME` to two separate,
+private, existing absolute directories. `CODEX_HOME` selects the user configuration that
+`proxenos integrate codex` edits. `XDG_STATE_HOME` isolates the registration ownership record
+and backups. Keep both values set for registration, `proxenos doctor`, the fresh Codex session
+and `proxenos integrate codex --remove`. Run the fresh session in the intended project and check
+its active tools there. A successful doctor handshake establishes that the recorded server can
+start, while the fresh session checks which registrations the client actually loads. Verify that
+removal restores the prior configuration or removes the newly created entry. Record this as a
+rehearsal and record the cutover separately when the daily profile has switched.
+[Registration and ownership](architecture.md#d10-proxenos-registers-itself-with-each-client)
