@@ -110,10 +110,48 @@ fn check_catalog_overlay() -> Check {
     Check::new("catalog.overlay", status, message, None)
 }
 
+fn check_antigravity_permissions() -> Check {
+    let report = integrate::check_antigravity_permissions();
+    let details = report
+        .settings_path
+        .as_ref()
+        .map(|path| json!({ "settings_path": path.display().to_string() }));
+    match report.warning {
+        Some(message) => Check::new("antigravity.permissions", Status::Warn, message, details),
+        None => {
+            let path = report
+                .settings_path
+                .expect("valid permissions check has a settings path");
+            Check::new(
+                "antigravity.permissions",
+                Status::Ok,
+                format!(
+                    "{} allows `mcp(proxenos/*)` in `permissions.allow` (a matching `permissions.deny` rule can still block MCP tools).",
+                    path.display()
+                ),
+                details,
+            )
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum IntegrationClient<'a> {
     ClaudeCode,
     Codex(&'a Value),
+    Antigravity(&'a Value),
+}
+
+fn registered_command(
+    result: Result<(PathBuf, PathBuf, Vec<String>), integrate::IntegrateError>,
+) -> Result<RegisteredCommand, String> {
+    let (settings_path, command, args) = result.map_err(|error| error.to_string())?;
+    Ok(RegisteredCommand {
+        settings_path,
+        marketplace_dir: None,
+        command,
+        args,
+    })
 }
 
 impl IntegrationClient<'_> {
@@ -121,6 +159,7 @@ impl IntegrationClient<'_> {
         match self {
             Self::ClaudeCode => CLIENT_CLAUDE_CODE,
             Self::Codex(_) => "codex",
+            Self::Antigravity(_) => integrate::CLIENT_ANTIGRAVITY,
         }
     }
 
@@ -128,21 +167,16 @@ impl IntegrationClient<'_> {
         match self {
             Self::ClaudeCode => "Claude Code",
             Self::Codex(_) => "Codex",
+            Self::Antigravity(_) => "Antigravity",
         }
     }
 
     fn registration(self) -> Result<RegisteredCommand, String> {
         match self {
             Self::ClaudeCode => read_claude_registration(&state::claude_settings_path()?),
-            Self::Codex(record) => {
-                let (settings_path, command, args) = integrate::read_codex_registration(record)
-                    .map_err(|error| error.to_string())?;
-                Ok(RegisteredCommand {
-                    settings_path,
-                    marketplace_dir: None,
-                    command,
-                    args,
-                })
+            Self::Codex(record) => registered_command(integrate::read_codex_registration(record)),
+            Self::Antigravity(record) => {
+                registered_command(integrate::read_antigravity_registration(record))
             }
         }
     }
@@ -265,21 +299,18 @@ fn read_claude_registration(settings_path: &Path) -> Result<RegisteredCommand, S
     })
 }
 
-fn installed_clients() -> Result<BTreeMap<String, Value>, integrate::IntegrateError> {
-    match state::state_dir() {
-        Some(dir) => integrate::read_installed_clients(&dir),
-        None => Ok(BTreeMap::new()),
-    }
-}
-
 fn registration_clients(installed: &BTreeMap<String, Value>) -> Vec<IntegrationClient<'_>> {
     let codex = installed.get("codex");
+    let antigravity = installed.get(integrate::CLIENT_ANTIGRAVITY);
     let mut clients = Vec::new();
-    if installed.contains_key(CLIENT_CLAUDE_CODE) || codex.is_none() {
+    if installed.contains_key(CLIENT_CLAUDE_CODE) || (codex.is_none() && antigravity.is_none()) {
         clients.push(IntegrationClient::ClaudeCode);
     }
     if let Some(record) = codex {
         clients.push(IntegrationClient::Codex(record));
+    }
+    if let Some(record) = antigravity {
+        clients.push(IntegrationClient::Antigravity(record));
     }
     clients
 }
@@ -331,12 +362,17 @@ fn check_registration(client: IntegrationClient<'_>) -> (Check, Option<Registere
     (Check::new(name, status, message, Some(details)), Some(reg))
 }
 
-fn check_state_dir() -> Check {
+fn check_state_dir() -> (Check, Option<PathBuf>) {
     let dir = match state::require_state_dir() {
         Ok(path) => path,
-        Err(message) => return Check::new("state_dir.permissions", Status::Fail, message, None),
+        Err(message) => {
+            return (
+                Check::new("state_dir.permissions", Status::Fail, message, None),
+                None,
+            );
+        }
     };
-    match fs::symlink_metadata(&dir) {
+    let check = match fs::symlink_metadata(&dir) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Check::new(
             "state_dir.permissions",
             Status::Warn,
@@ -350,7 +386,9 @@ fn check_state_dir() -> Check {
             None,
         ),
         Ok(meta) => check_state_dir_metadata(&dir, &meta),
-    }
+    };
+    let safe_dir = (check.status != Status::Fail).then_some(dir);
+    (check, safe_dir)
 }
 
 #[cfg(unix)]
@@ -708,23 +746,41 @@ async fn check_handshake(
 pub fn run(json_output: bool) -> (bool, String) {
     let mut checks = Vec::new();
     let mut registrations = Vec::new();
-    let installed = installed_clients();
-    match &installed {
-        Ok(installed) => {
-            for client in registration_clients(installed) {
-                let (check, registration) = check_registration(client);
-                checks.push(check);
-                registrations.push((client, registration));
-            }
+    let (state_check, safe_state_dir) = check_state_dir();
+    let installed = match safe_state_dir
+        .as_deref()
+        .map(integrate::read_installed_clients)
+    {
+        Some(Ok(installed)) => Some(installed),
+        Some(Err(error)) => {
+            checks.push(Check::new(
+                "integration.manifest",
+                Status::Fail,
+                error.to_string(),
+                None,
+            ));
+            None
         }
-        Err(error) => checks.push(Check::new(
-            "integration.manifest",
-            Status::Fail,
-            error.to_string(),
-            None,
-        )),
+        None => {
+            checks.push(Check::new(
+                "integration.manifest",
+                Status::Fail,
+                "Skipped reading integration manifest because the state directory failed safety checks.",
+                None,
+            ));
+            None
+        }
+    };
+    if let Some(installed) = &installed {
+        for client in registration_clients(installed) {
+            let (check, registration) = check_registration(client);
+            checks.push(check);
+            if matches!(client, IntegrationClient::Antigravity(_)) {
+                checks.push(check_antigravity_permissions());
+            }
+            registrations.push((client, registration));
+        }
     }
-    let state_check = check_state_dir();
     let catalogue_check = check_catalog_overlay();
 
     let runtime = tokio::runtime::Runtime::new().expect("the async runtime starts");

@@ -38,7 +38,9 @@ pub fn state_dir() -> Option<PathBuf> {
     let base = absolute_env("XDG_STATE_HOME")
         .or_else(|| absolute_env("HOME").map(|home| home.join(".local/state")));
     #[cfg(target_os = "macos")]
-    let base = absolute_env("HOME").map(|home| home.join("Library/Application Support"));
+    let base = home_dir()
+        .ok()
+        .map(|home| home.join("Library/Application Support"));
     #[cfg(windows)]
     let base = absolute_env("LOCALAPPDATA");
     base.map(|dir| dir.join("proxenos"))
@@ -79,34 +81,60 @@ pub fn claude_settings_path() -> Result<PathBuf, String> {
     Ok(home_dir()?.join(".claude").join("settings.json"))
 }
 
+/// Returns Antigravity CLI's global `mcp_config.json` path (`<HOME>/.gemini/config/mcp_config.json`),
+/// binding ownership to the resolved parent configuration directory.
+pub fn antigravity_settings_path() -> Result<PathBuf, String> {
+    let directory = resolve_config_directory(
+        &home_dir()?.join(".gemini").join("config"),
+        "Antigravity MCP configuration",
+    )?;
+    Ok(directory.join("mcp_config.json"))
+}
+
+/// Returns Antigravity CLI's user `settings.json` path (`<HOME>/.gemini/antigravity-cli/settings.json`),
+/// binding ownership to the resolved parent configuration directory.
+pub fn antigravity_cli_settings_path() -> Result<PathBuf, String> {
+    let directory = resolve_config_directory(
+        &home_dir()?.join(".gemini").join("antigravity-cli"),
+        "Antigravity CLI settings",
+    )?;
+    Ok(directory.join("settings.json"))
+}
+
 /// Resolves the Codex user configuration file. An explicit CODEX_HOME names an existing
 /// directory. Relative paths are interpreted from the process working directory.
 pub fn codex_settings_path() -> Result<PathBuf, String> {
     let directory = match env::var_os("CODEX_HOME").filter(|value| !value.is_empty()) {
-        Some(raw) => resolve_codex_directory(Path::new(&raw), "CODEX_HOME")?,
-        None => resolve_default_codex_directory(&home_dir()?.join(".codex"))?,
+        Some(raw) => resolve_directory(Path::new(&raw), "CODEX_HOME")?,
+        None => {
+            resolve_config_directory(&home_dir()?.join(".codex"), "default Codex configuration")?
+        }
     };
     Ok(directory.join("config.toml"))
 }
 
-fn resolve_default_codex_directory(path: &Path) -> Result<PathBuf, String> {
+fn resolve_config_directory(path: &Path, source: &str) -> Result<PathBuf, String> {
     // Bind the same path before and after a missing tail is created. Inspect the link itself
     // so a dangling directory alias is refused instead of treated as another missing component.
     let mut ancestor = path;
     while let Some(parent) = ancestor.parent()
-        && fs::symlink_metadata(ancestor)
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        && fs::symlink_metadata(ancestor).is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            )
+        })
     {
         ancestor = parent;
     }
-    let directory = resolve_codex_directory(ancestor, "default Codex configuration")?;
+    let directory = resolve_directory(ancestor, source)?;
     let missing = path
         .strip_prefix(ancestor)
         .expect("closest directory is an ancestor of the config path");
     Ok(directory.join(missing))
 }
 
-fn resolve_codex_directory(path: &Path, source: &str) -> Result<PathBuf, String> {
+fn resolve_directory(path: &Path, source: &str) -> Result<PathBuf, String> {
     let directory = fs::canonicalize(path)
         .map(normalize_path)
         .map_err(|error| {
@@ -444,14 +472,48 @@ fn ensure_one_private_dir(dir: &Path) -> io::Result<()> {
 /// On Unix, files Proxenos owns use mode `0600`; when `preserve_mode` is `Some(mode)`, that
 /// permission mode is applied instead to preserve an existing user file's permissions.
 pub fn write_atomic(path: &Path, content: &[u8], preserve_mode: Option<u32>) -> io::Result<()> {
-    install_atomic(path, content, preserve_mode)?;
-    #[cfg(unix)]
-    fs::File::open(path.parent().expect("atomic target has a parent directory"))?.sync_all()?;
-    Ok(())
+    stage_atomic(path, content, preserve_mode)?.commit()
 }
 
 /// Flushes the staged file and replaces the target. The caller handles directory durability.
 pub fn install_atomic(path: &Path, content: &[u8], preserve_mode: Option<u32>) -> io::Result<()> {
+    stage_atomic(path, content, preserve_mode)?.replace()
+}
+
+/// A flushed temporary file in the target directory. Dropping it abandons the write.
+pub struct StagedWrite {
+    target: PathBuf,
+    temp: Option<PathBuf>,
+}
+
+impl StagedWrite {
+    fn replace(&mut self) -> io::Result<()> {
+        fs::rename(self.temp.as_ref().expect("write is staged"), &self.target)?;
+        self.temp = None;
+        Ok(())
+    }
+
+    pub fn commit(mut self) -> io::Result<()> {
+        self.replace()?;
+        #[cfg(unix)]
+        fs::File::open(self.target.parent().expect("atomic target has a parent"))?.sync_all()?;
+        Ok(())
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if let Some(temp) = &self.temp {
+            let _ = fs::remove_file(temp);
+        }
+    }
+}
+
+pub fn stage_atomic(
+    path: &Path,
+    content: &[u8],
+    preserve_mode: Option<u32>,
+) -> io::Result<StagedWrite> {
     let parent = path.parent().expect("atomic target has a parent directory");
     let temp = parent.join(format!(".proxenos.tmp.{}", Uuid::new_v4()));
     let mut options = fs::OpenOptions::new();
@@ -462,7 +524,7 @@ pub fn install_atomic(path: &Path, content: &[u8], preserve_mode: Option<u32>) -
     let _ = preserve_mode;
 
     let mut file = options.open(&temp)?;
-    let write_and_rename = || -> io::Result<()> {
+    let result = (|| -> io::Result<()> {
         #[cfg(unix)]
         if let Some(mode) = preserve_mode {
             use std::os::unix::fs::PermissionsExt;
@@ -473,15 +535,14 @@ pub fn install_atomic(path: &Path, content: &[u8], preserve_mode: Option<u32>) -
         if std::env::var_os("PROXENOS_TEST_SESSION_FILE_SYNC_ERROR").is_some() {
             return Err(io::Error::other("injected staged file sync error"));
         }
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)
+        file.sync_all()
+    })();
+    drop(file);
+    let staged = StagedWrite {
+        target: path.to_owned(),
+        temp: Some(temp),
     };
-    let result = write_and_rename();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    result.map(|()| staged)
 }
 
 #[cfg(test)]

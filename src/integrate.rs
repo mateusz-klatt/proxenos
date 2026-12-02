@@ -1,11 +1,12 @@
 //! Client registration management for `proxenos integrate` (D10).
 
+mod antigravity;
 mod codex;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
@@ -14,9 +15,14 @@ use serde_json::{Map, Value, json};
 
 use crate::state;
 
+pub use antigravity::{
+    check_antigravity_permissions, integrate_antigravity, read_antigravity_registration,
+    remove_antigravity,
+};
 pub use codex::{integrate_codex, read_codex_registration, remove_codex};
 
 pub const CLIENT_CLAUDE_CODE: &str = "claude-code";
+pub const CLIENT_ANTIGRAVITY: &str = antigravity::CLIENT;
 pub const MARKETPLACE_NAME: &str = "proxenos";
 pub const PLUGIN_NAME: &str = "proxenos";
 pub const ENABLED_PLUGIN_KEY: &str = "proxenos@proxenos";
@@ -25,6 +31,7 @@ pub const MARKETPLACE_DIR_NAME: &str = "claude-marketplace";
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
 const PLUGIN_DESCRIPTION: &str = "MCP delegation between coding-agent CLIs.";
+const MAX_INTEGRATION_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug)]
 pub enum IntegrateError {
@@ -109,6 +116,18 @@ pub struct RecordedEntries {
     pub enabled_plugin: Value,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ServerRegistration {
+    command: String,
+    args: Vec<String>,
+}
+
+impl ServerRegistration {
+    fn is_valid(&self, expected_args: &[&str]) -> bool {
+        Path::new(&self.command).is_absolute() && self.args == expected_args
+    }
+}
+
 pub fn manifest_path(state_dir: &Path) -> PathBuf {
     state_dir.join("integrate").join("manifest.json")
 }
@@ -117,11 +136,12 @@ pub fn marketplace_dir(state_dir: &Path) -> PathBuf {
     state_dir.join(MARKETPLACE_DIR_NAME)
 }
 
+fn backups_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("integrate").join("backups")
+}
+
 fn backup_path(state_dir: &Path) -> PathBuf {
-    state_dir
-        .join("integrate")
-        .join("backups")
-        .join("claude-code-settings.json")
+    backups_dir(state_dir).join("claude-code-settings.json")
 }
 
 struct FileData {
@@ -129,6 +149,7 @@ struct FileData {
     mode: Option<u32>,
 }
 
+#[derive(Clone)]
 struct ResolvedSettingsPath {
     target: PathBuf,
     symlink_target: Option<String>,
@@ -187,31 +208,621 @@ fn check_settings_target_unchanged(
     Ok(())
 }
 
-fn read_optional(path: &Path) -> Result<Option<FileData>, IntegrateError> {
-    match fs::read(path) {
-        Ok(bytes) => {
-            let meta = fs::metadata(path).map_err(io_err(path))?;
-            Ok(Some(FileData {
-                bytes,
-                mode: state::file_mode(&meta),
-            }))
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(IntegrateError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
+fn check_settings_location(
+    client: &str,
+    path: &Path,
+    current_path: &str,
+    recorded_path: &str,
+    is_symlink: bool,
+    symlink_target: Option<&str>,
+    resolved: &ResolvedSettingsPath,
+) -> Result<(), IntegrateError> {
+    check_settings_path_unchanged(client, recorded_path, current_path)?;
+    check_settings_target_unchanged(is_symlink, symlink_target, resolved, path)?;
+    if is_symlink && resolved.symlink_target.is_none() {
+        return Err(IntegrateError::Message(format!(
+            "Refusing to modify {}: settings symlink is missing.",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn symlink_metadata_optional(path: &Path) -> Result<Option<fs::Metadata>, IntegrateError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) => (error.kind() == io::ErrorKind::NotFound)
+            .then_some(None)
+            .ok_or(IntegrateError::Io {
+                path: path.to_path_buf(),
+                source: error,
+            }),
     }
 }
 
-fn load_manifest(path: &Path) -> Result<Manifest, IntegrateError> {
-    let Some(data) = read_optional(path)? else {
-        return Ok(Manifest {
-            schema_version: MANIFEST_SCHEMA_VERSION,
-            clients: BTreeMap::new(),
-        });
+fn is_real_dir(meta: &fs::Metadata) -> bool {
+    let is_dir = meta.file_type().is_dir();
+    #[cfg(windows)]
+    let is_dir = {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        is_dir && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
     };
-    let manifest: Manifest = serde_json::from_slice(&data.bytes).map_err(|err| {
+    is_dir
+}
+
+fn is_non_link_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| is_real_dir(&meta))
+}
+
+fn is_regular_non_link(meta: &fs::Metadata) -> bool {
+    let regular = meta.file_type().is_file();
+    #[cfg(windows)]
+    let regular = {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        regular && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+    };
+    regular
+}
+
+#[cfg(unix)]
+fn is_private_regular_file(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.file_type().is_file()
+        && meta.uid() == crate::platform::current_uid()
+        && (meta.mode() & 0o077) == 0
+}
+
+fn require_regular_backup(meta: &fs::Metadata, backup: &Path) -> Result<(), IntegrateError> {
+    if !is_regular_non_link(meta) {
+        return Err(IntegrateError::Message(format!(
+            "Refusing to use backup {}; backup must be a regular file, not a symlink or directory.",
+            backup.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_existing_backup(
+    backup: &Path,
+    recorded_backup: Option<&str>,
+    recorded_digest: Option<&str>,
+) -> Result<(bool, String), IntegrateError> {
+    let backup_string = state::path_string(backup).map_err(io_err(backup))?;
+    let Some(meta) = symlink_metadata_optional(backup)? else {
+        return Ok((false, backup_string));
+    };
+    if recorded_backup != Some(&backup_string) {
+        return Err(IntegrateError::Message(format!(
+            "Refusing to use existing backup {}; it was not written by proxenos.",
+            backup.display()
+        )));
+    }
+    require_regular_backup(&meta, backup)?;
+    let expected = recorded_digest.ok_or_else(|| {
+        IntegrateError::Message(format!(
+            "Backup {} has no recorded digest.",
+            backup.display()
+        ))
+    })?;
+    Ok((
+        read_verified_backup(backup, expected)?.is_some(),
+        backup_string,
+    ))
+}
+
+fn write_new_backup(path: &Path, content: &[u8]) -> Result<(), IntegrateError> {
+    let parent = path.parent().expect("backup file has a parent");
+    let tmp = parent.join(format!(".proxenos-backup-tmp-{}", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let write_result = options.open(&tmp).and_then(|mut file| {
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        fs::hard_link(&tmp, path)?;
+        #[cfg(unix)]
+        fs::File::open(parent).and_then(|dir| dir.sync_all())?;
+        Ok(())
+    });
+    let _ = fs::remove_file(&tmp);
+    write_result.map_err(io_err(path))
+}
+
+fn read_verified_backup(
+    backup: &Path,
+    expected_sha256: &str,
+) -> Result<Option<Vec<u8>>, IntegrateError> {
+    let Some(meta) = symlink_metadata_optional(backup)? else {
+        return Ok(None);
+    };
+    require_regular_backup(&meta, backup)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NONBLOCK | libc::O_NOFOLLOW,
+    );
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
+    let file = options.open(backup).map_err(io_err(backup))?;
+    let opened_meta = file.metadata().map_err(io_err(backup))?;
+    require_regular_backup(&opened_meta, backup)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_INTEGRATION_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_err(backup))?;
+    if bytes.len() as u64 > MAX_INTEGRATION_FILE_BYTES || sha256_hex(&bytes) != expected_sha256 {
+        return Err(IntegrateError::Message(format!(
+            "Refusing to restore backup {}: backup contents changed after integrate.",
+            backup.display()
+        )));
+    }
+    Ok(Some(bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_server_record(
+    display_name: &str,
+    expected_client: &str,
+    expected_args: &[&str],
+    client: &str,
+    pending: bool,
+    binary_path: &str,
+    entries: &ServerRegistration,
+    previous_entries: Option<&ServerRegistration>,
+) -> Result<(), IntegrateError> {
+    if client != expected_client
+        || !entries.is_valid(expected_args)
+        || binary_path != entries.command
+        || previous_entries.as_ref().is_some_and(|previous| {
+            !pending || !previous.is_valid(expected_args) || previous.command == entries.command
+        })
+    {
+        return Err(IntegrateError::Message(format!(
+            "{display_name} integration manifest contains an invalid command or arguments."
+        )));
+    }
+    Ok(())
+}
+
+struct ServerRecordFields<'a> {
+    client: &'a str,
+    pending: bool,
+    binary_path: &'a str,
+    entries: &'a ServerRegistration,
+    previous_entries: Option<&'a ServerRegistration>,
+}
+
+fn parse_validated_record<T: DeserializeOwned>(
+    value: &Value,
+    display_name: &str,
+    expected_client: &str,
+    expected_args: &[&str],
+    inspect: impl FnOnce(&T) -> ServerRecordFields<'_>,
+) -> Result<T, IntegrateError> {
+    let record: T = serde_json::from_value(value.clone()).map_err(|error| {
+        IntegrateError::Message(format!(
+            "Could not parse {display_name} integration record: {error}"
+        ))
+    })?;
+    let fields = inspect(&record);
+    validate_server_record(
+        display_name,
+        expected_client,
+        expected_args,
+        fields.client,
+        fields.pending,
+        fields.binary_path,
+        fields.entries,
+        fields.previous_entries,
+    )?;
+    Ok(record)
+}
+
+struct BackupPlan {
+    backup_dir: PathBuf,
+    backup: PathBuf,
+    need_backup: bool,
+    backup_path: Option<String>,
+    backup_sha256: Option<String>,
+    settings_written_sha256: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_settings_backup(
+    state_dir: &Path,
+    backup_name: &str,
+    existing_backup_path: Option<&str>,
+    existing_backup_sha256: Option<String>,
+    previous_digest: Option<String>,
+    can_take_backup: bool,
+    orig_bytes: Option<&[u8]>,
+    written_bytes: Option<&[u8]>,
+) -> Result<BackupPlan, IntegrateError> {
+    let backup_dir = backups_dir(state_dir);
+    let backup = backup_dir.join(backup_name);
+    let (backup_exists, backup_string) = check_existing_backup(
+        &backup,
+        existing_backup_path,
+        existing_backup_sha256.as_deref(),
+    )?;
+    let need_backup = !backup_exists && can_take_backup;
+    let backup_path = (backup_exists || need_backup).then_some(backup_string);
+    let backup_sha256 = if need_backup {
+        Some(sha256_hex(
+            orig_bytes.expect("backup requires existing settings"),
+        ))
+    } else if backup_exists {
+        existing_backup_sha256
+    } else {
+        None
+    };
+    let settings_written_sha256 = match written_bytes {
+        None => previous_digest,
+        Some(bytes) => {
+            let digest = sha256_hex(bytes);
+            (need_backup || (backup_exists && previous_digest.as_ref() == Some(&digest)))
+                .then_some(digest)
+        }
+    };
+    Ok(BackupPlan {
+        backup_dir,
+        backup,
+        need_backup,
+        backup_path,
+        backup_sha256,
+        settings_written_sha256,
+    })
+}
+
+struct ClientInstallContext {
+    state_dir: PathBuf,
+    path: PathBuf,
+    path_string: String,
+    binary_path: String,
+    entry: ServerRegistration,
+    manifest_file: PathBuf,
+    _lock: fs::File,
+    manifest: Manifest,
+    resolved: ResolvedSettingsPath,
+}
+
+fn begin_client_install<R>(
+    config_path: impl FnOnce() -> Result<PathBuf, IntegrateError>,
+    args: &[&str],
+    load_record: impl FnOnce(&Manifest) -> Result<Option<R>, IntegrateError>,
+) -> Result<(ClientInstallContext, Option<R>), IntegrateError> {
+    let state_dir = state::require_state_dir().map_err(IntegrateError::Message)?;
+    let path = config_path()?;
+    let path_string = state::path_string(&path).map_err(io_err(&path))?;
+    let binary = state::current_executable().map_err(io_err("current executable"))?;
+    let binary_path = state::path_string(&binary).map_err(io_err(&binary))?;
+    let entry = ServerRegistration {
+        command: binary_path.clone(),
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+    };
+    let manifest_file = manifest_path(&state_dir);
+    verify_state_dirs_non_link(&state_dir)?;
+    let lock = state::lock_integration(&state_dir).map_err(io_err(&manifest_file))?;
+    let manifest = load_trusted_manifest(&state_dir, &manifest_file)?;
+    let existing = load_record(&manifest)?;
+    let resolved = resolve_settings_target(&path)?;
+    Ok((
+        ClientInstallContext {
+            state_dir,
+            path,
+            path_string,
+            binary_path,
+            entry,
+            manifest_file,
+            _lock: lock,
+            manifest,
+            resolved,
+        },
+        existing,
+    ))
+}
+
+fn commit_client_install<R: Serialize>(
+    ctx: &mut ClientInstallContext,
+    client: &str,
+    display_name: &str,
+    record: &R,
+    existing_pending: Option<bool>,
+    wrote: bool,
+) -> Result<String, IntegrateError> {
+    #[cfg(feature = "test-tools")]
+    if std::env::var_os("PROXENOS_TEST_FAIL_FINAL_MANIFEST").is_some() {
+        return Err(IntegrateError::Message(
+            "Injected failure before committing final integration manifest.".to_owned(),
+        ));
+    }
+    ctx.manifest.insert(client, record);
+    write_manifest(&ctx.manifest_file, &ctx.manifest)?;
+    let status = match existing_pending {
+        None => format!("Integrated Proxenos with {display_name}."),
+        Some(pending) if pending || wrote => {
+            format!("Updated Proxenos {display_name} integration.")
+        }
+        Some(_) => format!("Proxenos {display_name} integration is up to date."),
+    };
+    Ok(format!(
+        "{status}\n  settings: {}\n  binary: {}\n",
+        ctx.path_string, ctx.binary_path
+    ))
+}
+
+struct ClientRemoveContext<R> {
+    state_dir: PathBuf,
+    path: PathBuf,
+    path_string: String,
+    manifest_file: PathBuf,
+    _lock: fs::File,
+    manifest: Manifest,
+    record: R,
+    resolved: ResolvedSettingsPath,
+}
+
+fn begin_client_remove<R>(
+    config_path: impl FnOnce() -> Result<PathBuf, IntegrateError>,
+    load_record: impl FnOnce(&Manifest) -> Result<Option<R>, IntegrateError>,
+) -> Result<Option<ClientRemoveContext<R>>, IntegrateError> {
+    let state_dir = state::require_state_dir().map_err(IntegrateError::Message)?;
+    verify_state_dirs_non_link(&state_dir)?;
+    if !state_dir.try_exists().map_err(io_err(&state_dir))? {
+        return Ok(None);
+    }
+    let path = config_path()?;
+    let manifest_file = manifest_path(&state_dir);
+    let lock = state::lock_integration(&state_dir).map_err(io_err(&manifest_file))?;
+    let manifest = load_trusted_manifest(&state_dir, &manifest_file)?;
+    let Some(record) = load_record(&manifest)? else {
+        return Ok(None);
+    };
+    let resolved = resolve_settings_target(&path)?;
+    let path_string = state::path_string(&path).map_err(io_err(&path))?;
+    Ok(Some(ClientRemoveContext {
+        state_dir,
+        path,
+        path_string,
+        manifest_file,
+        _lock: lock,
+        manifest,
+        record,
+        resolved,
+    }))
+}
+
+fn open_registered_settings(
+    display_name: &str,
+    client: &str,
+    pending: bool,
+    config_path: impl FnOnce() -> Result<PathBuf, IntegrateError>,
+    check_path: impl FnOnce(&Path, &str, &ResolvedSettingsPath) -> Result<(), IntegrateError>,
+) -> Result<(PathBuf, ResolvedSettingsPath), IntegrateError> {
+    if pending {
+        return Err(IntegrateError::Message(format!(
+            "{display_name} registration is pending. Run `proxenos integrate {client}` to recover it."
+        )));
+    }
+    let path = config_path()?;
+    let resolved = resolve_settings_target(&path)?;
+    let path_string = state::path_string(&path).map_err(io_err(&path))?;
+    check_path(&path, &path_string, &resolved)?;
+    Ok((path, resolved))
+}
+
+fn pending_previous_registration<T>(
+    current: Option<T>,
+    matches_desired: impl FnOnce(&T) -> bool,
+    matches_recorded: impl FnOnce(&T) -> bool,
+    recorded_entries: Option<&ServerRegistration>,
+    recorded_previous: Option<&ServerRegistration>,
+) -> Option<ServerRegistration> {
+    let current = current.filter(|found| !matches_desired(found))?;
+    if matches_recorded(&current) {
+        recorded_entries.cloned()
+    } else {
+        Some(
+            recorded_previous
+                .cloned()
+                .expect("previous registration is owned"),
+        )
+    }
+}
+
+fn finish_client_removal(
+    manifest: &mut Manifest,
+    manifest_file: &Path,
+    client: &str,
+    created_dirs: &[String],
+    backups: &[&str],
+) -> Result<(), IntegrateError> {
+    for backup in backups {
+        remove_if_exists(Path::new(backup))?;
+    }
+    manifest.clients.remove(client);
+    if manifest.clients.is_empty() {
+        remove_if_exists(manifest_file)?;
+    } else {
+        write_manifest(manifest_file, manifest)?;
+    }
+    for dir in created_dirs.iter().rev() {
+        let path = Path::new(dir);
+        if is_non_link_dir(path) {
+            let _ = fs::remove_dir(path);
+        }
+    }
+    Ok(())
+}
+
+fn require_regular_file(
+    meta: &fs::Metadata,
+    path: &Path,
+    no_follow: bool,
+) -> Result<(), IntegrateError> {
+    let regular = if no_follow {
+        is_regular_non_link(meta)
+    } else {
+        meta.file_type().is_file()
+    };
+    if !regular {
+        return Err(IntegrateError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "path is not a regular file"),
+        });
+    }
+    Ok(())
+}
+
+fn open_regular_file(
+    path: &Path,
+    no_follow: bool,
+) -> Result<(fs::File, fs::Metadata), IntegrateError> {
+    let meta = if no_follow {
+        fs::symlink_metadata(path)
+    } else {
+        fs::metadata(path)
+    }
+    .map_err(io_err(path))?;
+    require_regular_file(&meta, path, no_follow)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        let flags = if no_follow {
+            libc::O_NONBLOCK | libc::O_NOFOLLOW
+        } else {
+            libc::O_NONBLOCK
+        };
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, flags);
+    }
+    #[cfg(windows)]
+    if no_follow {
+        std::os::windows::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+        );
+    }
+    let file = options.open(path).map_err(io_err(path))?;
+    let opened_meta = file.metadata().map_err(io_err(path))?;
+    require_regular_file(&opened_meta, path, no_follow)?;
+    Ok((file, opened_meta))
+}
+
+fn read_regular_file(
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> Result<(Vec<u8>, fs::Metadata), IntegrateError> {
+    let (mut file, opened_meta) = open_regular_file(path, false)?;
+    let mut bytes = Vec::new();
+    if let Some(limit) = max_bytes {
+        file.take(limit + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io_err(path))?;
+        if bytes.len() as u64 > limit {
+            return Err(IntegrateError::Io {
+                path: path.to_path_buf(),
+                source: io::Error::new(io::ErrorKind::InvalidData, "file exceeds size limit"),
+            });
+        }
+    } else {
+        file.read_to_end(&mut bytes).map_err(io_err(path))?;
+    }
+    Ok((bytes, opened_meta))
+}
+
+fn read_optional_with(
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> Result<Option<(Vec<u8>, fs::Metadata)>, IntegrateError> {
+    match read_regular_file(path, max_bytes) {
+        Ok(data) => Ok(Some(data)),
+        Err(IntegrateError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn read_optional(path: &Path) -> Result<Option<FileData>, IntegrateError> {
+    Ok(
+        read_optional_with(path, Some(MAX_INTEGRATION_FILE_BYTES))?.map(|(bytes, meta)| FileData {
+            bytes,
+            mode: state::file_mode(&meta),
+        }),
+    )
+}
+
+fn read_optional_unbounded(path: &Path) -> Result<Option<FileData>, IntegrateError> {
+    Ok(
+        read_optional_with(path, None)?.map(|(bytes, meta)| FileData {
+            bytes,
+            mode: state::file_mode(&meta),
+        }),
+    )
+}
+
+fn verify_state_dirs_non_link(state_dir: &Path) -> Result<(), IntegrateError> {
+    for dir in [state_dir.to_path_buf(), state_dir.join("integrate")] {
+        if let Some(meta) = symlink_metadata_optional(&dir)?
+            && !is_real_dir(&meta)
+        {
+            return Err(IntegrateError::Message(format!(
+                "Integration state directory {} is not a real directory.",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn require_private_state_dirs(state_dir: &Path) -> Result<(), IntegrateError> {
+    for dir in [state_dir.to_path_buf(), state_dir.join("integrate")] {
+        if let Some(meta) = symlink_metadata_optional(&dir)?
+            && !state::is_private_dir(&meta)
+        {
+            return Err(IntegrateError::Message(format!(
+                "Integration state directory {} is not a private directory.",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn load_trusted_manifest(state_dir: &Path, path: &Path) -> Result<Manifest, IntegrateError> {
+    require_private_state_dirs(state_dir)?;
+    let (mut file, meta) = match open_regular_file(path, true) {
+        Ok(opened) => opened,
+        Err(IntegrateError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(Manifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                clients: BTreeMap::new(),
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    #[cfg(unix)]
+    if !is_private_regular_file(&meta) {
+        return Err(IntegrateError::Message(format!(
+            "Integration manifest {} is not a private regular file.",
+            path.display()
+        )));
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(io_err(path))?;
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|err| {
         IntegrateError::Message(format!(
             "Could not parse integration manifest {}: {err}",
             path.display()
@@ -228,7 +839,7 @@ fn load_manifest(path: &Path) -> Result<Manifest, IntegrateError> {
 }
 
 pub fn read_installed_clients(state_dir: &Path) -> Result<BTreeMap<String, Value>, IntegrateError> {
-    Ok(load_manifest(&manifest_path(state_dir))?.clients)
+    Ok(load_trusted_manifest(state_dir, &manifest_path(state_dir))?.clients)
 }
 
 fn write_manifest(path: &Path, manifest: &Manifest) -> Result<(), IntegrateError> {
@@ -239,28 +850,32 @@ fn write_manifest(path: &Path, manifest: &Manifest) -> Result<(), IntegrateError
 
 fn shared_created_dirs(
     state_dir: &Path,
-    settings_dir: &Path,
+    settings_dirs: &[&Path],
     manifest: &Manifest,
     mut created_dirs: Vec<String>,
-) -> Result<Vec<String>, IntegrateError> {
-    let shared_paths = [
+) -> Vec<String> {
+    let mut shared_paths = vec![
         state_dir.to_path_buf(),
         state_dir.join("integrate"),
-        state_dir.join("integrate").join("backups"),
-        settings_dir.to_path_buf(),
+        backups_dir(state_dir),
     ];
-    for path in shared_paths {
-        let name = state::path_string(&path).map_err(io_err(&path))?;
-        if !created_dirs.contains(&name)
-            && [CLIENT_CLAUDE_CODE, codex::CLIENT].iter().any(|client| {
-                manifest.clients.get(*client).is_some_and(|record| {
-                    record["created_dirs"]
-                        .as_array()
-                        .is_some_and(|dirs| dirs.iter().any(|dir| dir.as_str() == Some(&name)))
+    for &settings_dir in settings_dirs {
+        shared_paths.push(settings_dir.to_path_buf());
+        shared_paths.extend(settings_dir.parent().map(Path::to_path_buf));
+    }
+    for name in shared_paths.iter().filter_map(|path| path.to_str()) {
+        if !created_dirs.iter().any(|existing| existing == name)
+            && [CLIENT_CLAUDE_CODE, codex::CLIENT, antigravity::CLIENT]
+                .iter()
+                .any(|client| {
+                    manifest.clients.get(*client).is_some_and(|record| {
+                        record["created_dirs"]
+                            .as_array()
+                            .is_some_and(|dirs| dirs.iter().any(|dir| dir.as_str() == Some(name)))
+                    })
                 })
-            })
         {
-            created_dirs.push(name);
+            created_dirs.push(name.to_owned());
         }
     }
     created_dirs.sort_unstable_by(|left, right| {
@@ -271,7 +886,183 @@ fn shared_created_dirs(
             .then_with(|| left.cmp(right))
     });
     created_dirs.dedup();
-    Ok(created_dirs)
+    created_dirs
+}
+
+struct JsonScanner<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    fn skip_ws(&mut self) {
+        let bytes = self.src.as_bytes();
+        while bytes
+            .get(self.pos)
+            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> u8 {
+        self.src.as_bytes()[self.pos]
+    }
+
+    fn scan_string(&mut self) -> &'a str {
+        let start = self.pos;
+        self.pos += 1;
+        let bytes = self.src.as_bytes();
+        loop {
+            match bytes[self.pos] {
+                b'\\' => self.pos += 2,
+                b'"' => {
+                    self.pos += 1;
+                    return &self.src[start..self.pos];
+                }
+                _ => self.pos += 1,
+            }
+        }
+    }
+
+    fn scan_number(&mut self) -> &'a str {
+        let start = self.pos;
+        let bytes = self.src.as_bytes();
+        while bytes
+            .get(self.pos)
+            .is_some_and(|b| matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'))
+        {
+            self.pos += 1;
+        }
+        &self.src[start..self.pos]
+    }
+
+    fn check_value(&mut self, path: &Path, client_label: &str) -> Result<(), IntegrateError> {
+        self.skip_ws();
+        match self.peek() {
+            b'{' => {
+                self.pos += 1;
+                let mut keys = BTreeSet::new();
+                self.skip_ws();
+                if self.peek() == b'}' {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_ws();
+                    let raw_key = self.scan_string();
+                    let key: String = serde_json::from_str(raw_key).expect("validated JSON string");
+                    if keys.contains(&key) {
+                        return Err(IntegrateError::Message(format!(
+                            "{client_label} {} contains duplicate JSON key `{key}`, which cannot be preserved losslessly.",
+                            path.display()
+                        )));
+                    }
+                    keys.insert(key);
+                    self.skip_ws();
+                    self.pos += 1; // ':'
+                    self.check_value(path, client_label)?;
+                    self.skip_ws();
+                    let sep = self.peek();
+                    self.pos += 1;
+                    if sep == b'}' {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == b']' {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.check_value(path, client_label)?;
+                    self.skip_ws();
+                    let sep = self.peek();
+                    self.pos += 1;
+                    if sep == b']' {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            b'"' => {
+                self.scan_string();
+                Ok(())
+            }
+            b't' | b'f' | b'n' => {
+                self.pos += if self.peek() == b'f' { 5 } else { 4 };
+                Ok(())
+            }
+            _ => {
+                let raw = self.scan_number();
+                let value: Value = serde_json::from_str(raw).expect("validated JSON number");
+                let serialized = serde_json::to_string(&value).expect("JSON number serializes");
+                if !number_round_trips(raw, &serialized) {
+                    return Err(IntegrateError::Message(format!(
+                        "{client_label} {} contains number `{raw}`, which cannot be preserved losslessly.",
+                        path.display()
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn number_round_trips(raw: &str, serialized: &str) -> bool {
+    if !raw.contains(['.', 'e', 'E']) {
+        return raw == serialized;
+    }
+    canonical_decimal(raw).is_some_and(|lhs| canonical_decimal(serialized) == Some(lhs))
+}
+
+fn canonical_decimal(s: &str) -> Option<(bool, String, i128)> {
+    let (negative, rest) = s.strip_prefix('-').map_or((false, s), |r| (true, r));
+    let (mantissa, exp_part) = rest.split_once(['e', 'E']).unwrap_or((rest, ""));
+    let exp = if exp_part.is_empty() {
+        0_i128
+    } else {
+        exp_part.parse::<i128>().ok()?
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let trimmed_leading = digits.trim_start_matches('0');
+    let trimmed = trimmed_leading.trim_end_matches('0');
+    if trimmed.is_empty() {
+        return Some((negative, String::new(), 0));
+    }
+    let delta = (trimmed_leading.len() - trimmed.len()) as i128 - frac_part.len() as i128;
+    let scale = exp.checked_add(delta)?;
+    Some((negative, trimmed.to_owned(), scale))
+}
+
+fn parse_json_object(
+    client_label: &str,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<Map<String, Value>, IntegrateError> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|err| {
+        IntegrateError::Message(format!(
+            "Could not parse {client_label} {}: {err}. Proxenos requires strict JSON (no UTF-8 BOM, comments, or trailing commas).",
+            path.display()
+        ))
+    })?;
+    let object = value.as_object().cloned().ok_or_else(|| {
+        IntegrateError::Message(format!(
+            "{client_label} {} must be a JSON object.",
+            path.display()
+        ))
+    })?;
+    let text = std::str::from_utf8(bytes).expect("parsed JSON is valid UTF-8");
+    let mut scanner = JsonScanner { src: text, pos: 0 };
+    scanner.check_value(path, client_label)?;
+    Ok(object)
 }
 
 fn parse_settings(path: &Path, bytes: &[u8]) -> Result<Map<String, Value>, IntegrateError> {
@@ -372,8 +1163,9 @@ pub fn integrate_claude_code() -> Result<String, IntegrateError> {
     let settings_str = state::path_string(&settings_path).map_err(io_err(&settings_path))?;
     let manifest_file = manifest_path(&state_dir);
 
+    verify_state_dirs_non_link(&state_dir)?;
     let _lock = state::lock_integration(&state_dir).map_err(io_err(&manifest_file))?;
-    let mut manifest = load_manifest(&manifest_file)?;
+    let mut manifest = load_trusted_manifest(&state_dir, &manifest_file)?;
     let existing: Option<ClientRecord> = manifest.record(CLIENT_CLAUDE_CODE, &manifest_file)?;
 
     let marketplace_is_ours = existing
@@ -398,15 +1190,15 @@ pub fn integrate_claude_code() -> Result<String, IntegrateError> {
             &settings_path,
         )?;
     }
-    let (mut settings_map, orig_bytes, orig_mode) = match read_optional(&resolved_settings.target)?
-    {
-        Some(data) => (
-            parse_settings(&settings_path, &data.bytes)?,
-            Some(data.bytes),
-            data.mode,
-        ),
-        None => (Map::new(), None, None),
-    };
+    let (mut settings_map, orig_bytes, orig_mode) =
+        match read_optional_unbounded(&resolved_settings.target)? {
+            Some(data) => (
+                parse_settings(&settings_path, &data.bytes)?,
+                Some(data.bytes),
+                data.mode,
+            ),
+            None => (Map::new(), None, None),
+        };
 
     let ekm = section_object(&settings_map, "extraKnownMarketplaces", &settings_path)?;
     let ep = section_object(&settings_map, "enabledPlugins", &settings_path)?;
@@ -476,7 +1268,7 @@ pub fn integrate_claude_code() -> Result<String, IntegrateError> {
         state::plan_private_dir_tree(&state_dir, &backups_dir, &mut created_dirs)
             .map_err(io_err(&backups_dir))?;
     }
-    let created_dirs = shared_created_dirs(&state_dir, claude_dir, &manifest, created_dirs)?;
+    let created_dirs = shared_created_dirs(&state_dir, &[claude_dir], &manifest, created_dirs);
 
     let marketplace_json_path = marketplace_meta_dir.join("marketplace.json");
     let plugin_json_path = plugin_meta_dir.join("plugin.json");
@@ -684,12 +1476,13 @@ pub fn remove_claude_code() -> Result<String, IntegrateError> {
     let current_settings_path = state::claude_settings_path().map_err(IntegrateError::Message)?;
     let current_settings_str =
         state::path_string(&current_settings_path).map_err(io_err(&current_settings_path))?;
+    verify_state_dirs_non_link(&state_dir)?;
     if !state_dir.try_exists().map_err(io_err(&state_dir))? {
         return Ok(NOT_INSTALLED.to_owned());
     }
     let manifest_file = manifest_path(&state_dir);
     let _lock = state::lock_integration(&state_dir).map_err(io_err(&manifest_file))?;
-    let mut manifest = load_manifest(&manifest_file)?;
+    let mut manifest = load_trusted_manifest(&state_dir, &manifest_file)?;
     let Some(record): Option<ClientRecord> = manifest.record(CLIENT_CLAUDE_CODE, &manifest_file)?
     else {
         return Ok(NOT_INSTALLED.to_owned());
@@ -705,13 +1498,13 @@ pub fn remove_claude_code() -> Result<String, IntegrateError> {
         settings_path,
     )?;
     let mut refused = Vec::new();
-    if let Some(data) = read_optional(&resolved_settings.target)? {
+    if let Some(data) = read_optional_unbounded(&resolved_settings.target)? {
         let restore_bytes = if let (Some(expected), Some(backup_path)) = (
             record.settings_written_sha256.as_deref(),
             record.backup_path.as_deref(),
         ) && expected == sha256_hex(&data.bytes)
         {
-            read_optional(Path::new(backup_path))?.map(|file| file.bytes)
+            read_optional_unbounded(Path::new(backup_path))?.map(|file| file.bytes)
         } else {
             None
         };

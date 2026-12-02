@@ -11,7 +11,7 @@ run through the D6 supervisor. They support D17 background delegations (`wait: f
 `await`, `cancel`, at most three concurrent delegations), D18 resource accounting and optional
 memory limits, and D19 persisted session settings. The shared `usage` MCP tool (D9) accepts all
 six providers and reports where their subscription windows can be read. `proxenos
-integrate` (currently `claude-code` and `codex`) and `proxenos doctor` (D10) are implemented.
+integrate` (currently `claude-code`, `codex` and `antigravity`) and `proxenos doctor` (D10) are implemented.
 Provider tool schemas include offline model and effort hints and support a user catalogue
 overlay (D8, D13). Starts can select an embedded role with `expert` (D15).
 `proxenos catalog refresh` is future work.
@@ -40,10 +40,10 @@ provider, as each is ported, and stays the reason for most of the rules below.
 
 `proxenos mcp --client <client>` serves every provider's tools to that client from one process.
 The binary currently implements `--version` (`version`), `mcp --client <client>`, `integrate`
-(currently `claude-code` and `codex`), and
+(currently `claude-code`, `codex` and `antigravity`), and
 `doctor [--json]`. The shared MCP tool `usage` (D9) accepts all six providers. The embedded
 catalogue (D8, D13) supplies hints through `tools/list`. CLI subcommands for usage and catalogue
-refresh and automatic integration for the remaining four clients are future work.
+refresh and automatic integration for the remaining three clients are future work.
 
 `proxenos mcp --client cursor` exits with status 2 and reports an unsupported MCP client
 on standard error. [ADR 006](adr/006-drop-cursor-after-the-unified-merge.md)
@@ -1219,10 +1219,102 @@ when taking ownership of an existing file. Removal restores that backup if the c
 still matches the bytes written when the backup was taken. Otherwise it removes the owned entry
 pointwise. An interrupted write is recoverable using the pending manifest.
 
-Doctor reports registration and handshake checks for each recorded supported client. It checks
-state permissions and provider CLIs once. Without a recorded supported client, it still checks
-the legacy Claude Code registration. A managed Codex registration must match its ownership
-record before doctor launches the handshake.
+Antigravity CLI registration uses `proxenos integrate antigravity [--remove]`. Measured on `agy`
+1.5.21 on macOS (2026-12-01), `agy mcp` persists global stdio server entries in
+`<HOME>/.gemini/config/mcp_config.json` (inferred `%USERPROFILE%\.gemini\config\mcp_config.json`
+on Windows from `USERPROFILE`; not measured with `agy` on Windows). Legacy
+`~/.gemini/antigravity/mcp_config.json` is not read or migrated by Proxenos.
+`~/.gemini/antigravity-cli/mcp/<server>/` caches per-session tool schemas when a session connects.
+`HOME=/nonexistent-... agy mcp list` confirmed that `agy mcp` reads the home directory directly and
+ignores `ANTIGRAVITY_GEMINI_DIR`.
+
+Proxenos edits `mcpServers.proxenos` directly in `mcp_config.json` rather than shelling out to
+`agy mcp add/remove/list` because the CLI route cannot satisfy D10's ownership and backup rules:
+
+- `agy mcp add` ("Add or update an MCP server configuration") overwrites an existing entry and
+  creates no backup in `<state_dir>/integrate/backups/`, so Proxenos could neither save original
+  bytes before the first edit nor restore them verbatim on `--remove` without already coupling to
+  the file path.
+- `agy mcp list` exposes no `--json` flag and prints a space-aligned table (`NAME`, `TYPE`,
+  `STATUS`, `COMMAND/URL`) that omits server fields such as `env`, `disabledTools`,
+  `timeoutSeconds`, and `tools`, and concatenates `command` and `args` with spaces (making
+  space-containing executable paths ambiguous). It therefore cannot detect post-integrate edits or
+  foreign fields before overwriting or removing an entry.
+- Direct file management keeps the same atomic write, symlink-target preservation, file mode
+  preservation, pending manifest recovery, and `PATH`-independence as `claude-code` and `codex`.
+
+Proxenos resolves `<HOME>/.gemini/config` and `<HOME>/.gemini/antigravity-cli` through existing
+directory links (matching Codex's default-directory binding). Install and removal check both
+paths against their ownership records and reject retargeted or dangling directory links.
+They compare existing files by filesystem identity to reject aliases, including hard links and
+alternate path spellings on case-insensitive volumes. They read Antigravity settings as bounded regular files (up to
+1 MiB, non-blocking on Unix so special files such as FIFOs fail closed instead of hanging), checks
+that serialized output stays within 1 MiB before writing, and requires strict, value-lossless JSON
+(refusing JSONC comments, trailing commas, UTF-8 BOMs, duplicate keys, and numbers that do not
+round-trip losslessly before writing anything; semantic edits may reformat whitespace while
+preserving key order and all JSON values, and verbatim byte restoration uses the verified backup
+when unchanged). Both files and their recorded backups are validated before either file is modified
+during install or `--remove`. The shared `manifest.json` keeps its existing unrestricted size.
+Proxenos checks private state directories and opens the manifest without following symlinks or
+Windows reparse points. On Unix it checks the open file's ownership and mode before reading.
+The Antigravity integration writes
+`mcpServers.proxenos` in `mcp_config.json` with `command` set to the invoked absolute binary path
+and `args` set to `["mcp", "--client", "antigravity"]`, records ownership under
+`clients.antigravity`, saves any pre-existing `mcp_config.json` verbatim via atomic no-clobber
+creation to `<state_dir>/integrate/backups/antigravity-mcp-config.json`, preserves unrelated keys
+and key order, and restores the verified non-symlink backup verbatim on `--remove` while the file matches the
+bytes Proxenos wrote when taking the backup. Otherwise it edits semantically and removes at most
+one owned `"mcp(proxenos/*)"` rule copy. Install and removal refuse a recorded Antigravity backup
+with changed contents or one replaced by a symlink or directory. The Claude Code and Codex
+backup protocols above still apply to those clients.
+
+For headless `agy -p`, Proxenos also manages `"mcp(proxenos/*)"` in `permissions.allow` inside
+`~/.gemini/antigravity-cli/settings.json` (inferred `%USERPROFILE%\.gemini\antigravity-cli\settings.json`
+on Windows; not measured with `agy` on Windows). Measured on macOS `agy` 1.5.21 (2026-12-01),
+headless `agy -p` without `"mcp(proxenos/*)"` in `permissions.allow` reports `"auto-denied …
+headless mode cannot prompt"` with empty output, exit code 0, and status `SUCCESS` (a silent false
+success). `integrate antigravity` backs up any pre-existing `settings.json` verbatim to
+`<state_dir>/integrate/backups/antigravity-cli-settings.json` with a recorded SHA-256 digest, adds
+`"mcp(proxenos/*)"` idempotently without claiming ownership when the rule already existed, refuses
+non-object `permissions` or non-array `permissions.allow`, and removes only the owned rule and
+created containers (`allow`, `permissions`, `settings.json`, and empty directories) on `--remove`.
+Proxenos writes a pending ownership record with the expected SHA-256 digests before publishing
+either new backup. If backup creation is interrupted, install or `--remove` can identify a backup
+that already matches the pending record. Proxenos stages and flushes both replacement files before
+revalidating their logical parent links, leaf targets, bytes, and Unix file mode. It publishes only after those checks
+pass. Each replacement is atomic on its own. The two configuration files cannot be committed
+together, and edits by another process can still race the final checks. If a commit fails, one
+file may already have changed. The error says so and the ownership record stays available for
+a retry of install or `--remove`. When a check fails before either commit, Proxenos rolls back
+the pending install and removes new backups whose contents it can verify. Antigravity backup
+operations use a real directory with private ownership and permissions on Unix. On Windows the
+directory check rejects reparse points.
+
+Before removing its CLI permission rule, Proxenos records the expected contents before and after
+the change as digests, with an absent destination recorded for deletion. A retry applies the
+same planned change when the original file is still in place. If the file already matches the
+result, it proceeds to cleanup and preserves any separate copy of the permission rule. A different
+file causes the retry to refuse the operation. Finish the pending removal before reinstalling.
+
+When Antigravity is integrated, `doctor` checks the recorded MCP configuration path for the
+handshake. Its read-only `antigravity.permissions` check inspects the current CLI settings path.
+The permissions check reports `ok` when `"mcp(proxenos/*)"` is present in
+`permissions.allow` (noting that a matching `permissions.deny` rule can still block MCP tools) and
+warns (never failing the run and never printing the settings file's contents) when that file is
+missing, unreadable, a non-regular file, malformed JSON, or lacks `"mcp(proxenos/*)"`. Antigravity
+enforces a 3-minute (180 s) MCP tool-call cutoff; callers running longer delegations from `agy`
+should pass `wait: false` and poll with `await` (issue #123).
+
+Doctor checks `<state_dir>` privacy and integration state/manifest safety before trusting recorded
+clients or launching any MCP handshake; if `<state_dir>` or `<state_dir>/integrate` fails privacy
+checks or `manifest.json` is not a private regular file, `doctor` fails `integration.manifest` and
+skips handshake execution. Otherwise it reports registration and handshake checks for each recorded
+supported client (`claude-code`, `codex`, `antigravity`), checks the catalogue overlay, and probes
+provider CLIs once (probing `agy --version` separately under `cli.antigravity`). Without any
+recorded `codex` or `antigravity` client, it still checks the legacy Claude Code registration.
+Managed Codex and Antigravity registrations must match their ownership records before doctor
+launches the configured MCP server binary directly for the handshake (`antigravity.handshake` runs
+`proxenos mcp --client antigravity` directly rather than starting `agy`).
 
 What this cannot do:
 
@@ -1242,19 +1334,41 @@ What this cannot do:
   lose a change Claude Code made concurrently; Proxenos does not lock `settings.json`, because Claude
   Code would not honour our lock.
 - Preserving the invoked symlink path keeps package-manager shims working across upgrades only when
-  `proxenos integrate claude-code` was run through that stable symlink; invoking a versioned binary
+  `proxenos integrate <client>` was run through that stable symlink; invoking a versioned binary
   directly still pins that versioned path until `integrate` is run again (which `doctor` warns about
   when `proxenos` on `PATH` diverges).
 - `doctor`'s handshake proves that the registered binary starts and speaks MCP with the configured
-  arguments; it does not prove that Claude Code itself loaded the plugin or that Claude Code's own
-  hook/plugin discovery will accept it.
+  arguments; it does not prove that the client CLI itself loaded the plugin or configuration or
+  that its own discovery and policy checks will accept it.
 - For Codex, the handshake starts the command directly from the inspected user configuration.
   It cannot establish the effective registration after trusted project configuration, command
   line overrides, or managed policy are applied.
-- An external edit to `config.toml` can race the read and atomic replacement. The integration
-  lock coordinates Proxenos processes sharing a state directory while its path and permissions
-  are stable.
-- An entry in `settings.json` edited by hand after `integrate` is reported and left untouched by
+- For Antigravity, an already-open `agy` session does not reload `mcp_config.json` or
+  `settings.json` when `integrate` or `--remove` runs, and Proxenos neither reads nor migrates
+  legacy `~/.gemini/antigravity/mcp_config.json`. `proxenos integrate antigravity` and `--remove`
+  require strict, value-lossless JSON in `mcp_config.json` and `settings.json`: although `agy`
+  1.5.21 accepts JSONC comments (`//`, `/* */`), trailing commas, and a UTF-8 BOM, Proxenos refuses
+  non-strict JSON, duplicate keys, and non-round-tripping numbers cleanly with a strict-JSON error
+  hint rather than stripping comments or losing values (semantic edits may reformat whitespace,
+  whereas unchanged files restore the verified backup verbatim). An otherwise exact owned
+  `mcpServers.proxenos` entry with `"disabled": false` or without `"disabled"` (`agy mcp enable
+  proxenos`) is treated as owned; an otherwise exact owned entry with `"disabled": true` (`agy mcp
+  disable proxenos`) is refused by `integrate` and reported by `doctor` as a distinct disabled
+  registration failure, while `integrate antigravity --remove` still removes it. `doctor` inspects
+  only the global `<HOME>/.gemini/config/mcp_config.json` and read-only
+  `~/.gemini/antigravity-cli/settings.json` (and cannot rule out a matching `permissions.deny`
+  entry overriding `permissions.allow`); it starts Proxenos directly for the handshake while
+  separately probing `agy --version`, so it does not start `agy` itself and cannot detect conflicts
+  with plugin or workspace MCP configurations or verify whether `agy` forwards depth markers
+  (`PROXENOS_DEPTH`, `CLAUDE_DELEGATOR_*_DEPTH`) to stdio servers.
+- External writers (`agy`, Codex, or manual editors) do not honour Proxenos's integration lock.
+  For Antigravity, revalidating logical parent links, leaf symlink targets, and file bytes
+  immediately before replacing or unlinking (after staging replacement bytes) closes the window
+  across inspection and serialization, but a residual race remains between that final check and the
+  atomic `rename` or `unlink`. For `config.toml` and `settings.json`, an external edit can race the
+  read and atomic replacement. The integration lock coordinates Proxenos processes
+  sharing a state directory while its path and permissions are stable.
+- An entry edited by hand after `integrate` is reported and left untouched by
   both `integrate` and `--remove`, never forced or overwritten.
 - On Windows, Unix mode bits do not apply; `<state_dir>` relies on the user profile's `%LOCALAPPDATA%`
   ACLs rather than `0700`/`0600` modes.

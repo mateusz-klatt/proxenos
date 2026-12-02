@@ -10,9 +10,9 @@ use toml_edit::{Array, Document, InlineTable, Item, RawString, TableLike, Value}
 
 use super::{
     FileData, IntegrateError, MCP_SERVER_NAME, Manifest, ResolvedSettingsPath,
-    check_settings_path_unchanged, check_settings_target_unchanged, io_err, load_manifest,
-    manifest_path, read_optional, remove_if_exists, resolve_settings_target, sha256_hex,
-    shared_created_dirs, write_manifest,
+    check_settings_path_unchanged, check_settings_target_unchanged, io_err, load_trusted_manifest,
+    manifest_path, read_optional_unbounded, remove_if_exists, resolve_settings_target, sha256_hex,
+    shared_created_dirs, verify_state_dirs_non_link, write_manifest,
 };
 use crate::state;
 
@@ -150,7 +150,7 @@ fn read_config(path: &Path) -> Result<Option<FileData>, IntegrateError> {
             path.display()
         )));
     }
-    read_optional(path)
+    read_optional_unbounded(path)
 }
 
 fn parse_config<'a>(
@@ -419,8 +419,9 @@ pub fn integrate_codex() -> Result<String, IntegrateError> {
     };
 
     let manifest_file = manifest_path(&state_dir);
+    verify_state_dirs_non_link(&state_dir)?;
     let _lock = state::lock_integration(&state_dir).map_err(io_err(&manifest_file))?;
-    let mut manifest = load_manifest(&manifest_file)?;
+    let mut manifest = load_trusted_manifest(&state_dir, &manifest_file)?;
     let existing = manifest_record(&manifest)?;
     let resolved = resolve_settings_target(&path)?;
     if let Some(record) = &existing {
@@ -509,7 +510,7 @@ pub fn integrate_codex() -> Result<String, IntegrateError> {
         state::plan_private_dir_tree(&state_dir, &backup_dir, &mut created_dirs)
             .map_err(io_err(&backup_dir))?;
     }
-    let created_dirs = shared_created_dirs(&state_dir, config_dir, &manifest, created_dirs)?;
+    let created_dirs = shared_created_dirs(&state_dir, &[config_dir], &manifest, created_dirs);
 
     let mut record = Record {
         client: CLIENT.to_owned(),
@@ -577,8 +578,9 @@ pub fn remove_codex() -> Result<String, IntegrateError> {
     }
     let path = config_path()?;
     let manifest_file = manifest_path(&state_dir);
+    verify_state_dirs_non_link(&state_dir)?;
     let _lock = state::lock_integration(&state_dir).map_err(io_err(&manifest_file))?;
-    let mut manifest = load_manifest(&manifest_file)?;
+    let mut manifest = load_trusted_manifest(&state_dir, &manifest_file)?;
     let Some(record) = manifest_record(&manifest)? else {
         return Ok(NOT_INSTALLED.to_owned());
     };

@@ -505,6 +505,7 @@ fn config_without_final_newline_is_preserved_and_restored_byte_for_byte() {
 #[test]
 fn unowned_backup_is_preserved_and_prevents_taking_ownership() {
     let sb = Sandbox::new();
+    sb.create_private_integration_dirs();
     let path = config_path(&sb);
     let backup = backup_path(&sb);
     let original = "model = 'keep-model'\n";

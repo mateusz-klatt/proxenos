@@ -1,5 +1,7 @@
-//! Behavioural tests for `proxenos integrate claude-code [--remove]` and `proxenos doctor` (D10).
+//! Behavioural tests for `proxenos integrate` and `proxenos doctor` (D10).
 
+#[path = "integrate/antigravity.rs"]
+mod antigravity;
 #[path = "integrate/catalog.rs"]
 mod catalog;
 #[path = "integrate/codex.rs"]
@@ -69,12 +71,38 @@ impl Sandbox {
         }
     }
 
+    fn create_private_integration_dirs(&self) {
+        let state_dir = self.state_dir();
+        let integrate_dir = state_dir.join("integrate");
+        fs::create_dir_all(&integrate_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            for dir in [state_dir, integrate_dir] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+    }
+
     fn marketplace_dir(&self) -> PathBuf {
         self.state_dir().join("claude-marketplace")
     }
 
     fn manifest_path(&self) -> PathBuf {
         self.state_dir().join("integrate").join("manifest.json")
+    }
+
+    fn write_private_manifest(&self, content: &str) {
+        self.create_private_integration_dirs();
+        let path = self.manifest_path();
+        fs::write(&path, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
     }
 
     fn backup_path(&self) -> PathBuf {
@@ -478,6 +506,7 @@ fn refuses_foreign_settings_entries_without_modifying_anything() {
 #[test]
 fn refuses_foreign_marketplace_directory_without_modifying_anything() {
     let sb = Sandbox::new();
+    sb.create_private_integration_dirs();
     let foreign = sb.marketplace_dir();
     fs::create_dir_all(&foreign).unwrap();
     let marker = foreign.join("custom.txt");
@@ -549,12 +578,36 @@ fn refuses_modified_entries_on_rerun_and_invalid_config_shapes() {
         ),
     ] {
         let sb_m = Sandbox::new();
-        fs::create_dir_all(sb_m.manifest_path().parent().unwrap()).unwrap();
-        fs::write(sb_m.manifest_path(), manifest_body).unwrap();
+        sb_m.write_private_manifest(manifest_body);
         let out = sb_m.run(&["integrate", "claude-code"]);
         assert_eq!(out.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&out.stderr).contains(needle));
     }
+}
+
+#[test]
+fn preserves_large_existing_manifest_when_integrating_and_removing_a_client() {
+    let sb = Sandbox::new();
+    let manifest = json!({
+        "schema_version": 1,
+        "clients": {"other-client": {"data": "x".repeat(1024 * 1024)}}
+    });
+    sb.write_private_manifest(&manifest.to_string());
+
+    let installed = sb.run(&["integrate", "claude-code"]);
+    assert!(installed.status.success(), "{:?}", installed.stderr);
+    let augmented = read_json(&sb.manifest_path());
+    assert!(augmented["clients"]["claude-code"].is_object());
+    assert!(augmented["clients"]["other-client"] == manifest["clients"]["other-client"]);
+    let doctor = sb.run(&["doctor", "--json"]);
+    assert!(doctor.status.success(), "{:?}", doctor.stderr);
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(find_check(&report, "claude-code.handshake")["status"], "ok");
+
+    let removed = sb.run(&["integrate", "claude-code", "--remove"]);
+    assert!(removed.status.success(), "{:?}", removed.stderr);
+    assert!(read_json(&sb.manifest_path()) == manifest);
 }
 
 #[test]
@@ -1861,6 +1914,7 @@ fn failed_integrate_on_unwritable_integrate_dir_recovers_on_rerun_and_remove() {
     fs::write(sb.settings_path(), original).unwrap();
     let integrate_dir = sb.state_dir().join("integrate");
     fs::create_dir_all(&integrate_dir).unwrap();
+    fs::set_permissions(sb.state_dir(), fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&integrate_dir, fs::Permissions::from_mode(0o500)).unwrap();
 
     let failed = sb.run(&["integrate", "claude-code"]);
@@ -1903,6 +1957,7 @@ fn failed_integrate_on_unwritable_integrate_dir_recovers_on_rerun_and_remove() {
     let sb2 = Sandbox::new();
     let integrate_dir2 = sb2.state_dir().join("integrate");
     fs::create_dir_all(&integrate_dir2).unwrap();
+    fs::set_permissions(sb2.state_dir(), fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&integrate_dir2, fs::Permissions::from_mode(0o500)).unwrap();
 
     let failed2 = sb2.run(&["integrate", "claude-code"]);
@@ -1933,6 +1988,12 @@ fn failed_backup_after_pending_manifest_recovers_on_rerun_and_remove() {
     fs::write(sb.settings_path(), original).unwrap();
     let integrate_dir = sb.state_dir().join("integrate");
     fs::create_dir_all(&integrate_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(sb.state_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&integrate_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let backups_blocker = integrate_dir.join("backups");
     fs::write(&backups_blocker, "blocker").unwrap();
 
@@ -1976,6 +2037,12 @@ fn failed_backup_after_pending_manifest_recovers_on_rerun_and_remove() {
     fs::write(sb2.settings_path(), original).unwrap();
     let integrate_dir2 = sb2.state_dir().join("integrate");
     fs::create_dir_all(&integrate_dir2).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(sb2.state_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&integrate_dir2, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let backups_blocker2 = integrate_dir2.join("backups");
     fs::write(&backups_blocker2, "blocker").unwrap();
 

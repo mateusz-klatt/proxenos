@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 
 use client::Client;
 
-const USAGE: &str = "usage: proxenos --version\n       proxenos mcp --client <claude|codex|antigravity|kimi|grok|copilot>\n       proxenos integrate <claude-code|codex> [--remove]\n       proxenos doctor [--json]";
+const USAGE: &str = "usage: proxenos --version\n       proxenos mcp --client <claude|codex|antigravity|kimi|grok|copilot>\n       proxenos integrate <claude-code|codex|antigravity> [--remove]\n       proxenos doctor [--json]";
 
 /// How long the runtime may take to stop once serving has ended.
 const RUNTIME_STOPS_WITHIN: Duration = Duration::from_millis(500);
@@ -65,6 +65,10 @@ fn parse(args: &[OsString]) -> Option<Command<'_>> {
         }
         ["integrate", "codex"] => Some(Command::Integrate(integrate::integrate_codex)),
         ["integrate", "codex", "--remove"] => Some(Command::Integrate(integrate::remove_codex)),
+        ["integrate", "antigravity"] => Some(Command::Integrate(integrate::integrate_antigravity)),
+        ["integrate", "antigravity", "--remove"] => {
+            Some(Command::Integrate(integrate::remove_antigravity))
+        }
         ["doctor"] => Some(Command::Doctor { json: false }),
         ["doctor", "--json"] => Some(Command::Doctor { json: true }),
         _ => None,
