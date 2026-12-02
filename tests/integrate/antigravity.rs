@@ -2195,6 +2195,95 @@ fn interrupted_backup_publication_can_be_retried_or_removed() {
 
 #[cfg(feature = "test-tools")]
 #[test]
+fn staging_failure_keeps_both_original_configurations_and_cleans_temps() {
+    for fail_cli_stage in [false, true] {
+        let sb = Sandbox::new();
+        let mcp_path = config_path(&sb);
+        let cli_path = cli_settings_path(&sb);
+        let originals = [
+            (&mcp_path, "{\"user_mcp\": true}\n"),
+            (&cli_path, "{\"user_cli\": true}\n"),
+        ];
+        for (path, original) in originals {
+            write_config(path, original);
+        }
+
+        let path_to_block = if fail_cli_stage { &cli_path } else { &mcp_path };
+        let blocked_dir = path_to_block.parent().unwrap();
+        let blocked_path = canonical_path_string(blocked_dir);
+        let parked = format!("{blocked_path}.parked");
+        let blocker = sb.root.join("staging-blocker");
+        let blocker_contents = "other process owns this file";
+        fs::write(&blocker, blocker_contents).unwrap();
+        let failed = command(&sb, INSTALL)
+            .env(
+                "PROXENOS_TEST_ANTIGRAVITY_BEFORE_STAGING",
+                format!("SWAP:{blocked_path}|{}", blocker.display()),
+            )
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert_eq!(failed.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(&blocked_path), "{stderr}");
+        assert_eq!(fs::read_to_string(blocked_dir).unwrap(), blocker_contents);
+        fs::remove_file(blocked_dir).unwrap();
+        fs::rename(parked, blocked_dir).unwrap();
+        for (path, original) in originals {
+            assert_eq!(fs::read_to_string(path).unwrap(), original);
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        }
+        assert!(!sb.manifest_path().exists());
+        assert!(!backup_path(&sb).exists());
+        assert!(!cli_backup_path(&sb).exists());
+
+        assert_success(&run(&sb, INSTALL));
+        assert_success(&run(&sb, REMOVE));
+        for (path, original) in originals {
+            assert_eq!(fs::read_to_string(path).unwrap(), original);
+        }
+    }
+}
+
+#[cfg(feature = "test-tools")]
+#[test]
+fn concurrent_edit_rolls_back_even_when_one_new_backup_disappears() {
+    let sb = Sandbox::new();
+    let mcp_path = config_path(&sb);
+    let cli_path = cli_settings_path(&sb);
+    let mcp_original = "{\"user_mcp\": true}\n";
+    let cli_original = "{\"user_cli\": true}\n";
+    let cli_reformatted = "{\n  \"user_cli\": true\n}\n";
+    write_config(&mcp_path, mcp_original);
+    write_config(&cli_path, cli_original);
+
+    let failed = command(&sb, INSTALL)
+        .env("PROXENOS_TEST_ANTIGRAVITY_BEFORE_STAGING", "DELETE")
+        .env(
+            "PROXENOS_TEST_ANTIGRAVITY_CLI_CONCURRENT_EDIT",
+            cli_reformatted,
+        )
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("changed concurrently"), "{stderr}");
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), mcp_original);
+    assert_eq!(fs::read_to_string(&cli_path).unwrap(), cli_reformatted);
+    for path in [&mcp_path, &cli_path] {
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+    assert!(!backup_path(&sb).exists());
+    assert!(!cli_backup_path(&sb).exists());
+    assert!(!sb.manifest_path().exists());
+
+    assert_success(&run(&sb, INSTALL));
+    assert_success(&run(&sb, REMOVE));
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), mcp_original);
+    assert_eq!(fs::read_to_string(&cli_path).unwrap(), cli_reformatted);
+}
+
+#[cfg(feature = "test-tools")]
+#[test]
 fn interrupted_second_configuration_write_keeps_ownership_for_recovery() {
     let sb = Sandbox::new();
     let mcp_path = config_path(&sb);

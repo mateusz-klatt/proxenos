@@ -293,12 +293,12 @@ fn apply_test_concurrent_edit(env_var: &str, target: &Path) {
     if action == "DELETE" {
         remove_if_exists(target).expect("remove concurrent edit target");
     } else if let Some(pair) = action.strip_prefix("SWAP:") {
-        let (link_path, replacement) = pair
+        let (path, replacement) = pair
             .split_once('|')
-            .expect("SWAP test action uses <link>|<replacement>");
-        let parked = format!("{link_path}.parked");
-        std::fs::rename(link_path, &parked).expect("park concurrent symlink");
-        std::fs::rename(replacement, link_path).expect("swap concurrent symlink");
+            .expect("SWAP test action uses <path>|<replacement>");
+        let parked = format!("{path}.parked");
+        std::fs::rename(path, &parked).expect("park original path");
+        std::fs::rename(replacement, path).expect("move replacement into place");
     } else {
         let parent = target.parent().expect("settings target has a parent");
         std::fs::create_dir_all(parent).expect("create concurrent edit parent");
@@ -685,6 +685,11 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
     }
 
     let pre_commit = (|| -> Result<_, IntegrateError> {
+        #[cfg(feature = "test-tools")]
+        apply_test_concurrent_edit(
+            "PROXENOS_TEST_ANTIGRAVITY_BEFORE_STAGING",
+            &backup_plan.backup,
+        );
         let mcp_stage = writing
             .as_ref()
             .map(|bytes| {
