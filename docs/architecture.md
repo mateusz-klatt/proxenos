@@ -1358,7 +1358,7 @@ a non-empty `version` input runs:
   pinned `syft` tarball and binary digests and all six binary SHA-256 digests (two Linux, two signed
   macOS, two signed Windows), packs all six archives deterministically (`root:root`, commit
   timestamp, `LICENSE` and `NOTICE`), generates a Syft SPDX JSON SBOM for each archive asserting
-  `rmcp 3.11.0` and target-specific `windows-sys`, writes the 12-subject `checksums.txt`, and
+  the `rmcp` version from `Cargo.lock` and target-specific `windows-sys`, writes the 12-subject `checksums.txt`, and
   uploads **one** shared `release-bundle` artifact together with `checksums.txt`'s SHA-256.
 - **Final archive verification (`verify-macos-archives` on `macos-latest` and `verify-windows` on
   `windows-latest`, parallel, no secrets)**: `verify-macos-archives` has no permissions.
