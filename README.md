@@ -263,10 +263,11 @@ cursor` exits with status 2 and reports an unsupported MCP client on standard er
 
 The available providers are Claude Code (`claude`), Codex CLI (`codex`), Antigravity
 (`antigravity`, using `agy`), Kimi Code (`kimi`), GitHub Copilot CLI (`copilot`) and Grok Build
-(`grok`). The Grok adapter was measured with Grok Build 1.0.92 and Unified 2.0.7 build
-`11c359439e88`. The measured Unified build supports delegation. Unified subscription usage is
-tracked in [#104](https://github.com/mateusz-klatt/proxenos/issues/104), and other Unified builds
-need their own measurements under [#106](https://github.com/mateusz-klatt/proxenos/issues/106).
+(`grok`). We measured Grok Build 1.0.92 and Unified 2.0.7 build `11c359439e88`. The exact
+Unified build completed a headless start and reply against a deterministic local endpoint on
+WSL x86_64. Hosted Unified turns, Windows launchers and other Unified builds still need
+measurements [in #106](https://github.com/mateusz-klatt/proxenos/issues/106). Unified subscription
+usage is tracked [in #104](https://github.com/mateusz-klatt/proxenos/issues/104).
 Each provider whose CLI is found offers a start tool and a matching `-reply` tool, alongside
 `await`, `cancel` and `usage`.
 The server omits the client’s own provider. `claude`, `codex` and `antigravity` accept

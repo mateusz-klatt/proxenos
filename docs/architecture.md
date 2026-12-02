@@ -905,7 +905,7 @@ ignored for identity. The six provider recognisers match case-sensitive shapes a
 | Grok | `grok ` followed by a digit without `[unified]` (such as `1.0.92`), or the measured `grok 2.0.7 (11c359439e88, public 1.0.98) [unified]` line |
 
 A match for another provider's distinctive signature takes priority over an ambiguous bare
-version. Grok version lines containing `[unified]` require the exact measured line above.
+version. Grok version lines with a standalone `[unified]` token require the exact measured line above.
 Other recognised Unified build lines fail as unmeasured CLI generations (issue #106).
 A missing, unmeasured-generation, or mismatched version fails with kind `launch`. The failure names
 the expected CLI and identifies the other product when a foreign signature matches (or `#106` for
