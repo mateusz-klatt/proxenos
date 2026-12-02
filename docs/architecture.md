@@ -1228,6 +1228,11 @@ What this cannot do:
 
 - Claude Code reads `settings.json` and local marketplace plugins only when it starts; running
   `integrate` or `--remove` does not reload a Claude Code session that is already open.
+- Replacing the binary at its registered path leaves the running MCP server on its old version.
+  Restart the client or reconnect that server if the client supports it. A running Windows
+  server can prevent replacing `proxenos.exe`. Close the clients using it first, or, if Windows
+  permits renaming the running file, keep it under a backup name and install the new file at the
+  registered path. The client needs a new server process to pick up the replacement.
 - Proxenos reads `CLAUDE_CONFIG_DIR` from the process environment only, not from an `env` block
   inside another Claude Code settings file (such as user or managed settings).
 - A registration follows the `CLAUDE_CONFIG_DIR` it was made with. If the variable changes between
