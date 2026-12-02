@@ -600,8 +600,10 @@ fn preserves_large_existing_manifest_when_integrating_and_removing_a_client() {
     assert!(augmented["clients"]["claude-code"].is_object());
     assert!(augmented["clients"]["other-client"] == manifest["clients"]["other-client"]);
     let doctor = sb.run(&["doctor", "--json"]);
+    assert!(doctor.status.success(), "{:?}", doctor.stderr);
     let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
-    assert_eq!(find_check(&report, "integration.manifest")["status"], "ok");
+    assert_eq!(report["ok"], true);
+    assert_eq!(find_check(&report, "claude-code.handshake")["status"], "ok");
 
     let removed = sb.run(&["integrate", "claude-code", "--remove"]);
     assert!(removed.status.success(), "{:?}", removed.stderr);
