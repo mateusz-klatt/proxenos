@@ -376,7 +376,10 @@ mod supported {
             !diagnostic.contains("fixture target diagnostic"),
             "{diagnostic}"
         );
-        assert_failure(out, "hung-peer cold session: invalid initialize response");
+        assert_failure(
+            out,
+            "hung-peer cold session: MCP startup: invalid initialize response",
+        );
     }
 
     #[test]
@@ -422,7 +425,7 @@ mod supported {
                 "tools_reply": format!("{}\n", listed()),
                 "exit_code": 9,
             }),
-            "server exited unsuccessfully",
+            "server shutdown: server exited unsuccessfully",
         );
     }
 }
