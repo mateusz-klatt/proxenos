@@ -3,7 +3,8 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -12,6 +13,26 @@ const BENCH: &str = env!("CARGO_BIN_EXE_compare_init");
 const SERVER: &str = env!("CARGO_BIN_EXE_proxenos");
 const STUB: &str = env!("CARGO_BIN_EXE_proxenos-stub");
 const REVISION: &str = "2024-11-05";
+
+// Forking while another test copies a peer can leave the child holding a writable
+// descriptor to that executable until exec. Linux rejects a concurrent exec with ETXTBSY.
+static COPY_OR_SPAWN: Mutex<()> = Mutex::new(());
+
+fn spawn(command: &mut Command) -> Child {
+    let _guard = COPY_OR_SPAWN.lock().unwrap();
+    command.spawn().unwrap()
+}
+
+fn output(command: &mut Command) -> Output {
+    spawn(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .wait_with_output()
+    .unwrap()
+}
 
 struct Baseline(PathBuf);
 
@@ -27,6 +48,7 @@ impl Baseline {
         // Keep the fixture peer on the build filesystem, where executables can run.
         // Each trial hard-links STUB under a different name. macOS can kill a process
         // at exec when Gatekeeper evaluates an executable with hard-link aliases.
+        let _guard = COPY_OR_SPAWN.lock().unwrap();
         fs::copy(STUB, baseline.node()).unwrap();
         baseline
     }
@@ -62,7 +84,7 @@ impl Baseline {
     }
 
     fn report(&self, success: bool) -> Value {
-        let out = self.command().output().unwrap();
+        let out = output(&mut self.command());
         let result: Value = serde_json::from_slice(&out.stdout)
             .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
         assert_eq!(out.status.success(), success, "{result}");
@@ -288,36 +310,36 @@ fn assert_setup_failure(out: Output, reason: &str) {
 #[test]
 fn invalid_setup_is_reported_before_a_trial_starts() {
     let baseline = Baseline::new();
-    assert_setup_failure(Command::new(BENCH).output().unwrap(), "usage:");
+    assert_setup_failure(output(&mut Command::new(BENCH)), "usage:");
     for pairs in ["abc", "0", "3", "1002"] {
-        let out = Command::new(BENCH)
-            .arg(SERVER)
-            .arg(baseline.node())
-            .arg(&baseline.0)
-            .arg(STUB)
-            .arg(pairs)
-            .output()
-            .unwrap();
+        let out = output(
+            Command::new(BENCH)
+                .arg(SERVER)
+                .arg(baseline.node())
+                .arg(&baseline.0)
+                .arg(STUB)
+                .arg(pairs),
+        );
         assert_setup_failure(out, "usage:");
     }
     fs::create_dir(baseline.script()).unwrap();
-    assert_setup_failure(baseline.command().output().unwrap(), "expected a file");
+    assert_setup_failure(output(&mut baseline.command()), "expected a file");
     fs::write(baseline.0.join("package.json"), "{}").unwrap();
-    assert_setup_failure(baseline.command().output().unwrap(), "needs a version");
+    assert_setup_failure(output(&mut baseline.command()), "needs a version");
 }
 
 #[test]
 fn fixture_peer_replays_wire_bytes_until_eof() {
     let baseline = Baseline::new();
     baseline.set(json!({"reply":"response\n","after_eof_bytes":3,"exit_code":7}));
-    let mut child = Command::new(baseline.node())
-        .arg(baseline.script())
-        .env("HOME", &baseline.0)
-        .current_dir(&baseline.0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = spawn(
+        Command::new(baseline.node())
+            .arg(baseline.script())
+            .env("HOME", &baseline.0)
+            .current_dir(&baseline.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    );
     child
         .stdin
         .take()
