@@ -27,6 +27,6 @@ the change preserves `failure == null` checks because runs that used to report `
 `abnormal_exit` still report a non-null failure (`transport`). Copilot's late-exit rule accepts
 a completed main-agent answer when the terminal `result` carries integer `exitCode: 0` and the
 process ends with an ordinary nonzero exit. These runs return `failure: null` and keep the exit
-code in `observed`. The adapter
-tests use synthetic JSONL for both failure patterns. Verbatim stdout captures of the production
-transport failure and late exit remain outstanding.
+code in `observed`. The adapter tests include a byte-for-byte suffix from a local HTTP 503 and
+synthetic streams for additional failures. Verbatim stdout captures of the hosted transport
+timeout and late exit remain outstanding. [Copilot fixtures](../../tests/fixtures/copilot/README.md)

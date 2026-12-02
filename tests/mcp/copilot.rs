@@ -428,6 +428,35 @@ fn copilot_completion_requires_one_terminal_main_session_result() {
 }
 
 #[test]
+fn captured_local_backend_503_reports_a_transport_failure() {
+    let stdout = include_str!("../fixtures/copilot/captured-local-503-suffix.stdout.jsonl");
+    let fleet = Fleet::new(&["copilot"]);
+    fleet.script("copilot", json!([{"stdout": stdout, "code": 1}]));
+    let mut server = fleet.server("codex");
+
+    let response = call(
+        &mut server,
+        "copilot",
+        json!({"prompt": "Return the fixed answer."}),
+    );
+    assert_reported_failure(
+        &response,
+        Some(("abnormal_exit", "exit code 1")),
+        "transport",
+        "503 Local fixture service unavailable",
+    );
+    assert_eq!(
+        response["reported"]["thread_id"],
+        "0db61a65-d7f8-493d-89f6-8f2bca30c79c"
+    );
+    assert!(response["reported"]["content"].is_null(), "{response}");
+    assert!(
+        text(&response["reported"]["diagnostic"]).contains("retried 5 times"),
+        "{response}"
+    );
+}
+
+#[test]
 fn session_error_classifies_transport_and_backend_failures_and_surfaces_diagnostic() {
     let fleet = Fleet::new(&["copilot"]);
     let session_start = json!({"type":"session.start","data":{"sessionId":SESSION}});

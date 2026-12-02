@@ -700,7 +700,10 @@ shapes and existing stdout captures:
   of standard error (`"Error: No authentication information found."` or `"Error: No session, task, or name matched '<id>'."`).
   For failed non-authentication errors, Proxenos copies the error text into `reported.diagnostic`
   (appending any non-empty standard error) subject to D2 redaction and preserves a confirmed
-  non-foreign `reported.thread_id`.
+  non-foreign `reported.thread_id`. On 2026-12-02, Copilot 1.0.118 on WSL reported a
+  `session.error` with `errorType: "query"` and `statusCode: 503` after exhausting retries against
+  a loopback HTTP fixture. The process and terminal `result` each reported exit code `1`.
+  [Captured local HTTP failure](../tests/fixtures/copilot/README.md#http-503-from-a-local-provider)
 - A completed answer needs one terminal main-session `result` after the final completed turn,
   with integer `exitCode: 0` and a canonical session UUID matching any `session.start` records and
   expected `thread_id`. The last nonblank JSONL line must be that result. An earlier main-session
