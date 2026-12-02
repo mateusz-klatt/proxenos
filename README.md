@@ -195,6 +195,18 @@ cargo install --locked --path . --bin proxenos
 proxenos --version
 ```
 
+## Upgrade
+
+After you replace Proxenos, restart the MCP client so it starts a server from the new
+binary and lists its tools. If your client can reconnect an individual MCP server, you
+can reconnect Proxenos there instead. In Claude Code, open the `/mcp` menu and use
+the reconnect action if it is available.
+
+On Windows, a running server can keep `proxenos.exe` locked. Close the clients using that
+binary before you upgrade. If you need to leave a client open and Windows permits the
+rename, move the old executable to a name such as `proxenos.exe.bak`, then install the
+new file at the original path. Restart or reconnect the client to pick up the replacement.
+
 ## Connect a client
 
 Run the registration command for the client you use, then start a new client session.
