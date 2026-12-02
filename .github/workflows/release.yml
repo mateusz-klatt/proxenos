@@ -130,7 +130,11 @@ jobs:
           import json
           from pathlib import Path
           import tarfile
+          import tomllib
 
+          (rmcp_version,) = (
+              p["version"] for p in tomllib.loads(Path("Cargo.lock").read_text())["package"] if p["name"] == "rmcp"
+          )
           dist = Path("dist")
           archives = sorted(dist.glob("proxenos_*_darwin_*.tar.gz"))
           sboms = sorted(dist.glob("proxenos_*_darwin_*.tar.gz.sbom.json"))
@@ -143,7 +147,7 @@ jobs:
           for sbom in sboms:
               doc = json.loads(sbom.read_text())
               pkgs = {(p.get("name"), p.get("versionInfo")) for p in doc.get("packages", [])}
-              assert ("rmcp", "3.11.0") in pkgs, f"{sbom.name}: missing rmcp 3.11.0 in SPDX packages"
+              assert ("rmcp", rmcp_version) in pkgs, f"{sbom.name}: missing locked rmcp {rmcp_version} in SPDX packages"
               assert len(pkgs) >= 10, f"{sbom.name}: unexpectedly few SPDX packages ({len(pkgs)})"
           PY
 
@@ -243,6 +247,7 @@ jobs:
           from pathlib import Path
           import struct
           import tarfile
+          import tomllib
           import zipfile
 
           def verify_icon_group(path: Path, resources: dict[tuple[int, int, int], bytes], ico_bytes: bytes) -> None:
@@ -393,13 +398,16 @@ jobs:
                   names = sorted(zf.namelist())
               assert names == ["LICENSE", "NOTICE", "proxenos.exe"], f"{archive.name}: unexpected members {names}"
 
+          (rmcp_version,) = (
+              p["version"] for p in tomllib.loads(Path("Cargo.lock").read_text())["package"] if p["name"] == "rmcp"
+          )
           sbom_files = sorted(dist.glob("*.sbom.json")) + sorted(macos_dist.glob("*.sbom.json"))
           assert len(sbom_files) == 6, f"expected 6 SBOMs, got {sbom_files}"
           for sbom in sbom_files:
               doc = json.loads(sbom.read_text())
               pkgs = {(p.get("name"), p.get("versionInfo")) for p in doc.get("packages", [])}
               pkg_names = {p[0] for p in pkgs}
-              assert ("rmcp", "3.11.0") in pkgs, f"{sbom.name}: missing rmcp 3.11.0 in SPDX packages"
+              assert ("rmcp", rmcp_version) in pkgs, f"{sbom.name}: missing locked rmcp {rmcp_version} in SPDX packages"
               assert len(pkgs) >= 10, f"{sbom.name}: unexpectedly few SPDX packages ({len(pkgs)})"
               if "_windows_" in sbom.name:
                   assert "windows-sys" in pkg_names, f"{sbom.name}: expected target-specific windows-sys crate"
@@ -1215,6 +1223,7 @@ jobs:
           from pathlib import Path
           import subprocess
           import tarfile
+          import tomllib
           import zipfile
 
           version = os.environ["RELEASE_VERSION"]
@@ -1280,6 +1289,9 @@ jobs:
 
           syft_env = os.environ.copy()
           syft_env["SYFT_FILE_METADATA_CATALOGER_ENABLED"] = "true"
+          (rmcp_version,) = (
+              p["version"] for p in tomllib.loads(Path("Cargo.lock").read_text())["package"] if p["name"] == "rmcp"
+          )
           subjects = []
           for archive_path in archives:
               sbom_path = out / f"{archive_path.name}.sbom.json"
@@ -1291,7 +1303,7 @@ jobs:
               doc = json.loads(sbom_path.read_text())
               pkgs = {(p.get("name"), p.get("versionInfo")) for p in doc.get("packages", [])}
               pkg_names = {p[0] for p in pkgs}
-              assert ("rmcp", "3.11.0") in pkgs, f"{sbom_path.name}: missing rmcp 3.11.0 in SPDX packages"
+              assert ("rmcp", rmcp_version) in pkgs, f"{sbom_path.name}: missing locked rmcp {rmcp_version} in SPDX packages"
               assert len(pkgs) >= 10, f"{sbom_path.name}: unexpectedly few SPDX packages ({len(pkgs)})"
               if "_windows_" in sbom_path.name:
                   assert "windows-sys" in pkg_names, f"{sbom_path.name}: missing target-specific windows-sys crate"
