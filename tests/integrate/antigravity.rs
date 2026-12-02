@@ -2371,6 +2371,25 @@ fn interrupted_second_configuration_write_keeps_ownership_for_recovery() {
     assert!(sb.manifest_path().is_file());
     fs::rename(parked, backup).unwrap();
 
+    let installed_cli = fs::read(&cli_path).unwrap();
+    let checkpoint = fs::read(sb.manifest_path()).unwrap();
+    let user_edit = "{\"user_cli\": \"edited during retry\"}\n";
+    let refused = command(&sb, REMOVE)
+        .env("PROXENOS_TEST_ANTIGRAVITY_CLI_CONCURRENT_EDIT", user_edit)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("changed concurrently"), "{stderr}");
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), mcp_original);
+    assert_eq!(fs::read_to_string(&cli_path).unwrap(), user_edit);
+    assert_eq!(fs::read(sb.manifest_path()).unwrap(), checkpoint);
+    assert_eq!(
+        fs::read_to_string(cli_backup_path(&sb)).unwrap(),
+        cli_original
+    );
+
+    fs::write(&cli_path, installed_cli).unwrap();
     assert_success(&run(&sb, REMOVE));
     assert_eq!(fs::read_to_string(&mcp_path).unwrap(), mcp_original);
     assert_eq!(fs::read_to_string(&cli_path).unwrap(), cli_original);
