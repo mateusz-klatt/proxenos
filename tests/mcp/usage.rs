@@ -439,6 +439,28 @@ fn usage_refuses_a_substituted_cli_before_starting_an_account_command() {
 }
 
 #[test]
+fn usage_gates_measured_unified_grok_before_running_account_commands() {
+    let fleet = Fleet::new(&["grok"]);
+    stub_version(&fleet, "grok", super::grok::UNIFIED_VERSION);
+    fleet.script("grok", json!([{"stdout":"unexpected account command"}]));
+    let mut server = fleet.server("kimi");
+    let reports = usage(&mut server, json!({"providers":["grok"]}));
+    assert_eq!(
+        reports["grok"],
+        json!({
+            "status":"unavailable",
+            "reason":"unmeasured_unified_usage",
+            "routable":false,
+            "detail":"Grok Unified subscription usage is unmeasured, see #104."
+        })
+    );
+    let records = fleet.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["args"], json!(["--version"]));
+    fleet.assert_steps_remaining("grok", 1);
+}
+
+#[test]
 fn usage_refuses_unified_grok_cli_and_unrecognised_gh_before_running_commands() {
     let unified =
         include_str!("../fixtures/grok/captured-usage-version-macos-2026-11-30.stdout.txt");

@@ -23,6 +23,7 @@ use crate::supervise::{self, CAPTURE_LIMIT, CaptureMode, Ending, Finished, Launc
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const REPORT_LIMIT: usize = 256 << 10;
+const UNMEASURED_UNIFIED_USAGE: &str = "unmeasured_unified_usage";
 const GH_VERSION: VersionFormat = VersionFormat {
     product: "GitHub CLI",
     signature: Some(VersionSignature::Prefixes(&["gh version "])),
@@ -111,9 +112,12 @@ impl Source {
             }
             Self::Kimi => Err("no_headless_quota_command".into()),
             Self::Grok => {
-                let (exe, _) = CommandRead::new(&providers::GROK, &[])
+                let (exe, version) = CommandRead::new(&providers::GROK, &[])
                     .checked_cli(deadline, cancel, activity.clone())
                     .await?;
+                if version == providers::GROK_UNIFIED_VERSION {
+                    return Err(UNMEASURED_UNIFIED_USAGE.into());
+                }
                 Ok(grok::read(exe, deadline, cancel, activity).await?)
             }
         }
@@ -222,6 +226,9 @@ impl ReadError {
             }
             (Source::Grok, Self::Reason(grok::METHOD_NOT_FOUND)) => {
                 Some("The installed Grok CLI does not expose ACP billing.")
+            }
+            (Source::Grok, Self::Reason(UNMEASURED_UNIFIED_USAGE)) => {
+                Some("Grok Unified subscription usage is unmeasured, see #104.")
             }
             _ => None,
         };

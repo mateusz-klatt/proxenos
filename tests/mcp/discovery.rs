@@ -294,23 +294,28 @@ fn unified_grok_cli_reports_unmeasured_generation_and_recovers() {
     );
 
     let mut server = fleet.server("claude");
-    version(
-        &fleet,
-        "grok",
-        json!({"stdout": format!("\x1b[32m{}\x1b[0m\n", unified.trim())}),
-    );
-    let unmeasured = call(&mut server, "grok", json!({"prompt": "unified"}));
-    assert_observed_failure(
-        &unmeasured,
-        "launch",
-        "a new, unmeasured CLI generation, unsupported until captured, see #106",
-    );
-    let msg = unmeasured["failure"]["message"].as_str().unwrap();
-    assert!(msg.contains(unified.trim()), "{unmeasured}");
-    assert!(!msg.contains("another product answered"), "{unmeasured}");
-    assert!(!msg.contains("looks like"), "{unmeasured}");
-    assert_eq!(unmeasured["reported"]["diagnostic"], unified.trim());
-    fleet.assert_steps_remaining("grok", 1);
+    for version_line in [
+        unified.trim(),
+        "grok 2.0.7 (987654321abc, public 1.0.98) [unified]",
+    ] {
+        version(
+            &fleet,
+            "grok",
+            json!({"stdout": format!("\x1b[32m{version_line}\x1b[0m\n")}),
+        );
+        let unmeasured = call(&mut server, "grok", json!({"prompt": "unified"}));
+        assert_observed_failure(
+            &unmeasured,
+            "launch",
+            "a new, unmeasured CLI generation, unsupported until captured, see #106",
+        );
+        let msg = unmeasured["failure"]["message"].as_str().unwrap();
+        assert!(msg.contains(version_line), "{unmeasured}");
+        assert!(!msg.contains("another product answered"), "{unmeasured}");
+        assert!(!msg.contains("looks like"), "{unmeasured}");
+        assert_eq!(unmeasured["reported"]["diagnostic"], version_line);
+        fleet.assert_steps_remaining("grok", 1);
+    }
 
     version(&fleet, "grok", json!({"stdout": "codex-cli 0.172.0"}));
     let foreign = call(&mut server, "grok", json!({"prompt": "foreign"}));
@@ -333,7 +338,7 @@ fn unified_grok_cli_reports_unmeasured_generation_and_recovers() {
         "Proxenos fixture answer 1."
     );
     fleet.assert_steps_remaining("grok", 0);
-    assert_eq!(version_probes(&fleet), 3);
+    assert_eq!(version_probes(&fleet), 4);
 }
 
 #[test]

@@ -37,6 +37,8 @@ pub(crate) enum VersionMismatch {
     Unrecognised,
 }
 
+pub(crate) const GROK_UNIFIED_VERSION: &str = "grok 2.0.7 (11c359439e88, public 1.0.98) [unified]";
+
 fn is_unified_grok(line: &str) -> bool {
     line.strip_prefix("grok ").is_some_and(|rest| {
         rest.starts_with(|c: char| c.is_ascii_digit())
@@ -46,7 +48,7 @@ fn is_unified_grok(line: &str) -> bool {
 
 /// Check distinctive signatures before accepting an ambiguous version.
 pub(crate) fn identify(expected: &VersionFormat, line: &str) -> Result<(), VersionMismatch> {
-    if expected.product == "Grok" && is_unified_grok(line) {
+    if expected.product == "Grok" && is_unified_grok(line) && line != GROK_UNIFIED_VERSION {
         return Err(VersionMismatch::UnmeasuredGeneration);
     }
     if expected.matches_signature(line) {

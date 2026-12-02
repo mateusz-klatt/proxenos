@@ -17,6 +17,8 @@ const MISSING: &str = include_str!("../fixtures/grok/captured-unknown-session.st
 const MISSING_ERR: &str = include_str!("../fixtures/grok/captured-unknown-session.stderr.txt");
 const ID_IN_USE: &str = include_str!("../fixtures/grok/captured-session-id-in-use.stdout.json");
 const ID_IN_USE_ERR: &str = include_str!("../fixtures/grok/captured-session-id-in-use.stderr.txt");
+pub(super) const UNIFIED_VERSION: &str =
+    include_str!("../fixtures/grok/captured-unified-2.0.7-version.stdout.txt");
 const SESSION: &str = "01a21907-cf8c-7550-ad5c-dadebae7ae4b";
 const ABSENT: &str = "00000000-0000-4000-8000-000000000001";
 const INTERRUPTED_TURN_HISTORY: &str = "Grok keeps the interrupted turn in the session history.";
@@ -25,6 +27,85 @@ const TIMEOUT_MESSAGE: &str = "exceeded the call's deadline. Edits on disk are n
 fn echo_session(mut result: Value, flag: &str) -> Value {
     result["sessionId"] = json!("{{arg}}");
     json!({"stdout": result.to_string(), "stdout_arg": flag})
+}
+
+#[test]
+fn measured_unified_grok_reports_captured_turns_and_session_errors() {
+    const UNIFIED_SESSION: &str = "fd383d57-168b-4890-a157-90c8540ab944";
+    const START: &str = include_str!("../fixtures/grok/captured-unified-2.0.7-start.stdout.json");
+    const REPLY: &str = include_str!("../fixtures/grok/captured-unified-2.0.7-reply.stdout.json");
+    const EXISTING: &str =
+        include_str!("../fixtures/grok/captured-unified-2.0.7-existing-id.stdout.json");
+    const EXISTING_ERR: &str =
+        include_str!("../fixtures/grok/captured-unified-2.0.7-existing-id.stderr.txt");
+    const UNKNOWN: &str =
+        include_str!("../fixtures/grok/captured-unified-2.0.7-unknown-session.stdout.json");
+    const UNKNOWN_ERR: &str =
+        include_str!("../fixtures/grok/captured-unified-2.0.7-unknown-session.stderr.txt");
+
+    let fleet = Fleet::new(&["grok"]);
+    super::usage::stub_version(&fleet, "grok", UNIFIED_VERSION);
+    fleet.script(
+        "grok",
+        json!([
+            {"stdout": START.replace(UNIFIED_SESSION, "{{arg}}"), "stdout_arg": "--session-id"},
+            {"stdout": REPLY},
+            {"code": 1, "stdout": EXISTING, "stderr": EXISTING_ERR},
+            {"code": 1, "stdout": UNKNOWN, "stderr": UNKNOWN_ERR}
+        ]),
+    );
+    let mut server = fleet.server("codex");
+    let start = call(
+        &mut server,
+        "grok",
+        json!({"prompt":"Start.","model":"proxenos-local"}),
+    );
+    let chosen = recorded_session_arg(&fleet, "--session-id");
+    assert_eq!(Uuid::parse_str(&chosen).unwrap().get_version_num(), 4);
+    let reply = call(
+        &mut server,
+        "grok-reply",
+        json!({"prompt":"Reply.","thread_id":UNIFIED_SESSION,"cwd":fleet.root,"mode":"advisory","access":"full","model":"proxenos-local"}),
+    );
+    assert_eq!(recorded_session_arg(&fleet, "--resume"), UNIFIED_SESSION);
+
+    for (result, expected_id) in [(&start, chosen.as_str()), (&reply, UNIFIED_SESSION)] {
+        assert_eq!(result["observed"]["state"], "finished", "{result}");
+        assert!(result["failure"].is_null(), "{result}");
+        assert_eq!(result["reported"]["thread_id"], expected_id);
+        assert_eq!(result["reported"]["content"], "PROXENOS_LOCAL_UNIFIED");
+        assert_eq!(result["reported"]["model"], "proxenos-local");
+        assert_eq!(
+            result["reported"]["usage"],
+            json!({"input_tokens":10,"output_tokens":2,"total_tokens":12,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"reasoning_tokens":0})
+        );
+    }
+    assert_eq!(
+        reply["observed"]["attempts"][0]["stdout_bytes"],
+        REPLY.len()
+    );
+
+    let existing = call(&mut server, "grok", json!({"prompt":"Duplicate."}));
+    let unknown = call(
+        &mut server,
+        "grok-reply",
+        json!({"prompt":"Missing.","thread_id":ABSENT,"cwd":fleet.root,"mode":"advisory","access":"full"}),
+    );
+    for (result, diagnostic, detail) in [
+        (&existing, EXISTING_ERR, "is already in use"),
+        (&unknown, UNKNOWN_ERR, "No session found"),
+    ] {
+        assert_reported_failure(
+            result,
+            Some(("abnormal_exit", "exit code 1")),
+            "unknown",
+            detail,
+        );
+        assert_eq!(result["reported"]["diagnostic"], diagnostic);
+        assert!(result["reported"]["thread_id"].is_null(), "{result}");
+        assert!(result["reported"]["content"].is_null(), "{result}");
+    }
+    fleet.assert_steps_remaining("grok", 0);
 }
 
 #[test]

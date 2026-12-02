@@ -6,10 +6,41 @@ Behavioural tests use the compiled Proxenos stub to replay captured streams and 
 
 `captured-usage-version-macos-2026-11-30.stdout.txt` preserves stdout from
 `grok --version` on macOS x86_64 (`grok 2.0.5 ... [unified]`). The doctor and
-discovery tests also check the earlier `grok 1.0.92 (b06756fd6256)` format.
-Proxenos refuses the `grok 2.0.5 ... [unified]` generation as an unmeasured
-CLI generation, unsupported until captured (issue #106).
+discovery tests check the earlier `grok 1.0.92 (b06756fd6256)` format and refuse the
+unmeasured `grok 2.0.5 ... [unified]` line. The measured 2.0.7 build below is accepted
+for delegation. A different 2.0.7 build ID is also tested as unmeasured.
 [Issue #100](https://github.com/mateusz-klatt/proxenos/issues/100)
+
+## Local model start and resume on Unified 2.0.7
+
+These captures are from WSL x86_64 on 2026-12-02. The network namespace contained only
+loopback, and Grok used a fresh signed-out profile with a deterministic `chat_completions`
+server and disposable local credential. The server returned the fixed answer
+`PROXENOS_LOCAL_UNIFIED` and fixed usage counts with no inference. The recorded working directory
+and IDs were generated for this fixture.
+
+The turn commands used `--output-format json --always-approve --no-auto-update --no-memory
+--no-subagents --model proxenos-local` and `-p` with a fixed prompt. The start passed a selected
+UUID via `--session-id`, and the reply passed the same UUID via `--resume`. The error probes
+reused the selected UUID with `--session-id` and requested an absent UUID with `--resume`,
+respectively. Both exited 1. Start and reply both exited 0, echoed the chosen UUID, and reported
+one completed turn, 10 input and 2 output tokens, and one main model call. The native CLI made
+additional local HTTP requests to the fixture.
+
+All named streams are unchanged. The version, start and reply stderr streams were empty.
+
+| Filename after `captured-unified-2.0.7-` | SHA-256 |
+| --- | --- |
+| `version.stdout.txt` | `234de749ec48a10df047ac7e1a0cfca3aa52560c5437439d320121258609d695` |
+| `start.stdout.json` | `cb7126d374d93028f3211c421dbe7bde0eb6b2456741063f4e372a3747b03146` |
+| `reply.stdout.json` | `83adc72d8b4566a68f4a9103a9967b93f70c65a665fb7a5bb1d823b10b54d8b0` |
+| `existing-id.stdout.json` | `1293b6f4d9fa446109aebc615aa33b569022b6081a517060f7970821b80b6a22` |
+| `existing-id.stderr.txt` | `c33f63c59e39f04792bcbedac5e9f5409f0a9fe673ab613d2d45258777ebcc00` |
+| `unknown-session.stdout.json` | `38f743ea2fca9698c9d0873048cc33f546757ab208efc1d94743ff8b0972c823` |
+| `unknown-session.stderr.txt` | `d1fc5463c36d469d1965458f99fd8a1a400bc15a8dc3f8394ee3f0eff8457b8b` |
+
+The compiled stub replays the reply and errors verbatim. Start replay substitutes the chosen
+UUID in memory. Hosted models, other Unified builds and account usage remain unmeasured.
 
 ## Subscription usage on macOS
 
