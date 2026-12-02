@@ -132,7 +132,9 @@ fn fresh_registration_round_trips_through_doctor_and_remove() {
     assert_eq!(manifest["schema_version"], 1);
     assert!(manifest["clients"]["codex"].is_object());
     assert!(manifest["clients"].get("claude-code").is_none());
-    assert_success(&run(&sb, INSTALL));
+    let rerun = run(&sb, INSTALL);
+    assert_success(&rerun);
+    assert_agent_guide(&rerun.stdout);
     assert_eq!(fs::read(&path).unwrap(), written);
     assert_eq!(read_json(&sb.manifest_path()), manifest);
     assert_success(&run(&sb, CLAUDE_REMOVE));

@@ -254,7 +254,7 @@ fn fresh_registration_round_trips_through_doctor_and_remove() {
 
     let rm = run(&sb, REMOVE);
     assert_success(&rm);
-    assert!(String::from_utf8_lossy(&rm.stdout).contains("Removed Proxenos Antigravity"));
+    assert_eq!(rm.stdout, b"Removed Proxenos Antigravity integration.\n");
     assert!(!path.exists());
     assert!(!cli_settings.exists());
     assert!(!sb.home.join(".gemini").exists());
@@ -380,6 +380,7 @@ fn unowned_backup_is_preserved_and_prevents_taking_ownership() {
 
     let out = run(&sb, INSTALL);
     assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("Refusing to use existing backup"));
     assert_success(&run(&sb, REMOVE));
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
