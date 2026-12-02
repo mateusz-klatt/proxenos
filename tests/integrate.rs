@@ -93,6 +93,18 @@ impl Sandbox {
         self.state_dir().join("integrate").join("manifest.json")
     }
 
+    fn write_private_manifest(&self, content: &str) {
+        self.create_private_integration_dirs();
+        let path = self.manifest_path();
+        fs::write(&path, content).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
     fn backup_path(&self) -> PathBuf {
         self.state_dir()
             .join("integrate")
@@ -566,12 +578,34 @@ fn refuses_modified_entries_on_rerun_and_invalid_config_shapes() {
         ),
     ] {
         let sb_m = Sandbox::new();
-        fs::create_dir_all(sb_m.manifest_path().parent().unwrap()).unwrap();
-        fs::write(sb_m.manifest_path(), manifest_body).unwrap();
+        sb_m.write_private_manifest(manifest_body);
         let out = sb_m.run(&["integrate", "claude-code"]);
         assert_eq!(out.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&out.stderr).contains(needle));
     }
+}
+
+#[test]
+fn preserves_large_existing_manifest_when_integrating_and_removing_a_client() {
+    let sb = Sandbox::new();
+    let manifest = json!({
+        "schema_version": 1,
+        "clients": {"other-client": {"data": "x".repeat(1024 * 1024)}}
+    });
+    sb.write_private_manifest(&manifest.to_string());
+
+    let installed = sb.run(&["integrate", "claude-code"]);
+    assert!(installed.status.success(), "{:?}", installed.stderr);
+    let augmented = read_json(&sb.manifest_path());
+    assert!(augmented["clients"]["claude-code"].is_object());
+    assert!(augmented["clients"]["other-client"] == manifest["clients"]["other-client"]);
+    let doctor = sb.run(&["doctor", "--json"]);
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(find_check(&report, "integration.manifest")["status"], "ok");
+
+    let removed = sb.run(&["integrate", "claude-code", "--remove"]);
+    assert!(removed.status.success(), "{:?}", removed.stderr);
+    assert!(read_json(&sb.manifest_path()) == manifest);
 }
 
 #[test]

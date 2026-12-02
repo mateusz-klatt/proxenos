@@ -721,9 +721,8 @@ fn open_regular_file(
 fn read_regular_file(
     path: &Path,
     max_bytes: Option<u64>,
-    no_follow: bool,
 ) -> Result<(Vec<u8>, fs::Metadata), IntegrateError> {
-    let (mut file, opened_meta) = open_regular_file(path, no_follow)?;
+    let (mut file, opened_meta) = open_regular_file(path, false)?;
     let mut bytes = Vec::new();
     if let Some(limit) = max_bytes {
         file.take(limit + 1)
@@ -744,9 +743,8 @@ fn read_regular_file(
 fn read_optional_with(
     path: &Path,
     max_bytes: Option<u64>,
-    no_follow: bool,
 ) -> Result<Option<(Vec<u8>, fs::Metadata)>, IntegrateError> {
-    match read_regular_file(path, max_bytes, no_follow) {
+    match read_regular_file(path, max_bytes) {
         Ok(data) => Ok(Some(data)),
         Err(IntegrateError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
             Ok(None)
@@ -757,18 +755,16 @@ fn read_optional_with(
 
 fn read_optional(path: &Path) -> Result<Option<FileData>, IntegrateError> {
     Ok(
-        read_optional_with(path, Some(MAX_INTEGRATION_FILE_BYTES), false)?.map(|(bytes, meta)| {
-            FileData {
-                bytes,
-                mode: state::file_mode(&meta),
-            }
+        read_optional_with(path, Some(MAX_INTEGRATION_FILE_BYTES))?.map(|(bytes, meta)| FileData {
+            bytes,
+            mode: state::file_mode(&meta),
         }),
     )
 }
 
 fn read_optional_unbounded(path: &Path) -> Result<Option<FileData>, IntegrateError> {
     Ok(
-        read_optional_with(path, None, false)?.map(|(bytes, meta)| FileData {
+        read_optional_with(path, None)?.map(|(bytes, meta)| FileData {
             bytes,
             mode: state::file_mode(&meta),
         }),
@@ -803,37 +799,29 @@ fn require_private_state_dirs(state_dir: &Path) -> Result<(), IntegrateError> {
     Ok(())
 }
 
-fn require_private_state_and_manifest(
-    state_dir: &Path,
-    manifest_file: &Path,
-    manifest_meta: Option<&fs::Metadata>,
-) -> Result<(), IntegrateError> {
+fn load_trusted_manifest(state_dir: &Path, path: &Path) -> Result<Manifest, IntegrateError> {
     require_private_state_dirs(state_dir)?;
+    let (mut file, meta) = match open_regular_file(path, true) {
+        Ok(opened) => opened,
+        Err(IntegrateError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(Manifest {
+                schema_version: MANIFEST_SCHEMA_VERSION,
+                clients: BTreeMap::new(),
+            });
+        }
+        Err(error) => return Err(error),
+    };
     #[cfg(unix)]
-    if let Some(meta) = manifest_meta
-        && !is_private_regular_file(meta)
-    {
+    if !is_private_regular_file(&meta) {
         return Err(IntegrateError::Message(format!(
             "Integration manifest {} is not a private regular file.",
-            manifest_file.display()
+            path.display()
         )));
     }
     #[cfg(not(unix))]
-    let _ = (manifest_file, manifest_meta);
-    Ok(())
-}
-
-fn load_manifest(path: &Path) -> Result<(Manifest, Option<fs::Metadata>), IntegrateError> {
-    let Some((bytes, meta)) = read_optional_with(path, Some(MAX_INTEGRATION_FILE_BYTES), true)?
-    else {
-        return Ok((
-            Manifest {
-                schema_version: MANIFEST_SCHEMA_VERSION,
-                clients: BTreeMap::new(),
-            },
-            None,
-        ));
-    };
+    let _ = meta;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(io_err(path))?;
     let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|err| {
         IntegrateError::Message(format!(
             "Could not parse integration manifest {}: {err}",
@@ -847,21 +835,11 @@ fn load_manifest(path: &Path) -> Result<(Manifest, Option<fs::Metadata>), Integr
             path.display()
         )));
     }
-    Ok((manifest, Some(meta)))
-}
-
-fn load_trusted_manifest(state_dir: &Path, path: &Path) -> Result<Manifest, IntegrateError> {
-    let (manifest, meta) = load_manifest(path)?;
-    require_private_state_and_manifest(state_dir, path, meta.as_ref())?;
     Ok(manifest)
 }
 
 pub fn read_installed_clients(state_dir: &Path) -> Result<BTreeMap<String, Value>, IntegrateError> {
-    require_private_state_dirs(state_dir)?;
-    let manifest_file = manifest_path(state_dir);
-    let (manifest, meta) = load_manifest(&manifest_file)?;
-    require_private_state_and_manifest(state_dir, &manifest_file, meta.as_ref())?;
-    Ok(manifest.clients)
+    Ok(load_trusted_manifest(state_dir, &manifest_path(state_dir))?.clients)
 }
 
 fn write_manifest(path: &Path, manifest: &Manifest) -> Result<(), IntegrateError> {

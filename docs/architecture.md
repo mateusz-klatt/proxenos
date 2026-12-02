@@ -1244,25 +1244,25 @@ Proxenos edits `mcpServers.proxenos` directly in `mcp_config.json` rather than s
   preservation, pending manifest recovery, and `PATH`-independence as `claude-code` and `codex`.
 
 Proxenos resolves `<HOME>/.gemini/config` and `<HOME>/.gemini/antigravity-cli` through existing
-directory links (matching Codex's default-directory binding), refuses retargeted or dangling parent
-directory links on rerun, `--remove`, and `doctor`, and refuses if both files refer to the same
-target. It compares existing files by their filesystem identity, which detects hard links and
-alternate path spellings on case-insensitive volumes. It reads Antigravity configuration and settings files as bounded regular files (up to
+directory links (matching Codex's default-directory binding). Install and removal check both
+paths against their ownership records and reject retargeted or dangling directory links.
+They compare existing files by filesystem identity to reject aliases, including hard links and
+alternate path spellings on case-insensitive volumes. They read Antigravity settings as bounded regular files (up to
 1 MiB, non-blocking on Unix so special files such as FIFOs fail closed instead of hanging), checks
 that serialized output stays within 1 MiB before writing, and requires strict, value-lossless JSON
 (refusing JSONC comments, trailing commas, UTF-8 BOMs, duplicate keys, and numbers that do not
 round-trip losslessly before writing anything; semantic edits may reformat whitespace while
 preserving key order and all JSON values, and verbatim byte restoration uses the verified backup
 when unchanged). Both files and their recorded backups are validated before either file is modified
-during install or `--remove`, and `manifest.json` is opened without following symlinks or Windows
-reparse points. Integration requires private state directories before the first write and verifies
-the manifest before trusting ownership. It writes
+during install or `--remove`. The shared `manifest.json` keeps its existing unrestricted size.
+Proxenos checks private state directories and opens the manifest without following symlinks or
+Windows reparse points. On Unix it checks the open file's ownership and mode before reading.
+The Antigravity integration writes
 `mcpServers.proxenos` in `mcp_config.json` with `command` set to the invoked absolute binary path
 and `args` set to `["mcp", "--client", "antigravity"]`, records ownership under
 `clients.antigravity`, saves any pre-existing `mcp_config.json` verbatim via atomic no-clobber
 creation to `<state_dir>/integrate/backups/antigravity-mcp-config.json`, preserves unrelated keys
-and key order,
-and restores the verified non-symlink backup verbatim on `--remove` while the file matches the
+and key order, and restores the verified non-symlink backup verbatim on `--remove` while the file matches the
 bytes Proxenos wrote when taking the backup. Otherwise it edits semantically and removes at most
 one owned `"mcp(proxenos/*)"` rule copy. Install and removal refuse a recorded Antigravity backup
 with changed contents or one replaced by a symlink or directory. The Claude Code and Codex
@@ -1289,8 +1289,9 @@ file may already have changed. The error says so and the ownership record stays 
 a retry of install or `--remove`. When a check fails before either commit, Proxenos rolls back
 the pending install and removes new backups whose contents it can verify.
 
-When Antigravity is integrated, `doctor` performs a read-only
-`antigravity.permissions` check that reports `ok` when `"mcp(proxenos/*)"` is present in
+When Antigravity is integrated, `doctor` checks the recorded MCP configuration path for the
+handshake. Its read-only `antigravity.permissions` check inspects the current CLI settings path.
+The permissions check reports `ok` when `"mcp(proxenos/*)"` is present in
 `permissions.allow` (noting that a matching `permissions.deny` rule can still block MCP tools) and
 warns (never failing the run and never printing the settings file's contents) when that file is
 missing, unreadable, a non-regular file, malformed JSON, or lacks `"mcp(proxenos/*)"`. Antigravity
