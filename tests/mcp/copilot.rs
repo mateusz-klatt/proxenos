@@ -268,12 +268,19 @@ fn a_result_in_a_truncated_stream_cannot_confirm_a_turn() {
     );
     let stderr = format!("{LOGIN_ERR}{}", "x".repeat(4 << 20));
     let terminal = START.lines().last().unwrap();
+    let answer = START.trim_end_matches('\n').rsplit_once('\n').unwrap().0;
+    let only_terminal_retained = format!(
+        "{}\n{answer}\n{}\n{terminal}\n",
+        " ".repeat(1 << 20),
+        " ".repeat(3 << 20),
+    );
     fleet.script(
         "copilot",
         json!([
             {"stdout":stdout},
             {"code":1,"stdout":stdout,"stderr":stderr},
-            {"stdout":format!("{stdout}{terminal}\n")}
+            {"stdout":format!("{stdout}{terminal}\n")},
+            {"stdout":only_terminal_retained}
         ]),
     );
     let mut server = fleet.server("codex");
@@ -301,6 +308,15 @@ fn a_result_in_a_truncated_stream_cannot_confirm_a_turn() {
     let missing = call(&mut server, "copilot", json!({"prompt":"answer elided"}));
     assert_observed_failure(&missing, "capture", "capture limit");
     assert!(missing["reported"]["content"].is_null());
+
+    let missing = call(
+        &mut server,
+        "copilot",
+        json!({"prompt":"single terminal result"}),
+    );
+    assert_observed_failure(&missing, "capture", "capture limit");
+    assert!(missing["reported"]["content"].is_null());
+    assert!(missing["reported"]["thread_id"].is_null());
 }
 
 #[test]
