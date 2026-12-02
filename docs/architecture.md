@@ -1281,13 +1281,20 @@ created containers (`allow`, `permissions`, `settings.json`, and empty directori
 Proxenos writes a pending ownership record with the expected SHA-256 digests before publishing
 either new backup. If backup creation is interrupted, install or `--remove` can identify a backup
 that already matches the pending record. Proxenos stages and flushes both replacement files before
-revalidating the logical parent links,
-leaf targets, and bytes of the files it is about to edit. It publishes only after those checks
+revalidating their logical parent links, leaf targets, bytes, and Unix file mode. It publishes only after those checks
 pass. Each replacement is atomic on its own. The two configuration files cannot be committed
 together, and edits by another process can still race the final checks. If a commit fails, one
 file may already have changed. The error says so and the ownership record stays available for
 a retry of install or `--remove`. When a check fails before either commit, Proxenos rolls back
-the pending install and removes new backups whose contents it can verify.
+the pending install and removes new backups whose contents it can verify. Antigravity backup
+operations use a real directory with private ownership and permissions on Unix. On Windows the
+directory check rejects reparse points.
+
+Before removing its CLI permission rule, Proxenos records the expected contents before and after
+the change as digests, with an absent destination recorded for deletion. A retry applies the
+same planned change when the original file is still in place. If the file already matches the
+result, it proceeds to cleanup and preserves any separate copy of the permission rule. A different
+file causes the retry to refuse the operation. Finish the pending removal before reinstalling.
 
 When Antigravity is integrated, `doctor` checks the recorded MCP configuration path for the
 handshake. Its read-only `antigravity.permissions` check inspects the current CLI settings path.

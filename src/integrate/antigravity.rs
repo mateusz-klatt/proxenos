@@ -12,7 +12,7 @@ use super::{
     open_registered_settings, parse_json_object, parse_validated_record,
     pending_previous_registration, plan_settings_backup, read_optional, read_verified_backup,
     remove_if_exists, resolve_settings_target, section_object, sha256_hex, shared_created_dirs,
-    write_manifest, write_new_backup,
+    symlink_metadata_optional, write_manifest, write_new_backup,
 };
 use crate::state;
 
@@ -59,6 +59,14 @@ struct CliPermissionsRecord {
     backup_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     settings_written_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_removal: Option<CliRemoval>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CliRemoval {
+    before_sha256: String,
+    after_sha256: Option<String>,
 }
 
 impl CliPermissionsRecord {
@@ -188,8 +196,16 @@ fn manifest_record(manifest: &Manifest) -> Result<Option<Record>, IntegrateError
     manifest.clients.get(CLIENT).map(read_record).transpose()
 }
 
-fn backup_file(state_dir: &Path, name: &str) -> PathBuf {
-    backups_dir(state_dir).join(name)
+fn require_private_backup_dir(dir: &Path) -> Result<(), IntegrateError> {
+    if let Some(meta) = symlink_metadata_optional(dir)?
+        && !state::is_private_dir(&meta)
+    {
+        return Err(IntegrateError::Message(format!(
+            "Antigravity backup directory {} is not a private directory.",
+            dir.display()
+        )));
+    }
+    Ok(())
 }
 
 fn config_path() -> Result<PathBuf, IntegrateError> {
@@ -266,6 +282,7 @@ fn ensure_config_unchanged(
     expected_path: &Path,
     expected_resolved: &ResolvedSettingsPath,
     expected_bytes: Option<&[u8]>,
+    expected_mode: Option<u32>,
     label: &str,
 ) -> Result<(), IntegrateError> {
     let current_path = resolve_logical()?;
@@ -275,6 +292,7 @@ fn ensure_config_unchanged(
         || current_resolved.target != expected_resolved.target
         || current_resolved.symlink_target != expected_resolved.symlink_target
         || current_data.as_ref().map(|file| file.bytes.as_slice()) != expected_bytes
+        || current_data.as_ref().and_then(|file| file.mode) != expected_mode
     {
         return Err(IntegrateError::Message(format!(
             "Refusing to modify {}: {label} changed concurrently.",
@@ -290,6 +308,15 @@ fn apply_test_concurrent_edit(env_var: &str, target: &Path) {
         return;
     };
     let action = action.to_string_lossy();
+    #[cfg(unix)]
+    if let Some(mode) = action.strip_prefix("CHMOD:") {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = u32::from_str_radix(mode, 8).expect("CHMOD test action uses an octal mode");
+        std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode))
+            .expect("change permissions in concurrent edit");
+        return;
+    }
     if action == "DELETE" {
         remove_if_exists(target).expect("remove concurrent edit target");
     } else if let Some(pair) = action.strip_prefix("SWAP:") {
@@ -311,8 +338,10 @@ fn rollback_pending_install(
     manifest_file: &Path,
     prior_record: Option<Value>,
     rollback_dirs: &[String],
+    backup_dir: &Path,
     new_backups: &[(&Path, String)],
 ) -> Result<(), IntegrateError> {
+    require_private_backup_dir(backup_dir)?;
     for (backup, digest) in new_backups {
         if read_verified_backup(backup, digest)?.is_some() {
             remove_if_exists(backup)?;
@@ -385,6 +414,16 @@ struct PlannedRemoval {
 }
 
 impl PlannedRemoval {
+    fn cli_checkpoint(&self) -> CliRemoval {
+        CliRemoval {
+            before_sha256: sha256_hex(&self.expected_bytes),
+            after_sha256: match &self.action {
+                RemoveCommit::Unlink => None,
+                RemoveCommit::Write(bytes) => Some(sha256_hex(bytes)),
+            },
+        }
+    }
+
     fn stage(&self) -> Result<Option<state::StagedWrite>, IntegrateError> {
         match &self.action {
             RemoveCommit::Unlink => Ok(None),
@@ -404,18 +443,38 @@ impl PlannedRemoval {
     }
 }
 
-fn partial_update(error: IntegrateError) -> IntegrateError {
+fn cli_removal_input(
+    cli: &CliPermissionsRecord,
+    target: &Path,
+) -> Result<Option<super::FileData>, IntegrateError> {
+    let data = read_optional(target)?;
+    if let Some(removal) = &cli.pending_removal {
+        let current = data.as_ref().map(|file| sha256_hex(&file.bytes));
+        if current == removal.after_sha256 {
+            return Ok(None);
+        }
+        if current.as_deref() != Some(removal.before_sha256.as_str()) {
+            return Err(IntegrateError::Message(format!(
+                "Refusing to continue Antigravity removal: CLI settings {} changed since removal began.",
+                target.display()
+            )));
+        }
+    }
+    Ok(data)
+}
+
+fn partial_update(error: IntegrateError, recovery: &str) -> IntegrateError {
     IntegrateError::Message(format!(
-        "{error}\nAn Antigravity configuration file may already have changed. The ownership record remains for recovery. Retry `proxenos integrate antigravity` or `proxenos integrate antigravity --remove`.",
+        "{error}\nAn Antigravity configuration file may already have changed. The ownership record remains for recovery. Retry `{recovery}`.",
     ))
 }
 
 #[cfg(feature = "test-tools")]
 fn check_permissions_commit() -> Result<(), IntegrateError> {
     if std::env::var_os("PROXENOS_TEST_ANTIGRAVITY_FAIL_PERMISSIONS_COMMIT").is_some() {
-        return Err(partial_update(IntegrateError::Message(
+        return Err(IntegrateError::Message(
             "Injected failure while committing Antigravity CLI settings.".to_owned(),
-        )));
+        ));
     }
     Ok(())
 }
@@ -424,6 +483,16 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
     let (mut ctx, existing) = begin_client_install(config_path, ARGS, manifest_record)?;
     let prior_record = ctx.manifest.clients.get(CLIENT).cloned();
     if let Some(record) = &existing {
+        if record
+            .cli_permissions
+            .as_ref()
+            .is_some_and(|cli| cli.pending_removal.is_some())
+        {
+            return Err(IntegrateError::Message(
+                "An Antigravity removal is pending. Run `proxenos integrate antigravity --remove` before reinstalling."
+                    .to_owned(),
+            ));
+        }
         record.check_path(&ctx.path, &ctx.path_string, &ctx.resolved)?;
     }
 
@@ -498,6 +567,8 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
     } else {
         None
     };
+    let backup_dir = backups_dir(&ctx.state_dir);
+    require_private_backup_dir(&backup_dir)?;
     let backup_plan = plan_settings_backup(
         &ctx.state_dir,
         BACKUP_FILE_NAME,
@@ -574,6 +645,7 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
     };
     let was_committed_managed = prev_cli.is_some_and(|prev| prev.managed_allow_rule)
         && existing.as_ref().is_some_and(|record| !record.pending);
+    require_private_backup_dir(&backup_dir)?;
     let cli_backup_plan = plan_settings_backup(
         &ctx.state_dir,
         CLI_BACKUP_FILE_NAME,
@@ -648,6 +720,7 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
             backup_path: cli_backup_plan.backup_path,
             backup_sha256: cli_backup_plan.backup_sha256,
             settings_written_sha256: cli_backup_plan.settings_written_sha256,
+            pending_removal: None,
         }),
         created_dirs,
     };
@@ -659,9 +732,11 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
     ctx.manifest.insert(CLIENT, &record);
     write_manifest(&ctx.manifest_file, &ctx.manifest)?;
     let mut new_backups = Vec::new();
+    if backup_plan.need_backup || cli_backup_plan.need_backup {
+        state::ensure_private_dir_tree(&ctx.state_dir, &backup_dir).map_err(io_err(&backup_dir))?;
+        require_private_backup_dir(&backup_dir)?;
+    }
     if backup_plan.need_backup {
-        state::ensure_private_dir_tree(&ctx.state_dir, &backup_plan.backup_dir)
-            .map_err(io_err(&backup_plan.backup_dir))?;
         let source = orig_bytes
             .as_deref()
             .expect("backup requires an existing configuration");
@@ -675,8 +750,6 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
                 "Injected failure before writing Antigravity CLI settings backup.".to_owned(),
             ));
         }
-        state::ensure_private_dir_tree(&ctx.state_dir, &cli_backup_plan.backup_dir)
-            .map_err(io_err(&cli_backup_plan.backup_dir))?;
         let source = cli_orig_bytes
             .as_deref()
             .expect("backup requires existing CLI settings");
@@ -719,6 +792,7 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
                 &ctx.path,
                 &ctx.resolved,
                 orig_bytes.as_deref(),
+                orig_mode,
                 CONFIG_LABEL,
             )?;
         }
@@ -733,6 +807,7 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
                 &cli_path,
                 &cli_resolved,
                 cli_orig_bytes.as_deref(),
+                cli_orig_mode,
                 CLI_SETTINGS_LABEL,
             )?;
         }
@@ -745,23 +820,25 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
             &ctx.manifest_file,
             prior_record,
             &rollback_dirs,
+            &backup_dir,
             &new_backups,
         )
         .and(Err(error))
     })?;
+    let install_error = |error| partial_update(error, "proxenos integrate antigravity");
     if let Some(stage) = mcp_stage {
         stage
             .commit()
             .map_err(io_err(&ctx.resolved.target))
-            .map_err(partial_update)?;
+            .map_err(install_error)?;
     }
     if let Some(stage) = cli_stage {
         #[cfg(feature = "test-tools")]
-        check_permissions_commit()?;
+        check_permissions_commit().map_err(install_error)?;
         stage
             .commit()
             .map_err(io_err(&cli_resolved.target))
-            .map_err(partial_update)?;
+            .map_err(install_error)?;
     }
 
     record.pending = false;
@@ -802,7 +879,9 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
     };
 
     // Phase 1: verify backups and plan/validate BOTH files before modifying either file.
-    let backup = backup_file(&ctx.state_dir, BACKUP_FILE_NAME);
+    let backup_dir = backups_dir(&ctx.state_dir);
+    require_private_backup_dir(&backup_dir)?;
+    let backup = backup_dir.join(BACKUP_FILE_NAME);
     let backup_string = state::path_string(&backup).map_err(io_err(&backup))?;
     let recorded_backup = ctx.record.backup_path.as_deref() == Some(&backup_string);
     let verified_mcp_backup =
@@ -812,7 +891,7 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
             None
         };
 
-    let cli_backup = backup_file(&ctx.state_dir, CLI_BACKUP_FILE_NAME);
+    let cli_backup = backup_dir.join(CLI_BACKUP_FILE_NAME);
     let cli_backup_string = state::path_string(&cli_backup).map_err(io_err(&cli_backup))?;
     let verified_cli_backup = if let Some(cli) = ctx.record.cli_permissions.as_ref()
         && cli.backup_path.as_deref() == Some(&cli_backup_string)
@@ -873,7 +952,7 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
     };
 
     let cli_plan = if let Some((cli, cli_path, cli_resolved)) = cli_target
-        && let Some(data) = read_optional(&cli_resolved.target)?
+        && let Some(data) = cli_removal_input(cli, &cli_resolved.target)?
     {
         let mut cli_map = parse_json_object(CLI_SETTINGS_LABEL, &cli_path, &data.bytes)?;
         let permissions_map = section_object(&cli_map, PERMISSIONS, &cli_path)?;
@@ -954,6 +1033,7 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
             &plan.path,
             &plan.resolved,
             Some(&plan.expected_bytes),
+            plan.mode,
             CONFIG_LABEL,
         )?;
     }
@@ -968,6 +1048,7 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
             &plan.path,
             &plan.resolved,
             Some(&plan.expected_bytes),
+            plan.mode,
             CLI_SETTINGS_LABEL,
         )?;
     }
@@ -975,14 +1056,44 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
         check_distinct_targets(&mcp.path, &mcp.resolved.target, &cli.resolved.target)?;
     }
 
+    // Record the CLI replacement before publishing either file so a retry can identify exactly
+    // which bytes changed, even when the file still contains a separate copy of the allow rule.
+    if let Some(plan) = &cli_plan {
+        let checkpoint = plan.cli_checkpoint();
+        let cli = ctx
+            .record
+            .cli_permissions
+            .as_mut()
+            .expect("CLI removal plan has an ownership record");
+        if let Some(previous) = &cli.pending_removal {
+            if previous != &checkpoint {
+                return Err(IntegrateError::Message(format!(
+                    "Refusing to continue Antigravity removal: the planned CLI settings replacement for {} changed since removal began.",
+                    plan.path.display()
+                )));
+            }
+        } else {
+            cli.pending_removal = Some(checkpoint);
+            ctx.manifest.insert(CLIENT, &ctx.record);
+            write_manifest(&ctx.manifest_file, &ctx.manifest)?;
+        }
+    }
+
     // Phase 3: apply both planned file changes, then delete only verified backups and update manifest.
+    let removal_error = |error| partial_update(error, "proxenos integrate antigravity --remove");
     if let Some(plan) = &mcp_plan {
-        plan.commit(mcp_stage).map_err(partial_update)?;
+        plan.commit(mcp_stage).map_err(removal_error)?;
     }
     if let Some(plan) = &cli_plan {
         #[cfg(feature = "test-tools")]
-        check_permissions_commit()?;
-        plan.commit(cli_stage).map_err(partial_update)?;
+        check_permissions_commit().map_err(removal_error)?;
+        plan.commit(cli_stage).map_err(removal_error)?;
+        #[cfg(feature = "test-tools")]
+        if std::env::var_os("PROXENOS_TEST_ANTIGRAVITY_FAIL_AFTER_PERMISSIONS_COMMIT").is_some() {
+            return Err(removal_error(IntegrateError::Message(
+                "Injected failure after committing Antigravity CLI settings.".to_owned(),
+            )));
+        }
     }
 
     let mut backups = Vec::new();
@@ -992,6 +1103,7 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
     if verified_cli_backup.is_some() {
         backups.push(cli_backup_string.as_str());
     }
+    require_private_backup_dir(&backup_dir)?;
     finish_client_removal(
         &mut ctx.manifest,
         &ctx.manifest_file,

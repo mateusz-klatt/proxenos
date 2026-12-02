@@ -58,6 +58,19 @@ fn cli_backup_path(sb: &Sandbox) -> PathBuf {
         .join("antigravity-cli-settings.json")
 }
 
+fn create_private_backup_dir(sb: &Sandbox) -> PathBuf {
+    sb.create_private_integration_dirs();
+    let dir = sb.state_dir().join("integrate").join("backups");
+    fs::create_dir(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    dir
+}
+
 fn try_directory_link(target: &Path, link: &Path) -> io::Result<bool> {
     #[cfg(unix)]
     {
@@ -355,7 +368,7 @@ fn semantic_remove_deletes_created_mcp_servers_container_when_empty() {
 #[test]
 fn unowned_backup_is_preserved_and_prevents_taking_ownership() {
     let sb = Sandbox::new();
-    sb.create_private_integration_dirs();
+    create_private_backup_dir(&sb);
     let path = config_path(&sb);
     let backup = backup_path(&sb);
     let original = "{\n  \"keep\": true\n}\n";
@@ -1828,7 +1841,7 @@ fn antigravity_manages_cli_permissions_with_backup_ownership_and_cleanup() {
     }
 
     let sb_foreign_bk = Sandbox::new();
-    sb_foreign_bk.create_private_integration_dirs();
+    create_private_backup_dir(&sb_foreign_bk);
     let foreign_settings = "{\"theme\": \"keep\"}\n";
     write_config(&cli_settings_path(&sb_foreign_bk), foreign_settings);
     write_config(&cli_backup_path(&sb_foreign_bk), "foreign-backup\n");
@@ -2332,10 +2345,223 @@ fn interrupted_second_configuration_write_keeps_ownership_for_recovery() {
     );
     assert!(sb.manifest_path().is_file());
 
+    let backup = cli_backup_path(&sb);
+    let parked = sb.root.join("parked-cli-backup");
+    fs::rename(&backup, &parked).unwrap();
+    let refused = run(&sb, REMOVE);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("planned CLI settings replacement"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), mcp_original);
+    assert_eq!(
+        read_json(&cli_path)["permissions"]["allow"],
+        json!(["mcp(proxenos/*)"])
+    );
+    assert!(sb.manifest_path().is_file());
+    fs::rename(parked, backup).unwrap();
+
     assert_success(&run(&sb, REMOVE));
     assert_eq!(fs::read_to_string(&mcp_path).unwrap(), mcp_original);
     assert_eq!(fs::read_to_string(&cli_path).unwrap(), cli_original);
     assert!(!sb.manifest_path().exists());
+}
+
+#[cfg(feature = "test-tools")]
+#[test]
+fn interrupted_permissions_removal_keeps_the_user_duplicate_on_retry() {
+    let sb = Sandbox::new();
+    let mcp_path = config_path(&sb);
+    let cli_path = cli_settings_path(&sb);
+    let mcp_original = "{\"user_mcp\": true}\n";
+    let cli_original = "{\"user_cli\": true}\n";
+    write_config(&mcp_path, mcp_original);
+    write_config(&cli_path, cli_original);
+    assert_success(&run(&sb, INSTALL));
+    let mut duplicated = read_json(&cli_path);
+    duplicated["permissions"]["allow"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("mcp(proxenos/*)"));
+    fs::write(&cli_path, duplicated.to_string()).unwrap();
+
+    let failed = command(&sb, REMOVE)
+        .env(
+            "PROXENOS_TEST_ANTIGRAVITY_FAIL_AFTER_PERMISSIONS_COMMIT",
+            "1",
+        )
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("after committing Antigravity CLI settings"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("Retry `proxenos integrate antigravity --remove`"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), mcp_original);
+    assert_eq!(
+        read_json(&cli_path),
+        json!({"user_cli":true,"permissions":{"allow":["mcp(proxenos/*)"]}})
+    );
+    assert_eq!(fs::read_to_string(backup_path(&sb)).unwrap(), mcp_original);
+    assert_eq!(
+        fs::read_to_string(cli_backup_path(&sb)).unwrap(),
+        cli_original
+    );
+    let after_commit = fs::read(&cli_path).unwrap();
+    let pending = fs::read(sb.manifest_path()).unwrap();
+
+    let reinstall = run(&sb, INSTALL);
+    let stderr = String::from_utf8_lossy(&reinstall.stderr);
+    assert_eq!(reinstall.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("removal is pending"), "{stderr}");
+    assert_eq!(fs::read(&cli_path).unwrap(), after_commit);
+    assert_eq!(fs::read(sb.manifest_path()).unwrap(), pending);
+
+    let mut external_edit = read_json(&cli_path);
+    external_edit["user_cli"] = json!("external edit while removal was pending");
+    fs::write(&cli_path, external_edit.to_string()).unwrap();
+    let refused = run(&sb, REMOVE);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("changed since removal began"), "{stderr}");
+    assert_eq!(read_json(&cli_path), external_edit);
+    assert_eq!(fs::read(sb.manifest_path()).unwrap(), pending);
+    assert_eq!(
+        fs::read_to_string(cli_backup_path(&sb)).unwrap(),
+        cli_original
+    );
+
+    fs::write(&cli_path, &after_commit).unwrap();
+    assert_success(&run(&sb, REMOVE));
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), mcp_original);
+    assert_eq!(fs::read(&cli_path).unwrap(), after_commit);
+    assert!(!backup_path(&sb).exists());
+    assert!(!cli_backup_path(&sb).exists());
+    assert!(!sb.manifest_path().exists());
+}
+
+#[cfg(all(unix, feature = "test-tools"))]
+#[test]
+fn permission_change_aborts_before_applying_either_edited_configuration() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for args in [INSTALL, REMOVE] {
+        let sb = Sandbox::new();
+        let mcp_path = config_path(&sb);
+        let cli_path = cli_settings_path(&sb);
+        write_config(&mcp_path, "{\"user_mcp\": true}\n");
+        write_config(&cli_path, "{\"user_cli\": true}\n");
+        fs::set_permissions(&cli_path, fs::Permissions::from_mode(0o600)).unwrap();
+        if args == REMOVE {
+            assert_success(&run(&sb, INSTALL));
+        }
+        let mcp = fs::read(&mcp_path).unwrap();
+        let cli = fs::read(&cli_path).unwrap();
+        let manifest = fs::read(sb.manifest_path()).ok();
+
+        let failed = command(&sb, args)
+            .env("PROXENOS_TEST_ANTIGRAVITY_CLI_CONCURRENT_EDIT", "CHMOD:640")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert_eq!(failed.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("changed concurrently"), "{stderr}");
+        assert_eq!(fs::read(&mcp_path).unwrap(), mcp);
+        assert_eq!(fs::read(&cli_path).unwrap(), cli);
+        assert_eq!(
+            fs::metadata(&cli_path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(fs::read(sb.manifest_path()).ok(), manifest);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn writable_configs_require_a_private_backup_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = Sandbox::new();
+    let dir = create_private_backup_dir(&sb);
+    let mcp_path = config_path(&sb);
+    let cli_path = cli_settings_path(&sb);
+    let mcp_original = "{\"user_mcp\": true}\n";
+    let cli_original = "{\"user_cli\": true}\n";
+    write_config(&mcp_path, mcp_original);
+    write_config(&cli_path, cli_original);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let denied = run(&sb, INSTALL);
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert_eq!(denied.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Antigravity backup directory"), "{stderr}");
+    assert!(stderr.contains("is not a private directory"), "{stderr}");
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), mcp_original);
+    assert_eq!(fs::read_to_string(&cli_path).unwrap(), cli_original);
+    assert!(!sb.manifest_path().exists());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_success(&run(&sb, INSTALL));
+    assert_success(&run(&sb, REMOVE));
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), mcp_original);
+    assert_eq!(fs::read_to_string(&cli_path).unwrap(), cli_original);
+}
+
+#[test]
+fn backup_directory_alias_blocks_reuse_and_cleanup() {
+    let sb = Sandbox::new();
+    let mcp_path = config_path(&sb);
+    let cli_path = cli_settings_path(&sb);
+    let mcp_original = "{\"user_mcp\": true}\n";
+    let cli_original = "{\"user_cli\": true}\n";
+    write_config(&mcp_path, mcp_original);
+    write_config(&cli_path, cli_original);
+    assert_success(&run(&sb, INSTALL));
+    let mcp = fs::read(&mcp_path).unwrap();
+    let cli = fs::read(&cli_path).unwrap();
+    let manifest = fs::read(sb.manifest_path()).unwrap();
+    let backup = backup_path(&sb);
+    let dir = backup.parent().unwrap();
+    let parked = sb.root.join("parked-backups");
+    fs::rename(dir, &parked).unwrap();
+    let linked = try_directory_link(&parked, dir).unwrap();
+    if !linked {
+        fs::write(dir, "file blocking the backup directory").unwrap();
+    }
+    for args in [INSTALL, REMOVE] {
+        let denied = run(&sb, args);
+        let stderr = String::from_utf8_lossy(&denied.stderr);
+        assert_eq!(denied.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("Antigravity backup directory"), "{stderr}");
+        assert!(stderr.contains("is not a private directory"), "{stderr}");
+        assert_eq!(fs::read(&mcp_path).unwrap(), mcp);
+        assert_eq!(fs::read(&cli_path).unwrap(), cli);
+        assert_eq!(fs::read(sb.manifest_path()).unwrap(), manifest);
+        assert_eq!(
+            fs::read_to_string(parked.join(backup.file_name().unwrap())).unwrap(),
+            mcp_original
+        );
+        assert_eq!(
+            fs::read_to_string(parked.join(cli_backup_path(&sb).file_name().unwrap())).unwrap(),
+            cli_original
+        );
+    }
+    if linked {
+        unlink_directory_link(dir).unwrap();
+    } else {
+        fs::remove_file(dir).unwrap();
+    }
+    fs::rename(parked, dir).unwrap();
+    assert_success(&run(&sb, REMOVE));
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), mcp_original);
+    assert_eq!(fs::read_to_string(&cli_path).unwrap(), cli_original);
 }
 
 #[cfg(unix)]
