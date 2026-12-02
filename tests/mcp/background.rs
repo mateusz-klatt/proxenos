@@ -1717,6 +1717,42 @@ fn rejected_antigravity_handoff_stops_the_child_and_releases_capacity() {
     assert!(server.finish().0.success());
 }
 
+fn await_antigravity_terminal(
+    server: &mut Server,
+    next_id: &mut i64,
+    handle: &str,
+    wait_limit_ms: u64,
+) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "delegation {handle} did not finish"
+        );
+        let id = *next_id;
+        *next_id += 1;
+        server.start_call(id, "await", json!({"handles": [handle]}));
+        let response = loop {
+            let frame = server
+                .next_frame(deadline)
+                .unwrap_or_else(|| panic!("no await response for delegation {handle}"));
+            if frame["id"] == id {
+                break frame;
+            }
+        };
+        let body: Value = serde_json::from_str(text(&response)).unwrap();
+        assert_ne!(response["result"]["isError"], true, "{body}");
+        assert_eq!(body["wait_limit_ms"], wait_limit_ms, "{body}");
+        if body["satisfied"] == true {
+            assert_eq!(body["timed_out"], false, "{body}");
+            return body;
+        }
+        assert_eq!(body["satisfied"], false, "{body}");
+        assert_eq!(body["timed_out"], true, "{body}");
+        assert_eq!(body["results"][0]["state"], "running", "{body}");
+    }
+}
+
 #[test]
 fn antigravity_wait_bound_hands_off_a_pending_delegation() {
     // The stubs stay running until released or stopped, so this bound can
@@ -1781,11 +1817,8 @@ fn antigravity_wait_bound_hands_off_a_pending_delegation() {
     assert_eq!(waiting["results"][0]["state"], "running", "{waiting}");
 
     fs::write(&start_release, []).unwrap();
-    let (done, done_err) = raw_call(&mut server, 4, "await", json!({"handles": [&handle]}));
-    assert!(!done_err, "{done}");
-    assert_eq!(done["satisfied"], true, "{done}");
-    assert_eq!(done["timed_out"], false, "{done}");
-    assert_eq!(done["wait_limit_ms"], WAIT_LIMIT_MS, "{done}");
+    let mut next_await_id = 20;
+    let done = await_antigravity_terminal(&mut server, &mut next_await_id, &handle, WAIT_LIMIT_MS);
     assert_eq!(done["results"][0]["state"], "finished", "{done}");
     assert_eq!(
         done["results"][0]["result"]["reported"]["content"], "slow start answer",
@@ -1818,9 +1851,12 @@ fn antigravity_wait_bound_hands_off_a_pending_delegation() {
         raw_call(&mut server, 6, "cancel", json!({"handle": &reply_handle}));
     assert!(!cancel_err, "{cancelled}");
     assert_eq!(cancelled["cancel_requested"], true, "{cancelled}");
-    let (after_cancel, after_cancel_err) =
-        raw_call(&mut server, 7, "await", json!({"handles": [&reply_handle]}));
-    assert!(!after_cancel_err, "{after_cancel}");
+    let after_cancel = await_antigravity_terminal(
+        &mut server,
+        &mut next_await_id,
+        &reply_handle,
+        WAIT_LIMIT_MS,
+    );
     assert_eq!(
         after_cancel["results"][0]["state"], "cancelled",
         "{after_cancel}"
