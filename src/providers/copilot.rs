@@ -5,9 +5,12 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::version::{VersionFormat, VersionSignature};
-use super::{CommandLine, Failure, Provider, Report, Stdout, Turn, is_canonical_uuid, is_valid_model};
+use super::{
+    CommandLine, Failure, Provider, Report, Stdout, Turn, is_canonical_uuid, is_valid_model,
+    jsonl_events,
+};
 use crate::envelope::FailureKind;
-use crate::supervise::Finished;
+use crate::supervise::{Ending, Finished};
 
 pub(super) const SPEC: Provider = super::full_access_print! {
     name: "copilot",
@@ -144,9 +147,7 @@ fn structured_session_kind(
     error_code: Option<&str>,
     status_code: Option<u64>,
 ) -> Option<FailureKind> {
-    if matches!(error_type, Some("authorization" | "authentication"))
-        || matches!(status_code, Some(401 | 403))
-    {
+    if matches!(error_type, Some("authorization" | "authentication")) || status_code == Some(401) {
         Some(FailureKind::Authentication)
     } else if matches!(error_type, Some("quota" | "rate_limit"))
         || error_code == Some("quota_exceeded")
@@ -160,6 +161,10 @@ fn structured_session_kind(
         )
     {
         Some(FailureKind::Refusal)
+    } else if matches!(status_code, Some(408 | 500..=599)) {
+        Some(FailureKind::Transport)
+    } else if matches!(status_code, Some(400..=499)) {
+        Some(FailureKind::Unknown)
     } else if matches!(error_type, Some("transport" | "network"))
         || matches!(
             error_code,
@@ -171,11 +176,8 @@ fn structured_session_kind(
                     | "service_unavailable"
             )
         )
-        || matches!(status_code, Some(408 | 500..=599))
     {
         Some(FailureKind::Transport)
-    } else if status_code.is_some_and(|status| (400..500).contains(&status)) {
-        Some(FailureKind::Unknown)
     } else {
         None
     }
@@ -201,7 +203,7 @@ fn classify_text_error(lower: &str) -> FailureKind {
     if let Some(status) = capi_error_status(lower)
         && (400..=599).contains(&status)
     {
-        return if status >= 500 {
+        return if status == 408 || status >= 500 {
             FailureKind::Transport
         } else {
             FailureKind::Unknown
@@ -229,6 +231,9 @@ fn classify_session_error(data: &Value) -> Failure {
     let lower = message.to_ascii_lowercase();
     let kind = structured_session_kind(error_type.as_deref(), error_code.as_deref(), status_code)
         .unwrap_or_else(|| classify_text_error(&lower));
+    if kind == FailureKind::Authentication {
+        return Failure::new(kind, "Copilot requires sign-in");
+    }
     let mut failure = Failure::new(kind, message);
     if kind == FailureKind::Quota {
         failure.reset_at = extract_reset_at(&failure.message, &lower);
@@ -237,56 +242,58 @@ fn classify_session_error(data: &Value) -> Failure {
     failure
 }
 
+#[derive(Default)]
 struct ParsedStream {
-    result: Option<Value>,
-    result_conflict: bool,
+    earlier_result: bool,
     start_id: Option<String>,
     start_conflict: bool,
     answer: Option<(String, Option<String>)>,
     ended: bool,
-    turn_interrupted: bool,
+    aborted: bool,
+    turn_has_error: bool,
     malformed_after_answer: bool,
     last_error: Option<Failure>,
 }
 
-fn scan_stream(bytes: &[u8]) -> ParsedStream {
-    let mut parsed = ParsedStream {
-        result: None,
-        result_conflict: false,
-        start_id: None,
-        start_conflict: false,
-        answer: None,
-        ended: false,
-        turn_interrupted: false,
-        malformed_after_answer: false,
-        last_error: None,
-    };
+fn is_main_event(event: &Value) -> bool {
+    event["agentId"].is_null()
+        && event["parentToolCallId"].is_null()
+        && event["data"]["parentToolCallId"].is_null()
+}
+
+fn scan_stream<'a>(
+    head: &[u8],
+    lines: impl Iterator<Item = &'a [u8]>,
+    last_event: Option<Value>,
+) -> ParsedStream {
+    let mut parsed = ParsedStream::default();
     let mut turn_id = None;
-    for line in bytes
-        .split(|b| *b == b'\n')
-        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
-    {
-        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+    // The head may supply IDs and reveal an earlier result or interruption across a capture gap.
+    // Only the contiguous suffix can supply the answer and its matching turn end.
+    let startup = jsonl_events(head).filter(|event| {
+        matches!(
+            event["type"].as_str(),
+            Some("session.start" | "assistant.turn_start" | "result" | "session.error" | "abort")
+        )
+    });
+    let events = startup
+        .map(Some)
+        .chain(lines.map(|line| serde_json::from_slice(line).ok()))
+        .chain(last_event.map(Some));
+    for event in events {
+        let Some(event) = event else {
             if parsed.answer.is_some() {
                 parsed.malformed_after_answer = true;
             }
             continue;
         };
-        if event["type"] == "result" {
-            if let Some(first) = &parsed.result
-                && first != &event
-            {
-                parsed.result_conflict = true;
-            }
-            parsed.result.get_or_insert(event);
+        if !is_main_event(&event) {
             continue;
         }
         let data = &event["data"];
-        if !event["agentId"].is_null() || !data["parentToolCallId"].is_null() {
-            continue;
-        }
         let next_id = data["turnId"].as_str();
         match event["type"].as_str() {
+            Some("result") => parsed.earlier_result = true,
             Some("session.start") => match data["sessionId"].as_str() {
                 Some(id) if parsed.start_id.as_deref().is_none_or(|prev| prev == id) => {
                     parsed.start_id.get_or_insert_with(|| id.to_owned());
@@ -297,7 +304,8 @@ fn scan_stream(bytes: &[u8]) -> ParsedStream {
                 turn_id = next_id.map(str::to_owned);
                 parsed.answer = None;
                 parsed.ended = false;
-                parsed.turn_interrupted = false;
+                parsed.aborted = false;
+                parsed.turn_has_error = false;
                 parsed.malformed_after_answer = false;
             }
             Some("assistant.message")
@@ -322,11 +330,19 @@ fn scan_stream(bytes: &[u8]) -> ParsedStream {
                 parsed.ended = true;
             }
             Some("session.error") => {
-                parsed.last_error = Some(classify_session_error(data));
-                parsed.turn_interrupted = true;
+                // A later generic error in the same turn must not hide an authentication error.
+                if !parsed.turn_has_error
+                    || parsed
+                        .last_error
+                        .as_ref()
+                        .is_none_or(|failure| failure.kind != FailureKind::Authentication)
+                {
+                    parsed.last_error = Some(classify_session_error(data));
+                }
+                parsed.turn_has_error = true;
             }
             Some("abort") => {
-                parsed.turn_interrupted = true;
+                parsed.aborted = true;
             }
             _ => {}
         }
@@ -338,13 +354,9 @@ fn confirm_session_id<'a>(
     start_id: Option<&'a str>,
     start_conflict: bool,
     result_id: Option<&'a str>,
-    result_conflict: bool,
     expected: Option<&str>,
 ) -> Result<&'a str, Failure> {
-    if start_conflict
-        || result_conflict
-        || (start_id.is_some() && result_id.is_some() && start_id != result_id)
-    {
+    if start_conflict || (start_id.is_some() && result_id.is_some() && start_id != result_id) {
         return Err(Failure::new(
             FailureKind::Unknown,
             "Copilot reported conflicting session UUIDs.",
@@ -361,20 +373,6 @@ fn confirm_session_id<'a>(
         })
 }
 
-fn finish_completed(
-    report: &mut Report,
-    id: &str,
-    content: String,
-    model: Option<String>,
-    result: Option<&Value>,
-) {
-    report.completed = true;
-    report.thread_id = Some(id.to_owned());
-    report.content = Some(content);
-    report.model = model;
-    report.usage = result.and_then(premium_usage);
-}
-
 fn apply_session_error(report: &mut Report, failure: Failure, confirmed_id: Option<&str>) {
     if failure.kind != FailureKind::Authentication {
         report.thread_id = confirmed_id.map(str::to_owned);
@@ -383,118 +381,120 @@ fn apply_session_error(report: &mut Report, failure: Failure, confirmed_id: Opti
     report.failure = Some(failure);
 }
 
-fn is_acceptable_late_exit(code: i32) -> bool {
-    #[cfg(unix)]
-    {
-        (1..=128).contains(&code)
-    }
-    #[cfg(windows)]
-    {
-        code != 0 && (code as u32) < 0xC000_0000
-    }
-}
-
 fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&str>) -> Report {
     let mut report = Report::default();
-    if run.stdout.truncated() {
-        if run.code != Some(0) {
-            report.failure = cli_failure(run.stderr.head(), expected);
-        }
+    if run.stdout.truncated() && run.code != Some(0) {
+        report.failure = cli_failure(run.stderr.head(), expected);
         return report;
     }
 
-    let stream = scan_stream(stdout.completion);
-    let result_status = stream
-        .result
-        .as_ref()
-        .and_then(|event| event["exitCode"].as_i64());
-    let result_id = stream
-        .result
+    let mut lines = stdout
+        .completion
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.iter().all(u8::is_ascii_whitespace));
+    let terminal: Value = lines
+        .next_back()
+        .and_then(|line| serde_json::from_slice(line).ok())
+        .unwrap_or(Value::Null);
+    let (result, last_event) = if terminal["type"] == "result" && is_main_event(&terminal) {
+        (Some(terminal), None)
+    } else {
+        (None, Some(terminal))
+    };
+    let result_status = result.as_ref().and_then(|event| event["exitCode"].as_i64());
+    let result_id = result
         .as_ref()
         .and_then(|event| event["sessionId"].as_str());
+
+    let mut stream = scan_stream(stdout.head, lines, last_event);
+    let duplicate_result = result.is_some() && stream.earlier_result;
     let confirmed = confirm_session_id(
         stream.start_id.as_deref(),
         stream.start_conflict,
         result_id,
-        stream.result_conflict,
         expected,
     );
-    let completed_answer = stream.answer.filter(|_| stream.ended);
-
-    if run.code != Some(0) || result_status != Some(0) || stream.result_conflict {
-        if let Some(failure) = cli_failure(run.stderr.head(), expected) {
-            report.failure = Some(failure);
-            return report;
-        }
-        let interrupted_or_incomplete = completed_answer.is_none() || stream.turn_interrupted;
-        if let Some(failure) = stream.last_error.filter(|_| interrupted_or_incomplete) {
-            apply_session_error(&mut report, failure, confirmed.ok());
-            return report;
-        }
-        if stream.result_conflict {
+    let final_authentication_error = stream.turn_has_error
+        && stream
+            .last_error
+            .as_ref()
+            .is_some_and(|failure| failure.kind == FailureKind::Authentication);
+    let completed_answer = stream
+        .answer
+        .filter(|_| stream.ended && !stream.aborted && !final_authentication_error);
+    let failed_result = run.code != Some(0) || result_status != Some(0) || duplicate_result;
+    if failed_result && let Some(failure) = cli_failure(run.stderr.head(), expected) {
+        report.failure = Some(failure);
+        return report;
+    }
+    if stream.turn_has_error
+        && (failed_result || completed_answer.is_none())
+        && let Some(failure) = stream.last_error.take()
+    {
+        let id = confirmed.ok().filter(|_| !duplicate_result);
+        apply_session_error(&mut report, failure, id);
+        return report;
+    }
+    if duplicate_result {
+        if !run.stdout.truncated() || completed_answer.is_some() {
             report.failure = Some(Failure::new(
                 FailureKind::Unknown,
                 "Copilot reported conflicting result records.",
             ));
-            return report;
         }
-        if let Some(code) = result_status.filter(|&code| code != 0) {
-            report.failure = Some(Failure::new(
-                FailureKind::Unknown,
-                format!("Copilot reported exit code {code}."),
-            ));
-            return report;
-        }
-        if let (Some(exit_code), Some((content, model))) = (
-            run.code
-                .filter(|&code| code != 0 && is_acceptable_late_exit(code)),
-            completed_answer.filter(|_| {
-                result_status == Some(0)
-                    && !stream.turn_interrupted
-                    && !stream.malformed_after_answer
-            }),
-        ) {
-            match confirmed {
-                Ok(session_id) => {
-                    finish_completed(
-                        &mut report,
-                        session_id,
-                        content,
-                        model,
-                        stream.result.as_ref(),
-                    );
-                    report.accept_nonzero_exit = true;
-                    report.diagnostic = Some(format!(
-                        "Copilot exited with status {exit_code} after completing the turn; post-answer cleanup or side effects cannot be verified."
-                    ));
-                }
-                Err(failure) => report.failure = Some(failure),
-            }
-        }
+        return report;
+    }
+    if let Some(code) = result_status.filter(|&code| code != 0) {
+        report.failure = Some(Failure::new(
+            FailureKind::Unknown,
+            format!("Copilot reported exit code {code}."),
+        ));
+        return report;
+    }
+    let late_exit_code = run.code.filter(|code| {
+        (1..=128).contains(code)
+            && matches!(run.ending, Ending::Exited)
+            && !stream.turn_has_error
+            && !stream.malformed_after_answer
+    });
+    if result_status != Some(0)
+        || (run.code != Some(0) && (late_exit_code.is_none() || completed_answer.is_none()))
+    {
         return report;
     }
 
     let session_id = match confirmed {
-        Ok(id) => id,
+        Ok(id) if result_id.is_some() => id,
+        Ok(_) => {
+            report.failure = Some(Failure::new(
+                FailureKind::Unknown,
+                "Copilot did not confirm the session UUID.",
+            ));
+            return report;
+        }
         Err(failure) => {
             report.failure = Some(failure);
             return report;
         }
     };
     if let Some((content, model)) = completed_answer {
-        finish_completed(
-            &mut report,
-            session_id,
-            content,
-            model,
-            stream.result.as_ref(),
-        );
-        if let Some(failure) = stream.last_error {
+        report.completed = true;
+        report.thread_id = Some(session_id.to_owned());
+        report.content = Some(content);
+        report.model = model;
+        report.usage = result.as_ref().and_then(premium_usage);
+        if let Some(exit_code) = late_exit_code {
+            report.accept_nonzero_exit = true;
+            report.diagnostic = Some(format!(
+                "Copilot exited with status {exit_code} after completing the turn. Post-answer cleanup or side effects cannot be verified."
+            ));
+        } else if let Some(failure) = stream
+            .last_error
+            .filter(|failure| failure.kind != FailureKind::Authentication)
+        {
             report.diagnostic = Some(failure.message);
         }
-    } else if let Some(failure) = stream.last_error {
-        apply_session_error(&mut report, failure, Some(session_id));
-    } else {
+    } else if !run.stdout.truncated() {
         report.failure = Some(Failure::new(
             FailureKind::Unknown,
             "Copilot did not report a completed assistant answer.",

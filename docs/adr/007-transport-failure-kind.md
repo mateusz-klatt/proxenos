@@ -24,7 +24,9 @@ whether tool calls ran earlier in the session before the transport failure.
 Compatibility: the envelope keeps `schema_version: 1`. A client that matches `failure.kind`
 exhaustively sees a value it did not know before (`"transport"`). For those reclassified failures,
 the change preserves `failure == null` checks because runs that used to report `unknown` or
-`abnormal_exit` still report a non-null failure (`transport`). By contrast, Copilot's narrow
-late-exit acceptance (only when a terminal `result` record carries integer `exitCode: 0` after a
-completed main-agent answer and a non-crash exit status) flips `failure == null` from error to
-success for the affected runs, while keeping the non-zero exit code in `observed`.
+`abnormal_exit` still report a non-null failure (`transport`). Copilot's late-exit rule accepts
+a completed main-agent answer when the terminal `result` carries integer `exitCode: 0` and the
+process ends with an ordinary nonzero exit. These runs return `failure: null` and keep the exit
+code in `observed`. The adapter
+tests use synthetic JSONL for both failure patterns. Verbatim stdout captures of the production
+transport failure and late exit remain outstanding.

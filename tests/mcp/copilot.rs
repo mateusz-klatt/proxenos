@@ -368,6 +368,66 @@ fn only_the_final_completed_main_turn_can_supply_answer_bytes() {
 }
 
 #[test]
+fn copilot_completion_requires_one_terminal_main_session_result() {
+    let fleet = Fleet::new(&["copilot"]);
+    let session_start = json!({"type":"session.start","data":{"sessionId":SESSION}});
+    let answer = stream(&[
+        session_start,
+        json!({"type":"assistant.turn_start","data":{"turnId":"main"}}),
+        json!({"type":"assistant.message","data":{"turnId":"main","content":"Final answer.","toolRequests":[]}}),
+        json!({"type":"assistant.turn_end","data":{"turnId":"main"}}),
+    ]);
+    let result = json!({"type":"result","exitCode":0,"sessionId":SESSION});
+    let subagent_result =
+        json!({"type":"result","exitCode":0,"sessionId":SESSION,"agentId":"subagent"});
+    let child_result =
+        json!({"type":"result","exitCode":0,"sessionId":SESSION,"parentToolCallId":"tool"});
+    let nested_child_result = json!({"type":"result","exitCode":0,"sessionId":SESSION,"data":{"parentToolCallId":"tool"}});
+    let unidentified_result = json!({"type":"result","exitCode":0});
+    let idle = json!({"type":"assistant.idle"});
+    let invalid_streams = [
+        format!("{result}\n{answer}"),
+        format!("{answer}\n{result}\n{idle}"),
+        format!("{answer}\n{result}\n{result}"),
+        format!("{answer}\n{subagent_result}"),
+        format!("{answer}\n{child_result}"),
+        format!("{answer}\n{nested_child_result}"),
+        format!("{answer}\n{unidentified_result}"),
+    ];
+    let steps: Vec<_> = [0, 1]
+        .into_iter()
+        .flat_map(|code| {
+            invalid_streams
+                .iter()
+                .map(move |stdout| json!({"stdout": stdout, "code": code}))
+        })
+        .collect();
+    fleet.script("copilot", json!(steps));
+    let mut server = fleet.server("codex");
+
+    for (index, _) in steps.iter().enumerate() {
+        let response = call(
+            &mut server,
+            "copilot",
+            json!({"prompt": "Verify terminal result"}),
+        );
+        assert_eq!(
+            response["observed"]["state"], "failed",
+            "{index}: {response}"
+        );
+        assert!(
+            response["reported"]["content"].is_null(),
+            "{index}: {response}"
+        );
+        assert!(
+            response["reported"]["thread_id"].is_null(),
+            "{index}: {response}"
+        );
+    }
+    fleet.assert_steps_remaining("copilot", 0);
+}
+
+#[test]
 fn session_error_classifies_transport_and_backend_failures_and_surfaces_diagnostic() {
     let fleet = Fleet::new(&["copilot"]);
     let session_start = json!({"type":"session.start","data":{"sessionId":SESSION}});
@@ -430,7 +490,7 @@ fn session_error_classifies_transport_and_backend_failures_and_surfaces_diagnost
         session_start.clone(),
         turn1_start.clone(),
         turn1_end.clone(),
-        json!({"type":"session.error","data":{"errorType":"query","statusCode":400,"message":"Execution failed: Reasoning effort 'none' is not supported for model 'gemini-3.8-flash'."}}),
+        json!({"type":"session.error","data":{"errorType":"network","statusCode":400,"message":"Execution failed: Reasoning effort 'none' is not supported for model 'gemini-3.8-flash'."}}),
         fail_result.clone(),
     ]);
     let empty_error = stream(&[
@@ -451,7 +511,7 @@ fn session_error_classifies_transport_and_backend_failures_and_surfaces_diagnost
         session_start.clone(),
         turn1_start.clone(),
         turn1_end.clone(),
-        json!({"type":"session.error","data":{"errorType":"query","message":"Execution failed: Failed to get response from the AI model; details: CAPIError: 400 Bad Request"}}),
+        json!({"type":"session.error","data":{"errorType":"query","message":"Execution failed: CAPIError: 400 Bad Request [ECONNREFUSED]"}}),
         fail_result.clone(),
     ]);
     let capi_502 = stream(&[
@@ -501,6 +561,10 @@ fn session_error_classifies_transport_and_backend_failures_and_surfaces_diagnost
         turn1_start,
         turn1_end,
         json!({"type":"session.error","data":{"errorType":"CustomError","errorCode":"BadTokenFormat"}}),
+        fail_result.clone(),
+    ]);
+    let capi_408 = stream(&[
+        json!({"type":"session.error","data":{"message":"CAPIError: 408 Request Timeout"}}),
         fail_result,
     ]);
 
@@ -525,7 +589,8 @@ fn session_error_classifies_transport_and_backend_failures_and_surfaces_diagnost
             {"code": 1, "stdout": status_403},
             {"code": 1, "stdout": text_rate_limit},
             {"code": 1, "stdout": tainted_fields_only},
-            {"code": 1, "stdout": cased_fields_only}
+            {"code": 1, "stdout": cased_fields_only},
+            {"code": 1, "stdout": capi_408}
         ]),
     );
 
@@ -621,7 +686,7 @@ fn session_error_classifies_transport_and_backend_failures_and_surfaces_diagnost
         "content policy",
     );
 
-    // 7. Unclassified 400 session.error surfaces as unknown with diagnostic text.
+    // 7. A structured 400 remains unknown even when the error type is network.
     let bad_req = call(&mut server, "copilot", json!({"prompt": "effort"}));
     assert_reported_failure(
         &bad_req,
@@ -703,7 +768,7 @@ fn session_error_classifies_transport_and_backend_failures_and_surfaces_diagnost
     );
     assert_eq!(item["reported"]["diagnostic"], transport_timeout_msg);
 
-    // 12. Wrapped CAPIError: 400 stays unknown (generic wrapper does not force transport).
+    // 12. Wrapped CAPIError: 400 stays unknown despite a network marker.
     let wrapped_400_res = call(&mut server, "copilot", json!({"prompt": "wrapped 400"}));
     assert_reported_failure(
         &wrapped_400_res,
@@ -739,17 +804,16 @@ fn session_error_classifies_transport_and_backend_failures_and_surfaces_diagnost
         "Slow down",
     );
 
-    // 16. Structured statusCode 403 classifies as authentication and hides raw error text.
+    // 16. A bare 403 has no authentication evidence.
     let res_403 = call(&mut server, "copilot", json!({"prompt": "403"}));
     assert_reported_failure(
         &res_403,
         Some(("abnormal_exit", "exit code 1")),
-        "authentication",
-        AUTHENTICATION_FAILURE_MESSAGE,
+        "unknown",
+        "Access denied",
     );
-    assert!(res_403["reported"]["thread_id"].is_null(), "{res_403}");
-    assert_eq!(res_403["reported"]["diagnostic"], AUTHENTICATION_DIAGNOSTIC);
-    assert!(!res_403.to_string().contains("Access denied"), "{res_403}");
+    assert_eq!(res_403["reported"]["thread_id"], SESSION);
+    assert_eq!(res_403["reported"]["diagnostic"], "Access denied");
 
     // 17. Text-only quota wording classifies as quota and extracts reset_at.
     let res_text_rate = call(&mut server, "copilot", json!({"prompt": "text rate"}));
@@ -794,6 +858,14 @@ fn session_error_classifies_transport_and_backend_failures_and_surfaces_diagnost
     assert_eq!(
         res_cased_fields["reported"]["diagnostic"],
         "Copilot session error (CustomError, BadTokenFormat)."
+    );
+
+    let wrapped_timeout = call(&mut server, "copilot", json!({"prompt": "wrapped 408"}));
+    assert_reported_failure(
+        &wrapped_timeout,
+        Some(("abnormal_exit", "exit code 1")),
+        "transport",
+        "CAPIError: 408",
     );
 
     fleet.assert_steps_remaining("copilot", 0);
@@ -927,7 +999,8 @@ fn completed_turn_with_late_nonzero_exit_returns_answer_preserves_exit_code_and_
         turn1_end.clone(),
         json!({"type":"result","exitCode":null,"sessionId":SESSION}),
     ]);
-    let malformed_after_answer = format!("{completed_with_result}\n{{malformed json\n");
+    let (completed_turn, terminal) = completed_with_result.rsplit_once('\n').unwrap();
+    let malformed_after_answer = format!("{completed_turn}\n{{malformed json\n{terminal}\n");
     let conflicting_results_fail_first = stream(&[
         session_start.clone(),
         turn1_start.clone(),
@@ -1256,9 +1329,8 @@ fn completed_turn_with_late_nonzero_exit_returns_answer_preserves_exit_code_and_
     fleet.assert_steps_remaining("copilot", 0);
 }
 
-#[cfg(unix)]
 #[test]
-fn crash_like_late_exit_is_rejected() {
+fn late_exit_outside_the_ordinary_range_is_rejected() {
     let fleet = Fleet::new(&["copilot"]);
     let ok_stream = stream(&[
         json!({"type":"session.start","data":{"sessionId":SESSION}}),
@@ -1276,8 +1348,7 @@ fn crash_like_late_exit_is_rejected() {
 }
 
 #[test]
-fn exit_zero_with_completed_answer_and_session_error_keeps_answer_and_surfaces_redacted_diagnostic()
-{
+fn exit_zero_requires_a_completed_answer_without_a_final_abort_or_authentication_error() {
     let fleet = Fleet::new(&["copilot"]);
     let session_start = json!({"type":"session.start","data":{"sessionId":SESSION}});
     let turn0_start = json!({"type":"assistant.turn_start","data":{"turnId":"0"}});
@@ -1305,11 +1376,30 @@ fn exit_zero_with_completed_answer_and_session_error_keeps_answer_and_surfaces_r
         json!({"type":"session.error","data":{"errorType":"transport","message":"Post-answer warning [ETIMEDOUT]"}}),
         ok_result.clone(),
     ]);
-    let aborted_ok = stream(&[
+    let aborted = stream(&[
         session_start.clone(),
         turn1_start.clone(),
-        turn1_msg("Answered despite abort."),
+        turn1_msg("Partial answer before abort."),
         json!({"type":"abort","data":{"reason":"user_initiated"}}),
+        turn1_end.clone(),
+        ok_result.clone(),
+    ]);
+    let auth_event = json!({"type":"session.error","data":{"statusCode":401,"message":"Sign-in challenge: PRIVATE-AUTH-MARKER"}});
+    let final_auth = stream(&[
+        session_start.clone(),
+        turn1_start.clone(),
+        turn1_msg("Partial answer before sign-in."),
+        turn1_end.clone(),
+        auth_event.clone(),
+        json!({"type":"session.error","data":{"errorType":"transport","message":"Later network warning"}}),
+        ok_result.clone(),
+    ]);
+    let recovered_auth = stream(&[
+        session_start.clone(),
+        json!({"type":"assistant.turn_start","data":{"turnId":"0"}}),
+        auth_event,
+        turn1_start.clone(),
+        turn1_msg("Recovered after sign-in."),
         turn1_end.clone(),
         ok_result.clone(),
     ]);
@@ -1327,7 +1417,9 @@ fn exit_zero_with_completed_answer_and_session_error_keeps_answer_and_surfaces_r
         json!([
             {"code": 0, "stdout": prior_err},
             {"code": 0, "stdout": same_turn_post_err},
-            {"code": 0, "stdout": aborted_ok},
+            {"code": 0, "stdout": aborted},
+            {"code": 0, "stdout": final_auth},
+            {"code": 0, "stdout": recovered_auth},
             {"code": 0, "stdout": secret_err}
         ]),
     );
@@ -1359,11 +1451,27 @@ fn exit_zero_with_completed_answer_and_session_error_keeps_answer_and_surfaces_r
     );
     assert_eq!(post_res["observed"]["redacted"], false);
 
-    let abort_res = call(&mut server, "copilot", json!({"prompt": "abort ok"}));
-    assert_eq!(abort_res["observed"]["state"], "finished", "{abort_res}");
-    assert!(abort_res["failure"].is_null(), "{abort_res}");
-    assert_eq!(abort_res["reported"]["content"], "Answered despite abort.");
+    let abort_res = call(&mut server, "copilot", json!({"prompt": "aborted"}));
+    assert_reported_failure(&abort_res, None, "unknown", "completed assistant answer");
+    assert!(abort_res["reported"]["content"].is_null());
     assert!(abort_res["reported"]["diagnostic"].is_null());
+
+    let authentication = call(&mut server, "copilot", json!({"prompt": "sign-in"}));
+    assert_reported_failure(
+        &authentication,
+        None,
+        "authentication",
+        AUTHENTICATION_FAILURE_MESSAGE,
+    );
+    assert!(authentication["reported"]["content"].is_null());
+    assert!(authentication["reported"]["thread_id"].is_null());
+    assert!(!authentication.to_string().contains("PRIVATE-AUTH-MARKER"));
+
+    let recovered = call(&mut server, "copilot", json!({"prompt": "signed in"}));
+    assert_eq!(recovered["observed"]["state"], "finished", "{recovered}");
+    assert_eq!(recovered["reported"]["content"], "Recovered after sign-in.");
+    assert!(recovered["reported"]["diagnostic"].is_null());
+    assert!(!recovered.to_string().contains("PRIVATE-AUTH-MARKER"));
 
     let secret_res = call(&mut server, "copilot", json!({"prompt": "secret err"}));
     assert_eq!(secret_res["observed"]["state"], "finished", "{secret_res}");

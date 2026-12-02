@@ -135,8 +135,8 @@ including on replies that resend guidance (D19).
 A delegation failure has a kind: `not_found`, `unsupported_launcher` (on Windows), `launch`, `busy`,
 `timeout`, `cancellation`, `memory_limit`, `abnormal_exit`, `invalid_request`, `depth_limit`,
 `capture`, `authentication`, `refusal`, `quota`, `transport`, or `unknown`. Busy is Proxenos's own
-answer to a delegation above its server concurrency limit (D17); a refusal is the provider's. When a call
-is admitted and waits in the per-host Antigravity lock queue past its own `timeout_ms` deadline
+answer to a delegation above its server concurrency limit (D17). When a call is admitted and waits
+in the per-host Antigravity lock queue past its own `timeout_ms` deadline
 (D5), it fails with observed `timeout` rather than `busy`, with a diagnostic noting it waited for
 another `agy` run on this host, and never starts an `agy` turn (a cold `agy --version` discovery
 probe still runs before lock acquisition). Authentication, refusal, quota and transport
@@ -186,15 +186,11 @@ their 2 KiB truncation. The detector also applies to `observed.failure.message`,
   provider reports a completed turn without `reported.failure` (for example Antigravity
   `status == "SUCCESS"` with a non-empty `response`) and supervision later records an observed
   failure such as `abnormal_exit` or `timeout`, the final envelope has `observed.state == "failed"`
-  with `reported.content` (and any `observed.content_file`) intact. For Copilot specifically, a
-  genuine completed main-agent final answer followed by a terminal `result` with integer
-  `exitCode: 0` and a non-crash late non-zero exit status (Unix `1..=128`, Windows `< 0xC0000000`,
-  never a signal, no error/abort in that turn, consistent session IDs, and no malformed JSON after
-  the final answer or truncated capture) finishes as `"finished"` with `failure: null`, keeping the
-  exit code in `observed.attempts[].exit_code` and a redacted late-exit diagnostic alongside a
-  `not_claimed` caveat (inert until a verbatim stdout capture shows that late-exit shape). On
-  exit `0` with `result.exitCode == 0`, any main-session `session.error` alongside a completed
-  answer keeps success and surfaces its redacted text in `reported.diagnostic`.
+  with `reported.content` (and any `observed.content_file`) intact. A Copilot turn that meets the
+  late-exit rule in D5 finishes with `failure: null`, keeping the exit code in
+  `observed.attempts[].exit_code`, a redacted diagnostic, and a `not_claimed` caveat. Copilot
+  authentication errors in the final turn use the fixed failure and diagnostic above. If a later
+  turn completes, Proxenos omits authentication text from the earlier turn's diagnostic.
 - Otherwise, `redact_report` makes one all-or-nothing taint decision per `Report`. A `Report` is
   tainted if **any** of the following holds:
   - the linear-time heuristic detector matches anywhere in `reported.failure.message` (cue
@@ -687,16 +683,17 @@ unmeasured. `session.shutdown` is not inspected by the adapter, and it is unknow
 emits `session.shutdown` on `--output-format json` stdout. Based on the observed `session.error`
 shapes and existing stdout captures:
 
-- Main-session `session.error` events (ignoring subagent events) classify structured fields first in
-  order: `authentication` (`401`/`403`, `errorType: "authorization"`/`"authentication"`), `quota`
-  (`402`/`429`, `errorType: "quota"`/`"rate_limit"`, `errorCode: "quota_exceeded"`, extracting
-  text-derived `reset_at`), `refusal` (`errorType: "refusal"`,
-  `errorCode: "content_filter"`/`"content_policy_violation"`), and `transport` (`408`/`5xx`,
-  `errorType: "transport"`/`"network"`, transport/upstream `errorCode`s), leaving any other `4xx` as
-  `unknown` rather than falling through to text markers. Without a matching structured field, text
-  fallback matches authentication/quota/refusal phrases, explicit `CAPIError: 5xx` (`CAPIError: 4xx`
-  stays `unknown`), or specific connection/timeout markers (`ETIMEDOUT`, `ECONNRESET`, `ECONNREFUSED`,
+- Main-session `session.error` events classify structured fields first. `authentication` covers
+  `401` or `errorType: "authorization"`/`"authentication"`. `quota` covers `402`/`429`,
+  `errorType: "quota"`/`"rate_limit"`, and `errorCode: "quota_exceeded"`. It keeps a reset time
+  when the error text supplies one. `refusal` covers `errorType: "refusal"` and
+  `errorCode: "content_filter"`/`"content_policy_violation"`. `transport` covers `408` and `5xx`.
+  Other `4xx` classify as `unknown` before checks for `errorType: "transport"`/`"network"` and
+  transport/upstream `errorCode`s. Without a matching structured field, text fallback matches
+  authentication/quota/refusal phrases, `CAPIError: 408` or `CAPIError: 5xx`, or specific
+  connection/timeout markers (`ETIMEDOUT`, `ECONNRESET`, `ECONNREFUSED`,
   `"error sending request for url"`, `"client error (connect)"`, `"operation timed out"`).
+  Other `CAPIError: 4xx` statuses classify as `unknown` before the connection/timeout markers.
   Proxenos keeps the original `errorType`/`errorCode`/`message` casing for `failure.message` and
   `reported.diagnostic` (folding case only on copies used for classification) so case-sensitive D2
   redaction detectors still see unlowered strings, and `cli_failure` inspects only the first line
@@ -704,27 +701,23 @@ shapes and existing stdout captures:
   For failed non-authentication errors, Proxenos copies the error text into `reported.diagnostic`
   (appending any non-empty standard error) subject to D2 redaction and preserves a confirmed
   non-foreign `reported.thread_id`.
-- On process exit `0` with unambiguous matching `result` (`exitCode == 0`) and consistent session
-  IDs, Copilot keeps its pre-PR completion semantics: a completed main-agent answer stays `"finished"`
-  even if a main-session `session.error` or `abort` appeared earlier in the stream or after the
-  final answer in the same turn, surfacing the latest `session.error` text in `reported.diagnostic`
-  (plus any non-empty standard error, subject to D2 redaction) instead of dropping the answer.
-- When Copilot exits non-zero with a non-crash exit status (Unix `1..=128`, Windows `< 0xC0000000`,
-  never signals with `code: None`) after a genuine completed main-agent final answer, Proxenos
-  accepts the turn as `"finished"` with `failure: null` only when a terminal `result` record is
-  present with integer `exitCode == 0`, no conflicting `result` or `session.start` records exist
-  (an earlier non-zero `result.exitCode` is never erased by a later `0`), session IDs agree across
-  `session.start`, `result`, and expected `thread_id`, no `session.error` or `abort` occurred in
-  the final turn, no malformed JSON line followed the final answer, stdout is not truncated, and
-  `cli_failure` did not match the first stderr line. When accepted, Proxenos persists the confirmed
-  start settings (D19), keeps the exit code in `observed.attempts[].exit_code`, records the late
-  exit status (plus any standard error, subject to D2 redaction) in `reported.diagnostic`, and adds a
-  `not_claimed` entry noting that post-answer work or cleanup may not have completed cleanly. Because
-  no real Copilot `--output-format json` stdout capture is known to pair a terminal integer
-  `exitCode: 0` `result` with a non-zero process exit, this rule is inert until a verbatim capture
-  shows the late-exit shape. What this cannot do: Proxenos cannot determine whether a late non-zero
-  exit lost file flushes, hooks, or session history written after the final assistant message, and
-  stdout exceeding the 4 MiB capture limit still cannot confirm a completed turn.
+- A completed answer needs one terminal main-session `result` after the final completed turn,
+  with integer `exitCode: 0` and a canonical session UUID matching any `session.start` records and
+  expected `thread_id`. The last nonblank JSONL line must be that result. An earlier main-session
+  result invalidates completion even when the two records are identical. A final-turn abort or
+  authentication error invalidates completion even at process exit `0`. With process exit `0`,
+  an otherwise complete answer can carry the most recent non-authentication `session.error` as a
+  redacted diagnostic. An elided capture can still confirm completion at exit `0` when the retained
+  suffix supplies the answer, matching turn end, and terminal result. The gap can hide earlier
+  records (D6).
+- An ordinary non-zero process exit after a completed answer can finish with `failure: null` when
+  the exit code is `1..=128`, stdout is intact, no `session.error` occurred in the final turn, no
+  malformed JSON line followed the final answer, and `cli_failure` did not match the first stderr
+  line. Proxenos persists the confirmed start settings (D19), keeps the process exit code in
+  `observed.attempts[].exit_code`, records the late exit in the redacted `reported.diagnostic`, and
+  adds a `not_claimed` entry covering post-answer work and cleanup. This rule is exercised with
+  synthetic stdout. A verbatim production capture of this exit pattern remains outstanding.
+  Proxenos cannot determine whether a late exit lost file flushes, hooks, or session history.
 
 Grok Build 1.0.92 completed a Linux headless start and an explicit UUID resume using its
 documented custom-model configuration and an isolated local endpoint. On start, Proxenos chooses
@@ -2021,10 +2014,8 @@ scope of Iris claims.
   Proxenos process dies or exits at D4's shutdown bound, or same-user renames/unlinks on Unix, and
   Proxenos forwards `SSH_*` unchanged without reconciling Antigravity's file vs keyring token
   stores.
-- Accepting a genuine completed main-agent final answer when Copilot exits with a non-crash non-zero
-  status after a terminal integer `exitCode: 0` `result` record (D5; inert until a verbatim stdout
-  capture shows that shape) cannot establish whether post-answer hooks, cleanup, or session
-  persistence after that message succeeded or lost work.
+- Accepting Copilot's completed answer under the late-exit rule (D5) cannot establish whether
+  post-answer hooks, cleanup, or session persistence succeeded.
 
 ## 5. Not yet known
 
