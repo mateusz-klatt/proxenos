@@ -1347,7 +1347,7 @@ fn adversarial_four_mib_diagnostics_complete_in_linear_time() {
     ] {
         assert!((3_900_000..=(4 << 20)).contains(&payloads[1].len()));
         let mut timings = [[0; 3]; 2];
-        // Alternate sizes and take medians to limit the effect of transient scheduler delays.
+        // Alternate sizes and use the fastest sample of each to limit scheduler delays.
         for sample in 0..3 {
             for (payload, times) in payloads.iter().zip(&mut timings) {
                 fleet.script("agy", json!([{(stream): payload, "code": code}]));
@@ -1390,7 +1390,7 @@ fn adversarial_four_mib_diagnostics_complete_in_linear_time() {
         for times in &mut timings {
             times.sort_unstable();
         }
-        let [[_, small, _], [_, large, _]] = timings;
+        let [[small, ..], [large, ..]] = timings;
         // Four times the input costs about four times as much for a linear scan, or sixteen
         // times as much for a quadratic scan. Allow for one tick of microsecond rounding.
         assert!(
