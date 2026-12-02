@@ -155,15 +155,6 @@ pub(crate) struct FinalizedEnvelope {
     pub(crate) value: Value,
 }
 
-impl FinalizedEnvelope {
-    pub(crate) fn outcome(self) -> ToolOutcome {
-        ToolOutcome {
-            is_error: self.state != TerminalState::Finished,
-            text: self.value.to_string(),
-        }
-    }
-}
-
 pub struct Envelope {
     started: Instant,
     state: TerminalState,
@@ -368,7 +359,11 @@ impl Envelope {
     }
 
     pub fn outcome(self) -> ToolOutcome {
-        self.finalize().outcome()
+        let result = self.finalize();
+        ToolOutcome {
+            is_error: result.state != TerminalState::Finished,
+            text: result.value.to_string(),
+        }
     }
 }
 

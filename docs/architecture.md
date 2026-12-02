@@ -1666,8 +1666,8 @@ opaque, that puts the whole answer into the context, and that dies with the sess
 
 - An admitted start or reply with `wait: false` returns a handle after preflight succeeds and
   the server checks request cancellation and the call deadline at the handoff to a background
-  task. A call with `wait: true` waits for the delegation's result. `wait` is true by default,
-  so one consultation can still be one call.
+  task. A call with `wait: true` waits for the delegation's result, subject to the Antigravity
+  client limit below. `wait` is true by default.
 - `await` takes handles and a condition, any or all, and waits up to a limit set by the server:
   20 seconds. A client may give up sooner. When a wait runs out, no unfinished delegation is
   cancelled, and waiting longer is another call. `await` reports one state per handle: `running`,
@@ -1723,20 +1723,26 @@ client that does not call `await`: an Iris message that a provider has finished 
 A request cancellation observed after the handoff can leave the background task running even if
 the caller misses the handle response.
 
-If a client times out a `wait: true` start or reply, the caller has no handle for that
-delegation. A caller whose `await` times out keeps its handles. Antigravity CLI cuts every MCP
-tool call at three minutes (measured on `agy` 1.5.21). Under `--client antigravity`, Proxenos
-therefore bounds `wait: true` start and reply calls at 170 seconds from call start: if the
-delegation finishes before that bound, Proxenos returns the full result envelope directly and does
-not retain a background copy; if it is still running at 170 seconds, Proxenos leaves it running in
-the background and returns a running handle (`schema_version`, `handle`, `state: "running"`,
-`provider`, `wait_limit_ms`, and `reason`) so the caller can continue with `await` or `cancel`.
-`await` stays bounded by `min(20 s, client wait limit)`. If the caller cancels a bounded
-`wait: true` call before the 170-second handoff, Proxenos cancels the running delegation and
-drains it just like an unbounded foreground call. Kimi Code documents a default of 60 seconds, as
-Kimi pointed out in vote 6; what becomes of an unhanded-off delegation on other clients depends on
-whether the client also sends a cancellation, which has not been measured for all six clients
-(section 5).
+Antigravity CLI cuts MCP tool calls at three minutes (measured on `agy` 1.5.21). Under
+`--client antigravity`, the foreground wait limit for a `wait: true` start or reply is 170
+seconds from call start, including preflight. If preflight is still pending at the limit, the
+call reports a timeout without launching the provider. A blocking preflight worker may finish
+later under the server's shutdown budget. Once preflight has finished, a delegation that
+completes within the foreground wait returns its full envelope directly. It never uses the
+background result cache. At the limit, a live delegation takes a background handle
+(`schema_version`, `handle`, `state: "running"`, `provider`, `wait_limit_ms`, and `reason`) and
+continues under its original `timeout_ms` deadline. A rejected handoff cancels and drains
+the delegation before reporting the failure.
+
+The request's cancellation and foreground panic handling apply until handoff. The client can
+then use `await` or `cancel` on the same connection. Closing stdio or ending the MCP session
+cancels and drains that background work within D4's shutdown limit. `await` itself waits up to
+`min(20 s, client wait limit)` and the caller keeps its handles after it times out. Later
+Antigravity versions may change the client cutoff.
+
+If another client times out a `wait: true` call before it receives a result, it has no
+handle. Kimi Code documents a default of 60 seconds, as Kimi pointed out in vote 6. Whether
+the client also sends a cancellation has not been measured for all six clients (section 5).
 
 MCP defines a task mechanism of its own for long calls. Not every client implements it, so
 Proxenos uses plain tool calls, which all of them do.

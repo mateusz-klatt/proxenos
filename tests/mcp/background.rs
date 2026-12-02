@@ -1603,6 +1603,121 @@ fn preflight_failure_after_admission_releases_capacity() {
 }
 
 #[test]
+fn antigravity_wait_bound_applies_to_a_reply_blocked_in_preflight() {
+    let fleet = Fleet::new(&["codex"]);
+    let lock_path = seed_codex_session(&fleet);
+    let mut command = fleet.command("antigravity");
+    command.env("PROXENOS_TEST_ANTIGRAVITY_WAIT_LIMIT_MS", "500");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    let lock = acquire_exclusive_lock(&lock_path);
+    let before = fleet.records().len();
+    let (result, is_error) = raw_call(
+        &mut server,
+        1,
+        "codex-reply",
+        json!({"thread_id": CODEX_THREAD, "prompt": "blocked reply", "timeout_ms": 3_000}),
+    );
+    assert!(is_error, "{result}");
+    assert_observed_failure(&result, "timeout", "foreground wait limit");
+    assert_eq!(result["observed"]["attempts"], json!([]), "{result}");
+    assert!(result.get("handle").is_none(), "{result}");
+    assert_eq!(fleet.records().len(), before);
+    drop(lock);
+    assert!(server.finish().0.success());
+}
+
+#[test]
+fn completing_an_antigravity_foreground_call_preserves_retained_background_results() {
+    let fleet = Fleet::new(&["kimi"]);
+    fleet.script("kimi", json!(vec![kimi_turn("answer"); 17]));
+    let mut server = fleet.server("antigravity");
+    let mut first_handle = String::new();
+    for id in 0..16 {
+        let (body, is_error) = raw_call(
+            &mut server,
+            2 * id + 1,
+            "kimi",
+            json!({"prompt": "retain", "wait": false}),
+        );
+        assert!(!is_error, "{body}");
+        let handle = body["handle"].as_str().unwrap();
+        let done = await_background(&mut server, 2 * id + 2, &[handle]);
+        assert_eq!(done["results"][0]["state"], "finished", "{done}");
+        if id == 0 {
+            first_handle = handle.to_owned();
+        }
+    }
+
+    let (foreground, is_error) = raw_call(
+        &mut server,
+        33,
+        "kimi",
+        json!({"prompt": "return directly"}),
+    );
+    assert!(!is_error, "{foreground}");
+    assert_eq!(foreground["reported"]["content"], "answer", "{foreground}");
+    assert!(foreground.get("handle").is_none(), "{foreground}");
+    let oldest = await_background(&mut server, 34, &[&first_handle]);
+    assert_eq!(oldest["results"][0]["state"], "finished", "{oldest}");
+    assert_eq!(
+        oldest["results"][0]["result"]["reported"]["content"], "answer",
+        "{oldest}"
+    );
+    assert!(server.finish().0.success());
+}
+
+#[test]
+fn rejected_antigravity_handoff_stops_the_child_and_releases_capacity() {
+    let fleet = Fleet::new(&["kimi"]);
+    let lock_path = fleet.root.join("rejected-handoff.lock");
+    let mut slow = kimi_turn("the handoff should fail");
+    slow["hold_file"] = json!(lock_path);
+    slow["sleep_ms"] = json!(60_000);
+    let mut steps = vec![kimi_turn("retained"); 4];
+    steps.extend([slow, kimi_turn("still serving")]);
+    fleet.script("kimi", json!(steps));
+    let mut command = fleet.command("antigravity");
+    command
+        .env("PROXENOS_TEST_BACKGROUND_SMALL_LIMITS", "1")
+        .env("PROXENOS_TEST_ANTIGRAVITY_WAIT_LIMIT_MS", "1000");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    for id in 0..4 {
+        let (body, is_error) = raw_call(
+            &mut server,
+            2 * id + 1,
+            "kimi",
+            json!({"prompt": "issue a handle", "wait": false}),
+        );
+        assert!(!is_error, "{body}");
+        await_background(&mut server, 2 * id + 2, &[body["handle"].as_str().unwrap()]);
+    }
+    server.start_call(9, "kimi", json!({"prompt": "try a fifth handoff"}));
+    let lock = lock_file(&lock_path);
+    let response = server.response(9);
+    let rejected: Value = serde_json::from_str(text(&response)).unwrap();
+    assert_eq!(response["result"]["isError"], true, "{rejected}");
+    assert_observed_failure(
+        &rejected,
+        "busy",
+        "has issued all of its background handles",
+    );
+    assert_eq!(
+        rejected["observed"]["attempts"].as_array().unwrap().len(),
+        1
+    );
+    assert!(rejected.get("handle").is_none(), "{rejected}");
+    assert!(is_free(&lock), "the child must be reaped before replying");
+
+    let (foreground, is_error) =
+        raw_call(&mut server, 10, "kimi", json!({"prompt": "direct result"}));
+    assert!(!is_error, "{foreground}");
+    assert_eq!(foreground["reported"]["content"], "still serving");
+    assert!(server.finish().0.success());
+}
+
+#[test]
 fn antigravity_wait_bound_returns_result_when_fast_and_hands_off_when_slow() {
     let fleet = Fleet::new(&["kimi"]);
     let mut fast = kimi_turn("fast answer");
@@ -1619,7 +1734,11 @@ fn antigravity_wait_bound_returns_result_when_fast_and_hands_off_when_slow() {
     slow_reply["hold_file"] = json!(reply_lock_path);
     slow_reply["sleep_ms"] = json!(60_000);
 
-    fleet.script("kimi", json!([fast, slow_start, slow_reply]));
+    let shutdown_lock_path = fleet.root.join("agy-shutdown.lock");
+    let mut shutdown_step = kimi_turn("the connection will close");
+    shutdown_step["hold_file"] = json!(shutdown_lock_path);
+    shutdown_step["sleep_ms"] = json!(60_000);
+    fleet.script("kimi", json!([fast, slow_start, slow_reply, shutdown_step]));
 
     let mut command = fleet.command("antigravity");
     command.env("PROXENOS_TEST_ANTIGRAVITY_WAIT_LIMIT_MS", "300");
@@ -1710,7 +1829,19 @@ fn antigravity_wait_bound_returns_result_when_fast_and_hands_off_when_slow() {
         "{after_cancel}"
     );
     wait_until("cancelled reply releases lock", || is_free(&reply_lock));
+
+    // Closing the connection stops a handed-off call without an explicit cancel.
+    let (closing, is_error) = raw_call(&mut server, 8, "kimi", json!({"prompt": "drain on EOF"}));
+    assert!(!is_error, "{closing}");
+    assert_eq!(closing["state"], "running", "{closing}");
+    assert!(closing["handle"].is_string(), "{closing}");
+    let shutdown_lock = lock_file(&shutdown_lock_path);
+    assert!(!is_free(&shutdown_lock));
     assert!(server.finish().0.success());
+    assert!(
+        is_free(&shutdown_lock),
+        "server shutdown must stop the child"
+    );
 
     // 4. MCP notifications/cancelled before the wait bound stops the child and drains promptly.
     let cancel_fleet = Fleet::new(&["kimi"]);

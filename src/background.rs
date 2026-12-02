@@ -156,13 +156,14 @@ pub struct SlotGuard {
 impl SlotGuard {
     /// Transfers this admitted slot to a background task while the request is still live.
     pub fn start(
-        mut self,
+        &mut self,
         provider: &'static str,
         background_cancel: CancellationToken,
         activity: Activity,
         request_cancel: &CancellationToken,
         deadline: Instant,
     ) -> Result<BackgroundTask, Failure> {
+        assert!(!self.transferred, "slot already transferred");
         let mut state = lock(&self.background.state);
         // Check after taking the lock so time spent waiting for it counts against the call.
         if request_cancel.is_cancelled() {
@@ -233,10 +234,6 @@ pub struct BackgroundTask {
 impl BackgroundTask {
     pub fn handle(&self) -> &str {
         &self.handle
-    }
-
-    pub fn sequence(&self) -> u32 {
-        self.sequence
     }
 
     pub(crate) fn finish(mut self, result: FinalizedEnvelope) {
@@ -367,54 +364,6 @@ impl Background {
         ToolOutcome {
             is_error: false,
             text: json!({"elapsed_ms": *ms}).to_string(),
-        }
-    }
-
-    fn take_retained(&self, sequence: u32) -> Option<FinalizedEnvelope> {
-        let mut state = lock(&self.state);
-        let index = state
-            .finished_order
-            .iter()
-            .position(|entry| entry.retention.sequence == sequence)?;
-        let removed = state
-            .finished_order
-            .remove(index)
-            .expect("matched retained index exists");
-        state.retained_bytes -= removed.retention.bytes;
-        Some(removed.result)
-    }
-
-    pub(crate) async fn wait_for_foreground(
-        &self,
-        sequence: u32,
-        bg_cancel: &CancellationToken,
-        request_cancel: &CancellationToken,
-        wait_deadline: Instant,
-    ) -> Option<FinalizedEnvelope> {
-        let mut updates = self.changed.subscribe();
-        let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(wait_deadline));
-        tokio::pin!(deadline);
-        loop {
-            updates.mark_unchanged();
-            if let Some(result) = self.take_retained(sequence) {
-                return Some(result);
-            }
-            tokio::select! {
-                biased;
-                () = request_cancel.cancelled() => {
-                    bg_cancel.cancel();
-                    break;
-                }
-                () = &mut deadline => return self.take_retained(sequence),
-                _ = updates.changed() => {}
-            }
-        }
-        loop {
-            updates.mark_unchanged();
-            if let Some(result) = self.take_retained(sequence) {
-                return Some(result);
-            }
-            let _ = updates.changed().await;
         }
     }
 
