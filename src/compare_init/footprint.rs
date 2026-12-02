@@ -381,20 +381,37 @@ pub(super) async fn run(args: &[OsString]) -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::ReadBuf;
 
-    #[test]
-    fn stage_error_preserves_the_native_error() {
-        let error = std::io::Error::from_raw_os_error(5);
-        let failure = at_stage("sampling idle process tree", Err::<(), _>(error)).unwrap_err();
+    struct BrokenStdout;
+
+    impl AsyncRead for BrokenStdout {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::from_raw_os_error(5)))
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_stdout_read_failure_keeps_the_stage_and_native_error() {
+        let failure = idle_samples(&mut BrokenStdout, std::process::id(), LIMIT)
+            .await
+            .unwrap_err();
         let source = failure
             .source()
             .unwrap()
-            .downcast_ref::<std::io::Error>()
+            .downcast_ref::<io::Error>()
             .unwrap();
         assert_eq!(source.raw_os_error(), Some(5));
         assert_eq!(
             failure.to_string(),
-            format!("sampling idle process tree: {source}")
+            format!("draining idle server stdout: {source}")
         );
     }
 
