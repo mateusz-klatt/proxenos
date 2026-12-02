@@ -15,6 +15,17 @@ use std::process::{Command, Output};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+fn assert_agent_guide(stdout: &[u8]) {
+    let stdout = std::str::from_utf8(stdout).unwrap();
+    assert_eq!(
+        stdout.lines().last(),
+        Some(
+            "  Agent guide at https://github.com/mateusz-klatt/proxenos/blob/main/docs/agent-guide.md"
+        ),
+        "{stdout}"
+    );
+}
+
 fn proxenos_bin() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_proxenos"))
 }
@@ -234,6 +245,7 @@ fn fresh_integrate_creates_marketplace_settings_and_manifest() {
         stdout.contains("Integrated Proxenos with Claude Code."),
         "{stdout}"
     );
+    assert_agent_guide(&out.stdout);
     assert!(out.stderr.is_empty());
 
     let expected_bin = absolute_path_string(proxenos_bin());

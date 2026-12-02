@@ -43,14 +43,19 @@ use std::time::{Duration, Instant};
 use client::Client;
 
 const USAGE: &str = "usage: proxenos --version\n       proxenos mcp --client <claude|codex|antigravity|kimi|grok|copilot>\n       proxenos integrate <claude-code|codex|antigravity> [--remove]\n       proxenos doctor [--json]";
+const AGENT_GUIDE: &str =
+    "  Agent guide at https://github.com/mateusz-klatt/proxenos/blob/main/docs/agent-guide.md\n";
 
 /// How long the runtime may take to stop once serving has ended.
 const RUNTIME_STOPS_WITHIN: Duration = Duration::from_millis(500);
 
+type IntegrationAction = fn() -> Result<String, integrate::IntegrateError>;
+
 enum Command<'a> {
     Version,
     Mcp(&'a str),
-    Integrate(fn() -> Result<String, integrate::IntegrateError>),
+    Integrate(IntegrationAction),
+    RemoveIntegration(IntegrationAction),
     Doctor { json: bool },
 }
 
@@ -61,13 +66,15 @@ fn parse(args: &[OsString]) -> Option<Command<'_>> {
         &["mcp", "--client", name] => Some(Command::Mcp(name)),
         ["integrate", "claude-code"] => Some(Command::Integrate(integrate::integrate_claude_code)),
         ["integrate", "claude-code", "--remove"] => {
-            Some(Command::Integrate(integrate::remove_claude_code))
+            Some(Command::RemoveIntegration(integrate::remove_claude_code))
         }
         ["integrate", "codex"] => Some(Command::Integrate(integrate::integrate_codex)),
-        ["integrate", "codex", "--remove"] => Some(Command::Integrate(integrate::remove_codex)),
+        ["integrate", "codex", "--remove"] => {
+            Some(Command::RemoveIntegration(integrate::remove_codex))
+        }
         ["integrate", "antigravity"] => Some(Command::Integrate(integrate::integrate_antigravity)),
         ["integrate", "antigravity", "--remove"] => {
-            Some(Command::Integrate(integrate::remove_antigravity))
+            Some(Command::RemoveIntegration(integrate::remove_antigravity))
         }
         ["doctor"] => Some(Command::Doctor { json: false }),
         ["doctor", "--json"] => Some(Command::Doctor { json: true }),
@@ -89,10 +96,17 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        Some(Command::Integrate(action)) => match action() {
-            Ok(message) => emit(true, &message, None),
-            Err(error) => emit(false, "", Some(&format!("proxenos: {error}"))),
-        },
+        Some(command @ (Command::Integrate(action) | Command::RemoveIntegration(action))) => {
+            match action() {
+                Ok(mut message) => {
+                    if matches!(command, Command::Integrate(_)) {
+                        message.push_str(AGENT_GUIDE);
+                    }
+                    emit(true, &message, None)
+                }
+                Err(error) => emit(false, "", Some(&format!("proxenos: {error}"))),
+            }
+        }
         Some(Command::Doctor { json }) => {
             let (ok, output) = doctor::run(json);
             emit(ok, &output, None)

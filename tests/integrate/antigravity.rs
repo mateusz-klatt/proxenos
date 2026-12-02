@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    Sandbox, absolute_path_string, canonical_path_string, find_check, proxenos_bin, read_json,
-    try_file_symlink,
+    Sandbox, absolute_path_string, assert_agent_guide, canonical_path_string, find_check,
+    proxenos_bin, read_json, try_file_symlink,
 };
 
 const INSTALL: &[&str] = &["integrate", "antigravity"];
@@ -179,6 +179,7 @@ fn fresh_registration_round_trips_through_doctor_and_remove() {
         stdout.contains("Integrated Proxenos with Antigravity.") && stdout.contains("permissions:"),
         "{stdout}"
     );
+    assert_agent_guide(&install.stdout);
     assert!(cli_settings.is_file());
     assert_eq!(
         read_json(&cli_settings),
@@ -200,6 +201,7 @@ fn fresh_registration_round_trips_through_doctor_and_remove() {
 
     let rerun = run(&sb, INSTALL);
     assert_success(&rerun);
+    assert_agent_guide(&rerun.stdout);
     assert!(
         String::from_utf8_lossy(&rerun.stdout)
             .contains("Proxenos Antigravity integration is up to date.")

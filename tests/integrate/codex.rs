@@ -7,7 +7,10 @@ use serde_json::Value;
 use toml_edit::{DocumentMut, Item, value};
 use uuid::Uuid;
 
-use super::{Sandbox, absolute_path_string, find_check, proxenos_bin, read_json, try_file_symlink};
+use super::{
+    Sandbox, absolute_path_string, assert_agent_guide, find_check, proxenos_bin, read_json,
+    try_file_symlink,
+};
 
 const INSTALL: &[&str] = &["integrate", "codex"];
 const REMOVE: &[&str] = &["integrate", "codex", "--remove"];
@@ -121,6 +124,7 @@ fn fresh_registration_round_trips_through_doctor_and_remove() {
         .output()
         .unwrap();
     assert_success(&install);
+    assert_agent_guide(&install.stdout);
     assert_registered(&path, proxenos_bin());
 
     let written = fs::read(&path).unwrap();
@@ -154,7 +158,9 @@ fn fresh_registration_round_trips_through_doctor_and_remove() {
     assert_eq!(handshake["details"]["args"], serde_json::json!(ARGS));
     assert_eq!(handshake["details"]["server_name"], "proxenos");
 
-    assert_success(&run(&sb, REMOVE));
+    let removed = run(&sb, REMOVE);
+    assert_success(&removed);
+    assert_eq!(removed.stdout, b"Removed Proxenos Codex integration.\n");
     assert!(!path.exists());
     assert!(!sb.manifest_path().exists());
     assert_success(&run(&sb, REMOVE));
@@ -515,6 +521,7 @@ fn unowned_backup_is_preserved_and_prevents_taking_ownership() {
 
     let out = run(&sb, INSTALL);
     assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("Refusing to use existing backup"));
     assert_success(&run(&sb, REMOVE));
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
