@@ -1,6 +1,7 @@
 //! A raw-frame MCP client for driving the compiled binary.
 
-use std::io::{BufRead, BufReader, Write};
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -40,10 +41,31 @@ struct StderrBuffer {
     eof: bool,
 }
 
+enum FrameReadError {
+    Deadline,
+    Closed,
+    Read(io::Error),
+}
+
+impl fmt::Display for FrameReadError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Deadline => out.write_str("stdout deadline expired"),
+            Self::Closed => out.write_str("stdout closed"),
+            Self::Read(error) => write!(
+                out,
+                "stdout read failed ({:?}, OS code {:?})",
+                error.kind(),
+                error.raw_os_error()
+            ),
+        }
+    }
+}
+
 pub struct Server {
     child: Child,
     stdin: Option<ChildStdin>,
-    lines: Receiver<String>,
+    lines: Receiver<io::Result<String>>,
     stderr: Arc<(Mutex<StderrBuffer>, Condvar)>,
 }
 
@@ -89,8 +111,9 @@ impl Server {
     pub fn start_command(command: Command) -> Self {
         let (server, stdout, sender) = Self::spawn(command);
         thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if sender.send(line).is_err() {
+            for line in BufReader::new(stdout).lines() {
+                let failed = line.is_err();
+                if sender.send(line).is_err() || failed {
                     break;
                 }
             }
@@ -104,7 +127,7 @@ impl Server {
         (server, stdout)
     }
 
-    fn spawn(mut command: Command) -> (Self, ChildStdout, Sender<String>) {
+    fn spawn(mut command: Command) -> (Self, ChildStdout, Sender<io::Result<String>>) {
         let spawning = spawning();
         let mut child = command
             .stdin(Stdio::piped())
@@ -207,11 +230,10 @@ impl Server {
         let deadline = Instant::now() + EXIT_WAIT;
         let mut frames = Vec::new();
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.lines.recv_timeout(left) {
-                Ok(line) => frames.push(serde_json::from_str(&line).expect("JSON")),
-                Err(RecvTimeoutError::Disconnected) => return frames,
-                Err(RecvTimeoutError::Timeout) => panic!("standard output did not end"),
+            match self.read_frame(deadline) {
+                Ok(frame) => frames.push(frame),
+                Err(FrameReadError::Closed) => return frames,
+                Err(error) => panic!("{error} while reading frames through stdout closure"),
             }
         }
     }
@@ -226,23 +248,46 @@ impl Server {
 
     /// The next response with `id`; other frames before it are skipped.
     pub fn response(&mut self, id: i64) -> Value {
-        let deadline = Instant::now() + WAIT;
+        self.response_within(id, WAIT)
+            .unwrap_or_else(|diagnostic| panic!("{diagnostic}"))
+    }
+
+    pub fn response_within(&mut self, id: i64, limit: Duration) -> Result<Value, String> {
+        let started = Instant::now();
+        let deadline = started + limit;
         loop {
-            let frame = self
-                .next_frame(deadline)
-                .expect("a response arrives in time");
-            if frame.get("id") == Some(&json!(id)) {
-                return frame;
+            match self.read_frame(deadline) {
+                Ok(frame) if frame.get("id") == Some(&json!(id)) => return Ok(frame),
+                Ok(_) => {}
+                Err(error) => {
+                    let elapsed = started.elapsed();
+                    let child = self.child.try_wait();
+                    let stderr = self
+                        .stderr
+                        .0
+                        .try_lock()
+                        .ok()
+                        .map(|state| (state.text.len(), state.eof));
+                    return Err(format!(
+                        "MCP response {id} unavailable after {elapsed:?}: {error}. Child status: {child:?}. Stderr (bytes, closed): {stderr:?}."
+                    ));
+                }
             }
         }
     }
 
     /// The next frame on standard output, or `None` when none arrives before `deadline`.
     pub fn next_frame(&mut self, deadline: Instant) -> Option<Value> {
+        self.read_frame(deadline).ok()
+    }
+
+    fn read_frame(&self, deadline: Instant) -> Result<Value, FrameReadError> {
         let left = deadline.saturating_duration_since(Instant::now());
         match self.lines.recv_timeout(left) {
-            Ok(line) => Some(serde_json::from_str(&line).expect("every output line is JSON")),
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
+            Ok(Ok(line)) => Ok(serde_json::from_str(&line).expect("every output line is JSON")),
+            Ok(Err(error)) => Err(FrameReadError::Read(error)),
+            Err(RecvTimeoutError::Timeout) => Err(FrameReadError::Deadline),
+            Err(RecvTimeoutError::Disconnected) => Err(FrameReadError::Closed),
         }
     }
 

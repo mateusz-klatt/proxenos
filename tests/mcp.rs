@@ -6,10 +6,83 @@ mod common;
 mod supervisor;
 
 use std::io::Write;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{NEW_VERSION, Server, meta, text};
+use common::{NEW_VERSION, Server, WAIT, meta, text};
 use serde_json::json;
+
+#[test]
+fn a_missing_response_identifies_closed_stdout_and_child_exit() {
+    let marker = "fixture stderr marker";
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proxenos-stub"));
+    command
+        .arg(format!("err:{marker}"))
+        .arg("exit:23")
+        .stderr(Stdio::piped());
+    let mut server = Server::start_command(command);
+    let (status, _) = server.wait_for_exit(WAIT);
+    assert_eq!(status.code(), Some(23));
+
+    let report = server.response_within(31, WAIT).unwrap_err();
+    assert!(
+        report.contains("MCP response 31 unavailable after"),
+        "{report}"
+    );
+    assert!(report.contains("stdout closed"), "{report}");
+    let child = Ok::<_, std::io::Error>(Some(status));
+    assert!(
+        report.contains(&format!("Child status: {child:?}.")),
+        "{report}"
+    );
+    assert!(
+        report.contains(&format!(
+            "Stderr (bytes, closed): Some(({}, true)).",
+            marker.len() + 1
+        )),
+        "{report}"
+    );
+    assert!(!report.contains(marker), "{report}");
+}
+
+#[test]
+fn a_missing_response_identifies_a_live_child_at_the_deadline() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proxenos-stub"));
+    command
+        .args(["err:waiting for stdin", "stdin"])
+        .stderr(Stdio::piped());
+    let mut server = Server::start_command(command);
+    server.wait_for_stderr("waiting for stdin");
+
+    let report = server
+        .response_within(32, Duration::from_millis(30))
+        .unwrap_err();
+    assert!(
+        report.contains("MCP response 32 unavailable after"),
+        "{report}"
+    );
+    assert!(report.contains("stdout deadline expired"), "{report}");
+    assert!(report.contains("Child status: Ok(None)."), "{report}");
+    assert!(server.finish().0.success());
+}
+
+#[test]
+fn a_missing_response_identifies_stdout_read_errors() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proxenos-stub"));
+    command.arg("flood:1").stderr(Stdio::piped());
+    let mut server = Server::start_command(command);
+
+    let report = server.response_within(33, WAIT).unwrap_err();
+    assert!(
+        report.contains("MCP response 33 unavailable after"),
+        "{report}"
+    );
+    assert!(
+        report.contains("stdout read failed (InvalidData"),
+        "{report}"
+    );
+    assert!(server.finish().0.success());
+}
 
 #[test]
 fn every_client_name_is_served() {
