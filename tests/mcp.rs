@@ -12,15 +12,19 @@ use std::time::{Duration, Instant};
 use common::{NEW_VERSION, Server, WAIT, meta, text};
 use serde_json::json;
 
+fn start_response_stub(args: &[&str]) -> Server {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_proxenos-stub"));
+    command
+        .env_remove("PROXENOS_STUB_DIR")
+        .args(args)
+        .stderr(Stdio::piped());
+    Server::start_command(command)
+}
+
 #[test]
 fn a_missing_response_identifies_closed_stdout_and_child_exit() {
     let marker = "fixture stderr marker";
-    let mut command = Command::new(env!("CARGO_BIN_EXE_proxenos-stub"));
-    command
-        .arg(format!("err:{marker}"))
-        .arg("exit:23")
-        .stderr(Stdio::piped());
-    let mut server = Server::start_command(command);
+    let mut server = start_response_stub(&[&format!("err:{marker}"), "exit:23"]);
     let (status, _) = server.wait_for_exit(WAIT);
     assert_eq!(status.code(), Some(23));
 
@@ -47,11 +51,7 @@ fn a_missing_response_identifies_closed_stdout_and_child_exit() {
 
 #[test]
 fn a_missing_response_identifies_a_live_child_at_the_deadline() {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_proxenos-stub"));
-    command
-        .args(["err:waiting for stdin", "stdin"])
-        .stderr(Stdio::piped());
-    let mut server = Server::start_command(command);
+    let mut server = start_response_stub(&["err:waiting for stdin", "stdin"]);
     server.wait_for_stderr("waiting for stdin");
 
     let report = server
@@ -68,9 +68,7 @@ fn a_missing_response_identifies_a_live_child_at_the_deadline() {
 
 #[test]
 fn a_missing_response_identifies_stdout_read_errors() {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_proxenos-stub"));
-    command.arg("flood:1").stderr(Stdio::piped());
-    let mut server = Server::start_command(command);
+    let mut server = start_response_stub(&["flood:1"]);
 
     let report = server.response_within(33, WAIT).unwrap_err();
     assert!(
