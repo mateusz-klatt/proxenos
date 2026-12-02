@@ -24,7 +24,6 @@ mod supported {
     use std::fmt::Write;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
@@ -313,22 +312,19 @@ mod supported {
                 "tools_reply": format!("{}\n", listed()),
             }),
         );
-        let mut child = fixture
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = fixture
             .command()
             .args(["--idle-seconds", "0", "--target", "peer", "--"])
             .arg(fixture.executable())
             .arg(script)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stdout(writer)
+            .output()
             .unwrap();
-        drop(child.stdout.take().unwrap());
 
-        assert_failure(
-            child.wait_with_output().unwrap(),
-            "writing footprint report",
-        );
+        assert_eq!(out.status.code(), Some(1));
+        assert_failure(out, "writing footprint report");
     }
 
     #[test]
