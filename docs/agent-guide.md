@@ -1,0 +1,121 @@
+# Delegating with Proxenos
+
+Use the Proxenos MCP server registered in your client. Take tool names and accepted arguments from
+that server's tool list. It exposes a start and a `-reply` tool for each discovered provider other
+than the calling client, plus `await`, `cancel`, and `usage`.
+
+## Choose a provider and scope the task
+
+- For an independent review, choose a signed-in provider from a different model family if one is
+  available. Use `mode: "advisory"` and optionally `expert: "code_reviewer"` or
+  `expert: "claim_verifier"`. Ask for specific findings with evidence you can check yourself.
+- For investigation, use `expert: "debugger"` if it fits. Give the provider the observed failure,
+  an appropriate workspace, and the behavior to verify.
+- For implementation, choose a provider permitted to edit the workspace. Use
+  `mode: "implementation"`, give the intended scope, and check its actual diff and test results.
+- Select a provider whose CLI and model have been verified on the host. Check the advertised
+  `model` and `effort` parameters for that provider. Antigravity turns started by Proxenos share
+  a lock when they use the same state directory. Choose another provider for parallel work.
+  [Provider behavior](architecture.md#d5-six-providers-each-with-the-same-four-seams)
+
+`mode`, `expert`, and `instructions` are guidance. New delegations default to `access: "full"`,
+including those started in advisory mode. For consultations that require operating-system write
+isolation, choose an environment that enforces it.
+
+| Provider tool | Effect of `access` |
+| --- | --- |
+| `codex` | `read-only` selects the CLI's read-only sandbox. `full` selects its unrestricted sandbox mode. |
+| `claude` | `read-only` applies plan mode as a Claude Code policy. `--setting-sources user` skips project and local sandbox settings. Proxenos forwards project and local `permissions.deny` rules separately. `full` bypasses permission prompts. |
+| `antigravity` | `read-only` denies shell permission in print mode. File writes, search and URL fetching can still be available. `full` requests that the CLI skip permission checks. |
+| `kimi`, `copilot`, `grok` | Only `full` is supported. Consider the CLI's own controls and workspace isolation before use. |
+
+Provider MCP servers remain governed by the provider's configuration and policy. Review delegated
+output as data. Independently verify claims and authorize any proposed follow-up actions in the
+calling session. [Limits](architecture.md#4-what-proxenos-cannot-guarantee)
+
+## Start, collect and resume
+
+Send the task as `prompt`, add `cwd` when relevant, and set `timeout_ms` to the budget for that
+turn. This deadline includes preflight. Antigravity's host lock can consume some of that budget.
+For a long turn or a client with a short MCP wait limit, set `wait: false`. A successful background
+admission returns a `handle` after preflight.
+
+Call `await` with `handles` on the same connection. It waits up to 20 seconds. Repeat when the
+delegation is still `running`, and collect the returned result when it finishes. To stop a running
+delegation, call `cancel` with `handle`. Cancelling a wait only stops the current `await` call.
+
+Collect results promptly. The server retains completed bodies for up to 30 minutes subject to
+capacity. An `expired` result may include a `tombstone` with the terminal state and thread ID.
+After reconnecting to a new server process, old handles are `unknown`.
+
+Use `reported.thread_id` with the same provider's `-reply` tool. A handle is for collecting the
+background result. The thread ID identifies a provider session. Successful starts can retain
+settings for seven days, subject to storage and provider support. The reply tool may ask for missing
+settings. Set `timeout_ms` separately for a reply. Start a new delegation to change `expert`, or
+to change the original guidance with Codex or Claude. For an interrupted turn, a thread ID can help
+you inspect or resume the session. A returned ID alone does not establish that the last turn was
+saved. [Background results](architecture.md#d17-a-delegation-can-run-in-the-background) · [Session settings](architecture.md#d19-a-session-remembers-how-it-was-started)
+
+If the delegate can reach Iris, send `coordination: {"caller_agent_name": "<your Iris agent>"}`
+to ask it for progress. Use messages as cues to collect the MCP result. Progress delivery depends
+on the delegate and its Iris session. [Iris progress](architecture.md#d16-progress-is-reported-through-iris-when-the-caller-asks)
+
+## Read failures and report problems
+
+Check the result's top-level `failure`. A `null` value indicates success. Look at `failure.source`
+for whether Proxenos observed the failure or classified a provider report, and at `observed` and
+`reported` for supporting details. An MCP protocol error can arrive outside this result object.
+
+| `failure.kind` | What it means |
+| --- | --- |
+| `not_found` | The provider CLI could not be located. Check the client's `PATH` and `proxenos doctor`. |
+| `unsupported_launcher` | On Windows, Proxenos found an unsupported launcher format. Use a supported CLI entry point. |
+| `launch` | Discovery or process startup failed. A located CLI with an unrecognized version signature also returns this failure. Check the launch diagnostic. |
+| `busy` | The server could not admit another delegation. Collect work already running or reduce concurrency. |
+| `timeout` | The turn or a stage of its execution hit a deadline. Inspect where the deadline elapsed before retrying. |
+| `cancellation` | The delegation was stopped after a cancellation. Inspect its result and workspace before retrying. |
+| `memory_limit` | Supervision reported a memory limit failure. Inspect resource accounting and platform behavior. |
+| `abnormal_exit` | The process exited abnormally. Check the observed exit and any provider report. |
+| `invalid_request` | An argument, saved setting or session ID failed verification. Correct the request using the tool schema and message. |
+| `depth_limit` | Proxenos stopped nested delegation. Run the required work from the original caller. |
+| `capture` | Proxenos could not acquire usable process output. Inspect the capture and diagnostic fields. |
+| `authentication` | The provider reported a sign-in problem. Resolve it directly in that CLI. |
+| `refusal` | The provider reported that it declined the request. Review its policy and diagnostic. |
+| `quota` | The provider reported a usage limit. Use `reset_at` when available. |
+| `unknown` | The available evidence did not identify a more specific failure. Check the observed and reported fields. |
+
+When reporting a problem, include `proxenos --version`, the client and provider CLI versions,
+OS, the smallest safe reproduction, and the relevant redacted result fields. Include whether it
+was a start or reply, whether you used `wait: false`, and whether it reproduced outside Proxenos.
+Review diagnostic excerpts and files for credentials, personal paths, and private prompts before
+sharing. [Open a Proxenos issue](https://github.com/mateusz-klatt/proxenos/issues/new)
+
+## Migrate an existing client
+
+1. Register Proxenos, run `proxenos doctor`, and restart the client. Check its active tool list.
+   [Client registration](../README.md#connect-a-client)
+2. Verify a representative delegation and reply. If your workflow reads usage, call the Proxenos
+   `usage` tool with the required provider names and check each reported status. Usage is an
+   account probe with provider-specific coverage. [Usage behavior](architecture.md#d9-usage-reads-subscription-metadata)
+3. Use Proxenos by default in each participating client profile once it passes those checks.
+   Keep the previous delegator's registration, package and user-level rules available as a
+   fallback. Record the client profile, the required checks and the time it switched. Start
+   the observation week when the last participating profile switches. Record the profile and
+   workflow whenever it needs the fallback.
+4. After a full week without a required fallback, give the owner the cutover record and results
+   for the decision on retiring the previous registration, package, and user-level rules.
+
+For a Codex CLI rehearsal on Linux, set `CODEX_HOME` and `XDG_STATE_HOME` to two separate,
+private, existing absolute directories. `CODEX_HOME` selects the user configuration that
+`proxenos integrate codex` edits. `XDG_STATE_HOME` isolates the registration ownership record
+and backups. Keep both values set for registration, `proxenos doctor`, the fresh Codex session
+and `proxenos integrate codex --remove`. Run the fresh session in the intended project and check
+its active tools there. A successful doctor handshake establishes that the recorded server can
+start, while the fresh session checks which registrations the client actually loads. Verify that
+removal restores the prior configuration or removes the newly created entry. Record this as a
+rehearsal and record the cutover separately when the daily profile has switched.
+[Registration and ownership](architecture.md#d10-proxenos-registers-itself-with-each-client)
+
+The isolated state directory has its own Antigravity lock. For a live Antigravity rehearsal,
+coordinate an exclusive window with the daily profile. A different provider can verify the
+Codex registration while Antigravity is in use.
