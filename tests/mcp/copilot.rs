@@ -451,7 +451,9 @@ fn captured_local_backend_503_reports_a_transport_failure() {
     );
     assert!(response["reported"]["content"].is_null(), "{response}");
     assert!(
-        text(&response["reported"]["diagnostic"]).contains("retried 5 times"),
+        response["reported"]["diagnostic"]
+            .as_str()
+            .is_some_and(|diagnostic| diagnostic.contains("retried 5 times")),
         "{response}"
     );
 }
