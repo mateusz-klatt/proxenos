@@ -854,9 +854,17 @@ fn hand_off(
     work: impl Future<Output = Envelope> + Send + 'static,
     wait_limit: Option<Duration>,
 ) -> ToolOutcome {
+    let response = running_handle(provider, task.handle(), wait_limit);
+    tokio::spawn(async move {
+        task.finish(work.await.finalize());
+    });
+    response
+}
+
+fn running_handle(provider: &str, handle: &str, wait_limit: Option<Duration>) -> ToolOutcome {
     let mut response = json!({
         "schema_version": 1,
-        "handle": task.handle(),
+        "handle": handle,
         "state": "running",
         "provider": provider,
     });
@@ -864,9 +872,6 @@ fn hand_off(
         response["wait_limit_ms"] = json!(limit.as_millis());
         response["reason"] = json!(ANTIGRAVITY_WAIT_REASON);
     }
-    tokio::spawn(async move {
-        task.finish(work.await.finalize());
-    });
     ToolOutcome {
         is_error: false,
         text: response.to_string(),
