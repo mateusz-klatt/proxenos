@@ -71,6 +71,20 @@ impl Sandbox {
         }
     }
 
+    fn create_private_integration_dirs(&self) {
+        let state_dir = self.state_dir();
+        let integrate_dir = state_dir.join("integrate");
+        fs::create_dir_all(&integrate_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            for dir in [state_dir, integrate_dir] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+    }
+
     fn marketplace_dir(&self) -> PathBuf {
         self.state_dir().join("claude-marketplace")
     }
@@ -480,6 +494,7 @@ fn refuses_foreign_settings_entries_without_modifying_anything() {
 #[test]
 fn refuses_foreign_marketplace_directory_without_modifying_anything() {
     let sb = Sandbox::new();
+    sb.create_private_integration_dirs();
     let foreign = sb.marketplace_dir();
     fs::create_dir_all(&foreign).unwrap();
     let marker = foreign.join("custom.txt");

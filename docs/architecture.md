@@ -1260,8 +1260,8 @@ the manifest before trusting ownership. It writes
 `mcpServers.proxenos` in `mcp_config.json` with `command` set to the invoked absolute binary path
 and `args` set to `["mcp", "--client", "antigravity"]`, records ownership under
 `clients.antigravity`, saves any pre-existing `mcp_config.json` verbatim via atomic no-clobber
-creation to `<state_dir>/integrate/backups/antigravity-mcp-config.json` alongside its SHA-256
-digest before claiming backup ownership in the manifest, preserves unrelated keys and key order,
+creation to `<state_dir>/integrate/backups/antigravity-mcp-config.json`, preserves unrelated keys
+and key order,
 and restores the verified non-symlink backup verbatim on `--remove` while the file matches the
 bytes Proxenos wrote when taking the backup. Otherwise it edits semantically and removes at most
 one owned `"mcp(proxenos/*)"` rule copy. Install and removal refuse a recorded Antigravity backup
@@ -1278,7 +1278,10 @@ success). `integrate antigravity` backs up any pre-existing `settings.json` verb
 `"mcp(proxenos/*)"` idempotently without claiming ownership when the rule already existed, refuses
 non-object `permissions` or non-array `permissions.allow`, and removes only the owned rule and
 created containers (`allow`, `permissions`, `settings.json`, and empty directories) on `--remove`.
-Proxenos stages and flushes both replacement files before revalidating the logical parent links,
+Proxenos writes a pending ownership record with the expected SHA-256 digests before publishing
+either new backup. If backup creation is interrupted, install or `--remove` can identify a backup
+that already matches the pending record. Proxenos stages and flushes both replacement files before
+revalidating the logical parent links,
 leaf targets, and bytes of the files it is about to edit. It publishes only after those checks
 pass. Each replacement is atomic on its own. The two configuration files cannot be committed
 together, and edits by another process can still race the final checks. If a commit fails, one

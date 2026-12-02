@@ -355,6 +355,7 @@ fn semantic_remove_deletes_created_mcp_servers_container_when_empty() {
 #[test]
 fn unowned_backup_is_preserved_and_prevents_taking_ownership() {
     let sb = Sandbox::new();
+    sb.create_private_integration_dirs();
     let path = config_path(&sb);
     let backup = backup_path(&sb);
     let original = "{\n  \"keep\": true\n}\n";
@@ -1827,6 +1828,7 @@ fn antigravity_manages_cli_permissions_with_backup_ownership_and_cleanup() {
     }
 
     let sb_foreign_bk = Sandbox::new();
+    sb_foreign_bk.create_private_integration_dirs();
     let foreign_settings = "{\"theme\": \"keep\"}\n";
     write_config(&cli_settings_path(&sb_foreign_bk), foreign_settings);
     write_config(&cli_backup_path(&sb_foreign_bk), "foreign-backup\n");
@@ -2137,6 +2139,58 @@ fn backup_integrity_bounded_regular_reads_alias_cleanup_and_doctor_safety_gating
     }
 
     assert_success(&run(&sb_doc, DOCTOR));
+}
+
+#[cfg(feature = "test-tools")]
+#[test]
+fn interrupted_backup_publication_can_be_retried_or_removed() {
+    for retry_install in [false, true] {
+        let sb = Sandbox::new();
+        let mcp_path = config_path(&sb);
+        let cli_path = cli_settings_path(&sb);
+        let mcp_original = "{\"user_mcp\": true}\n";
+        let cli_original = "{\"user_cli\": true}\n";
+        write_config(&mcp_path, mcp_original);
+        write_config(&cli_path, cli_original);
+
+        let failed = command(&sb, INSTALL)
+            .env("PROXENOS_TEST_ANTIGRAVITY_FAIL_CLI_BACKUP", "1")
+            .output()
+            .unwrap();
+        assert_eq!(failed.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(
+            stderr.contains("before writing Antigravity CLI settings backup"),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_to_string(&mcp_path).unwrap(), mcp_original);
+        assert_eq!(fs::read_to_string(&cli_path).unwrap(), cli_original);
+        assert_eq!(fs::read_to_string(backup_path(&sb)).unwrap(), mcp_original);
+        assert!(!cli_backup_path(&sb).exists());
+        assert_eq!(
+            read_json(&sb.manifest_path())["clients"]["antigravity"]["pending"],
+            true
+        );
+
+        if retry_install {
+            assert_success(&run(&sb, INSTALL));
+            assert!(read_json(&mcp_path)["mcpServers"]["proxenos"].is_object());
+            assert_eq!(
+                read_json(&cli_path)["permissions"]["allow"],
+                json!(["mcp(proxenos/*)"])
+            );
+            assert_eq!(
+                fs::read_to_string(cli_backup_path(&sb)).unwrap(),
+                cli_original
+            );
+        }
+        assert_success(&run(&sb, REMOVE));
+        assert_eq!(fs::read_to_string(&mcp_path).unwrap(), mcp_original);
+        assert_eq!(fs::read_to_string(&cli_path).unwrap(), cli_original);
+        assert!(!backup_path(&sb).exists());
+        assert!(!cli_backup_path(&sb).exists());
+        assert!(!sb.manifest_path().exists());
+    }
 }
 
 #[cfg(feature = "test-tools")]

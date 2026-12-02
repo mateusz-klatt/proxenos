@@ -652,33 +652,39 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
         created_dirs,
     };
 
-    // Write any new backups before claiming them in the pending manifest, then revalidate logical
-    // parent links, leaf targets, and file bytes for every file about to be modified before
-    // mutating either user file; on failure, roll back cleanly while preserving the primary error.
+    // Record the expected backup digests before publishing the backups so an interrupted
+    // install can recognize a backup it wrote. A publication error leaves the record pending.
+    state::ensure_private_dir_tree(&ctx.state_dir, &integrate_dir)
+        .map_err(io_err(&integrate_dir))?;
+    ctx.manifest.insert(CLIENT, &record);
+    write_manifest(&ctx.manifest_file, &ctx.manifest)?;
     let mut new_backups = Vec::new();
+    if backup_plan.need_backup {
+        state::ensure_private_dir_tree(&ctx.state_dir, &backup_plan.backup_dir)
+            .map_err(io_err(&backup_plan.backup_dir))?;
+        let source = orig_bytes
+            .as_deref()
+            .expect("backup requires an existing configuration");
+        write_new_backup(&backup_plan.backup, source)?;
+        new_backups.push((backup_plan.backup.as_path(), sha256_hex(source)));
+    }
+    if cli_backup_plan.need_backup {
+        #[cfg(feature = "test-tools")]
+        if std::env::var_os("PROXENOS_TEST_ANTIGRAVITY_FAIL_CLI_BACKUP").is_some() {
+            return Err(IntegrateError::Message(
+                "Injected failure before writing Antigravity CLI settings backup.".to_owned(),
+            ));
+        }
+        state::ensure_private_dir_tree(&ctx.state_dir, &cli_backup_plan.backup_dir)
+            .map_err(io_err(&cli_backup_plan.backup_dir))?;
+        let source = cli_orig_bytes
+            .as_deref()
+            .expect("backup requires existing CLI settings");
+        write_new_backup(&cli_backup_plan.backup, source)?;
+        new_backups.push((cli_backup_plan.backup.as_path(), sha256_hex(source)));
+    }
+
     let pre_commit = (|| -> Result<_, IntegrateError> {
-        if backup_plan.need_backup {
-            state::ensure_private_dir_tree(&ctx.state_dir, &backup_plan.backup_dir)
-                .map_err(io_err(&backup_plan.backup_dir))?;
-            let source = orig_bytes
-                .as_deref()
-                .expect("backup requires an existing configuration");
-            write_new_backup(&backup_plan.backup, source)?;
-            new_backups.push((backup_plan.backup.as_path(), sha256_hex(source)));
-        }
-        if cli_backup_plan.need_backup {
-            state::ensure_private_dir_tree(&ctx.state_dir, &cli_backup_plan.backup_dir)
-                .map_err(io_err(&cli_backup_plan.backup_dir))?;
-            let source = cli_orig_bytes
-                .as_deref()
-                .expect("backup requires existing CLI settings");
-            write_new_backup(&cli_backup_plan.backup, source)?;
-            new_backups.push((cli_backup_plan.backup.as_path(), sha256_hex(source)));
-        }
-        state::ensure_private_dir_tree(&ctx.state_dir, &integrate_dir)
-            .map_err(io_err(&integrate_dir))?;
-        ctx.manifest.insert(CLIENT, &record);
-        write_manifest(&ctx.manifest_file, &ctx.manifest)?;
         let mcp_stage = writing
             .as_ref()
             .map(|bytes| {
