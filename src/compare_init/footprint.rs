@@ -369,12 +369,13 @@ pub(super) async fn run(args: &[OsString]) -> Result<ExitCode> {
             measure_target(target, &request, Duration::from_secs(idle_seconds.into())).await?,
         );
     }
-    write_report(&json!({
+    let report = json!({
         "schema_version": 1, "scenario": "startup_and_idle_footprint",
         "os": env::consts::OS, "architecture": env::consts::ARCH, "protocol_revision": REVISION,
         "memory_counters": platform::COUNTERS, "idle_seconds": idle_seconds,
         "idle_sample_interval_seconds": IDLE_INTERVAL.as_secs(), "targets": results,
-    }))?;
+    });
+    at_stage("writing footprint report", write_report(&report))?;
     Ok(ExitCode::SUCCESS)
 }
 
