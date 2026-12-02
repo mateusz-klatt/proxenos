@@ -1022,42 +1022,9 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
         .map(PlannedRemoval::stage)
         .transpose()?
         .flatten();
-    if let Some(plan) = &mcp_plan {
-        #[cfg(feature = "test-tools")]
-        apply_test_concurrent_edit(
-            "PROXENOS_TEST_ANTIGRAVITY_CONCURRENT_EDIT",
-            &plan.resolved.target,
-        );
-        ensure_config_unchanged(
-            config_path,
-            &plan.path,
-            &plan.resolved,
-            Some(&plan.expected_bytes),
-            plan.mode,
-            CONFIG_LABEL,
-        )?;
-    }
-    if let Some(plan) = &cli_plan {
-        #[cfg(feature = "test-tools")]
-        apply_test_concurrent_edit(
-            "PROXENOS_TEST_ANTIGRAVITY_CLI_CONCURRENT_EDIT",
-            &plan.resolved.target,
-        );
-        ensure_config_unchanged(
-            cli_settings_path,
-            &plan.path,
-            &plan.resolved,
-            Some(&plan.expected_bytes),
-            plan.mode,
-            CLI_SETTINGS_LABEL,
-        )?;
-    }
-    if let (Some(mcp), Some(cli)) = (&mcp_plan, &cli_plan) {
-        check_distinct_targets(&mcp.path, &mcp.resolved.target, &cli.resolved.target)?;
-    }
-
     // Record the CLI replacement before publishing either file so a retry can identify exactly
     // which bytes changed, even when the file still contains a separate copy of the allow rule.
+    let mut prior_record = None;
     if let Some(plan) = &cli_plan {
         let checkpoint = plan.cli_checkpoint();
         let cli = ctx
@@ -1073,10 +1040,56 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
                 )));
             }
         } else {
+            prior_record = ctx.manifest.clients.get(CLIENT).cloned();
             cli.pending_removal = Some(checkpoint);
             ctx.manifest.insert(CLIENT, &ctx.record);
             write_manifest(&ctx.manifest_file, &ctx.manifest)?;
         }
+    }
+
+    // Keep the final configuration checks after the durable manifest write.
+    let verification = (|| -> Result<(), IntegrateError> {
+        if let Some(plan) = &mcp_plan {
+            #[cfg(feature = "test-tools")]
+            apply_test_concurrent_edit(
+                "PROXENOS_TEST_ANTIGRAVITY_CONCURRENT_EDIT",
+                &plan.resolved.target,
+            );
+            ensure_config_unchanged(
+                config_path,
+                &plan.path,
+                &plan.resolved,
+                Some(&plan.expected_bytes),
+                plan.mode,
+                CONFIG_LABEL,
+            )?;
+        }
+        if let Some(plan) = &cli_plan {
+            #[cfg(feature = "test-tools")]
+            apply_test_concurrent_edit(
+                "PROXENOS_TEST_ANTIGRAVITY_CLI_CONCURRENT_EDIT",
+                &plan.resolved.target,
+            );
+            ensure_config_unchanged(
+                cli_settings_path,
+                &plan.path,
+                &plan.resolved,
+                Some(&plan.expected_bytes),
+                plan.mode,
+                CLI_SETTINGS_LABEL,
+            )?;
+        }
+        if let (Some(mcp), Some(cli)) = (&mcp_plan, &cli_plan) {
+            check_distinct_targets(&mcp.path, &mcp.resolved.target, &cli.resolved.target)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = verification {
+        if let Some(prior) = prior_record {
+            ctx.manifest.clients.insert(CLIENT.to_owned(), prior);
+            write_manifest(&ctx.manifest_file, &ctx.manifest)?;
+        }
+        return Err(error);
     }
 
     // Phase 3: apply both planned file changes, then delete only verified backups and update manifest.

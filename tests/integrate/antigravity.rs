@@ -1696,6 +1696,7 @@ fn concurrent_edit_aborts_without_writing_and_keeps_manifest_consistent() {
     write_config(&cli_set, orig_cli);
     assert_success(&run(&sb_cli, INSTALL));
     let installed_mcp = fs::read_to_string(&mcp_cli).unwrap();
+    let installed_manifest = fs::read(sb_cli.manifest_path()).unwrap();
     let out_cli_rm = command(&sb_cli, REMOVE)
         .env("PROXENOS_TEST_ANTIGRAVITY_CLI_CONCURRENT_EDIT", race_cli)
         .output()
@@ -1705,6 +1706,13 @@ fn concurrent_edit_aborts_without_writing_and_keeps_manifest_consistent() {
     assert_eq!(fs::read_to_string(&mcp_cli).unwrap(), installed_mcp);
     assert_eq!(fs::read_to_string(&cli_set).unwrap(), race_cli);
     assert!(cli_backup_path(&sb_cli).is_file());
+    assert_eq!(
+        fs::read(sb_cli.manifest_path()).unwrap(),
+        installed_manifest
+    );
+    assert_success(&run(&sb_cli, REMOVE));
+    assert_eq!(fs::read_to_string(&mcp_cli).unwrap(), orig_mcp);
+    assert_eq!(fs::read_to_string(&cli_set).unwrap(), race_cli);
 }
 
 #[test]
