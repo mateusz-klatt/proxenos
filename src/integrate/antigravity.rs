@@ -229,7 +229,15 @@ fn check_distinct_targets(
     mcp_target: &Path,
     cli_target: &Path,
 ) -> Result<(), IntegrateError> {
-    if mcp_target == cli_target {
+    let same_target = mcp_target == cli_target
+        || (mcp_target.try_exists().map_err(io_err(mcp_target))?
+            && cli_target.try_exists().map_err(io_err(cli_target))?
+            && crate::platform::same_open_file(
+                &super::open_regular_file(mcp_target, true)?.0,
+                &super::open_regular_file(cli_target, true)?.0,
+            )
+            .map_err(io_err(mcp_path))?);
+    if same_target {
         return Err(IntegrateError::Message(format!(
             "Refusing to modify {}: Antigravity MCP configuration and CLI settings resolve to the same file ({}).",
             mcp_path.display(),
@@ -303,10 +311,12 @@ fn rollback_pending_install(
     manifest_file: &Path,
     prior_record: Option<Value>,
     rollback_dirs: &[String],
-    new_backups: &[&Path],
+    new_backups: &[(&Path, String)],
 ) -> Result<(), IntegrateError> {
-    for backup in new_backups {
-        remove_if_exists(backup)?;
+    for (backup, digest) in new_backups {
+        if read_verified_backup(backup, digest)?.is_some() {
+            remove_if_exists(backup)?;
+        }
     }
     match prior_record {
         Some(prior) => {
@@ -374,12 +384,40 @@ struct PlannedRemoval {
     action: RemoveCommit,
 }
 
-fn apply_removal(plan: &PlannedRemoval) -> Result<(), IntegrateError> {
-    match &plan.action {
-        RemoveCommit::Unlink => remove_if_exists(&plan.path),
-        RemoveCommit::Write(bytes) => state::write_atomic(&plan.resolved.target, bytes, plan.mode)
-            .map_err(io_err(&plan.resolved.target)),
+impl PlannedRemoval {
+    fn stage(&self) -> Result<Option<state::StagedWrite>, IntegrateError> {
+        match &self.action {
+            RemoveCommit::Unlink => Ok(None),
+            RemoveCommit::Write(bytes) => {
+                state::stage_atomic(&self.resolved.target, bytes, self.mode)
+                    .map(Some)
+                    .map_err(io_err(&self.resolved.target))
+            }
+        }
     }
+
+    fn commit(&self, staged: Option<state::StagedWrite>) -> Result<(), IntegrateError> {
+        match staged {
+            Some(write) => write.commit().map_err(io_err(&self.resolved.target)),
+            None => remove_if_exists(&self.path),
+        }
+    }
+}
+
+fn partial_update(error: IntegrateError) -> IntegrateError {
+    IntegrateError::Message(format!(
+        "{error}\nAn Antigravity configuration file may already have changed. The ownership record remains for recovery. Retry `proxenos integrate antigravity` or `proxenos integrate antigravity --remove`.",
+    ))
+}
+
+#[cfg(feature = "test-tools")]
+fn check_permissions_commit() -> Result<(), IntegrateError> {
+    if std::env::var_os("PROXENOS_TEST_ANTIGRAVITY_FAIL_PERMISSIONS_COMMIT").is_some() {
+        return Err(partial_update(IntegrateError::Message(
+            "Injected failure while committing Antigravity CLI settings.".to_owned(),
+        )));
+    }
+    Ok(())
 }
 
 pub fn integrate_antigravity() -> Result<String, IntegrateError> {
@@ -571,13 +609,13 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
         state::plan_private_dir_tree(&ctx.state_dir, &backup_plan.backup_dir, &mut created_dirs)
             .map_err(io_err(&backup_plan.backup_dir))?;
     }
-    let rollback_dirs = created_dirs.clone();
     state::plan_private_dir_tree(gemini_config_root, config_dir, &mut created_dirs)
         .map_err(io_err(config_dir))?;
     if cli_writing.is_some() {
         state::plan_private_dir_tree(gemini_cli_root, cli_dir, &mut created_dirs)
             .map_err(io_err(cli_dir))?;
     }
+    let rollback_dirs = created_dirs.clone();
     let created_dirs = shared_created_dirs(
         &ctx.state_dir,
         &[config_dir, cli_dir],
@@ -618,7 +656,7 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
     // parent links, leaf targets, and file bytes for every file about to be modified before
     // mutating either user file; on failure, roll back cleanly while preserving the primary error.
     let mut new_backups = Vec::new();
-    let pre_commit = (|| -> Result<(), IntegrateError> {
+    let pre_commit = (|| -> Result<_, IntegrateError> {
         if backup_plan.need_backup {
             state::ensure_private_dir_tree(&ctx.state_dir, &backup_plan.backup_dir)
                 .map_err(io_err(&backup_plan.backup_dir))?;
@@ -626,7 +664,7 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
                 .as_deref()
                 .expect("backup requires an existing configuration");
             write_new_backup(&backup_plan.backup, source)?;
-            new_backups.push(backup_plan.backup.as_path());
+            new_backups.push((backup_plan.backup.as_path(), sha256_hex(source)));
         }
         if cli_backup_plan.need_backup {
             state::ensure_private_dir_tree(&ctx.state_dir, &cli_backup_plan.backup_dir)
@@ -635,12 +673,30 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
                 .as_deref()
                 .expect("backup requires existing CLI settings");
             write_new_backup(&cli_backup_plan.backup, source)?;
-            new_backups.push(cli_backup_plan.backup.as_path());
+            new_backups.push((cli_backup_plan.backup.as_path(), sha256_hex(source)));
         }
         state::ensure_private_dir_tree(&ctx.state_dir, &integrate_dir)
             .map_err(io_err(&integrate_dir))?;
         ctx.manifest.insert(CLIENT, &record);
         write_manifest(&ctx.manifest_file, &ctx.manifest)?;
+        let mcp_stage = writing
+            .as_ref()
+            .map(|bytes| {
+                state::ensure_private_dir_tree(gemini_config_root, config_dir)
+                    .map_err(io_err(config_dir))?;
+                state::stage_atomic(&ctx.resolved.target, bytes, orig_mode)
+                    .map_err(io_err(&ctx.resolved.target))
+            })
+            .transpose()?;
+        let cli_stage = cli_writing
+            .as_ref()
+            .map(|bytes| {
+                state::ensure_private_dir_tree(gemini_cli_root, cli_dir)
+                    .map_err(io_err(cli_dir))?;
+                state::stage_atomic(&cli_resolved.target, bytes, cli_orig_mode)
+                    .map_err(io_err(&cli_resolved.target))
+            })
+            .transpose()?;
         if writing.is_some() {
             #[cfg(feature = "test-tools")]
             apply_test_concurrent_edit(
@@ -669,29 +725,32 @@ pub fn integrate_antigravity() -> Result<String, IntegrateError> {
                 CLI_SETTINGS_LABEL,
             )?;
         }
-        Ok(())
+        check_distinct_targets(&ctx.path, &ctx.resolved.target, &cli_resolved.target)?;
+        Ok((mcp_stage, cli_stage))
     })();
-    if let Err(err) = pre_commit {
-        let _ = rollback_pending_install(
+    let (mcp_stage, cli_stage) = pre_commit.or_else(|error| {
+        rollback_pending_install(
             &mut ctx.manifest,
             &ctx.manifest_file,
             prior_record,
             &rollback_dirs,
             &new_backups,
-        );
-        return Err(err);
+        )
+        .and(Err(error))
+    })?;
+    if let Some(stage) = mcp_stage {
+        stage
+            .commit()
+            .map_err(io_err(&ctx.resolved.target))
+            .map_err(partial_update)?;
     }
-
-    if let Some(bytes) = &writing {
-        state::ensure_private_dir_tree(gemini_config_root, config_dir)
-            .map_err(io_err(config_dir))?;
-        state::write_atomic(&ctx.resolved.target, bytes, orig_mode)
-            .map_err(io_err(&ctx.resolved.target))?;
-    }
-    if let Some(bytes) = &cli_writing {
-        state::ensure_private_dir_tree(gemini_cli_root, cli_dir).map_err(io_err(cli_dir))?;
-        state::write_atomic(&cli_resolved.target, bytes, cli_orig_mode)
-            .map_err(io_err(&cli_resolved.target))?;
+    if let Some(stage) = cli_stage {
+        #[cfg(feature = "test-tools")]
+        check_permissions_commit()?;
+        stage
+            .commit()
+            .map_err(io_err(&cli_resolved.target))
+            .map_err(partial_update)?;
     }
 
     record.pending = false;
@@ -737,11 +796,7 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
     let recorded_backup = ctx.record.backup_path.as_deref() == Some(&backup_string);
     let verified_mcp_backup =
         if recorded_backup && let Some(expected_backup_sha) = ctx.record.backup_sha256.as_deref() {
-            read_verified_backup(
-                &backup,
-                expected_backup_sha,
-                Some(MAX_INTEGRATION_FILE_BYTES),
-            )?
+            read_verified_backup(&backup, expected_backup_sha)?
         } else {
             None
         };
@@ -752,11 +807,7 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
         && cli.backup_path.as_deref() == Some(&cli_backup_string)
         && let Some(expected_backup_sha) = cli.backup_sha256.as_deref()
     {
-        read_verified_backup(
-            &cli_backup,
-            expected_backup_sha,
-            Some(MAX_INTEGRATION_FILE_BYTES),
-        )?
+        read_verified_backup(&cli_backup, expected_backup_sha)?
     } else {
         None
     };
@@ -870,7 +921,17 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
         None
     };
 
-    // Phase 2: revalidate BOTH planned files before mutating either file.
+    // Phase 2: flush both replacement files, then revalidate before publishing either change.
+    let mcp_stage = mcp_plan
+        .as_ref()
+        .map(PlannedRemoval::stage)
+        .transpose()?
+        .flatten();
+    let cli_stage = cli_plan
+        .as_ref()
+        .map(PlannedRemoval::stage)
+        .transpose()?
+        .flatten();
     if let Some(plan) = &mcp_plan {
         #[cfg(feature = "test-tools")]
         apply_test_concurrent_edit(
@@ -899,13 +960,18 @@ pub fn remove_antigravity() -> Result<String, IntegrateError> {
             CLI_SETTINGS_LABEL,
         )?;
     }
+    if let (Some(mcp), Some(cli)) = (&mcp_plan, &cli_plan) {
+        check_distinct_targets(&mcp.path, &mcp.resolved.target, &cli.resolved.target)?;
+    }
 
     // Phase 3: apply both planned file changes, then delete only verified backups and update manifest.
     if let Some(plan) = &mcp_plan {
-        apply_removal(plan)?;
+        plan.commit(mcp_stage).map_err(partial_update)?;
     }
     if let Some(plan) = &cli_plan {
-        apply_removal(plan)?;
+        #[cfg(feature = "test-tools")]
+        check_permissions_commit()?;
+        plan.commit(cli_stage).map_err(partial_update)?;
     }
 
     let mut backups = Vec::new();

@@ -1897,14 +1897,28 @@ fn backup_integrity_bounded_regular_reads_alias_cleanup_and_doctor_safety_gating
     let installed_bk = fs::read_to_string(&path_bk).unwrap();
     let bk = backup_path(&sb_bk);
 
+    let manifest = fs::read(sb_bk.manifest_path()).unwrap();
+    let mut missing_digest: Value = serde_json::from_slice(&manifest).unwrap();
+    missing_digest["clients"]["antigravity"]
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("backup_sha256");
+    fs::write(sb_bk.manifest_path(), missing_digest.to_string()).unwrap();
+    let rerun_missing_digest = run(&sb_bk, INSTALL);
+    assert_eq!(rerun_missing_digest.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&rerun_missing_digest.stderr);
+    assert!(stderr.contains("no recorded digest"), "{stderr}");
+    assert_eq!(fs::read_to_string(&path_bk).unwrap(), installed_bk);
+    assert_eq!(fs::read_to_string(&bk).unwrap(), orig_bk);
+    fs::write(sb_bk.manifest_path(), manifest).unwrap();
+
     fs::write(&bk, "{\n  \"theme\": \"tampered\"\n}\n").unwrap();
-    let rm_tampered = run(&sb_bk, REMOVE);
-    assert_eq!(rm_tampered.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&rm_tampered.stderr).contains("backup contents changed"),
-        "{}",
-        String::from_utf8_lossy(&rm_tampered.stderr)
-    );
+    for args in [INSTALL, REMOVE] {
+        let tampered = run(&sb_bk, args);
+        assert_eq!(tampered.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&tampered.stderr);
+        assert!(stderr.contains("backup contents changed"), "{stderr}");
+    }
     assert_eq!(fs::read_to_string(&path_bk).unwrap(), installed_bk);
 
     fs::remove_file(&bk).unwrap();
@@ -2125,8 +2139,85 @@ fn backup_integrity_bounded_regular_reads_alias_cleanup_and_doctor_safety_gating
     assert_success(&run(&sb_doc, DOCTOR));
 }
 
+#[cfg(feature = "test-tools")]
 #[test]
-fn two_file_planning_duplicate_rule_size_caps_shared_target_and_legacy_backups() {
+fn interrupted_second_configuration_write_keeps_ownership_for_recovery() {
+    let sb = Sandbox::new();
+    let mcp_path = config_path(&sb);
+    let cli_path = cli_settings_path(&sb);
+    let mcp_original = "{\"user_mcp\": true}\n";
+    let cli_original = "{\"user_cli\": true}\n";
+    write_config(&mcp_path, mcp_original);
+    write_config(&cli_path, cli_original);
+
+    let fail_permissions = |args| {
+        command(&sb, args)
+            .env("PROXENOS_TEST_ANTIGRAVITY_FAIL_PERMISSIONS_COMMIT", "1")
+            .output()
+            .unwrap()
+    };
+    let failed = fail_permissions(INSTALL);
+    assert_eq!(failed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("configuration file may already have changed"),
+        "{stderr}"
+    );
+    assert!(read_json(&mcp_path)["mcpServers"]["proxenos"].is_object());
+    assert_eq!(fs::read_to_string(&cli_path).unwrap(), cli_original);
+    assert_eq!(
+        read_json(&sb.manifest_path())["clients"]["antigravity"]["pending"],
+        true
+    );
+
+    assert_success(&run(&sb, INSTALL));
+    assert_eq!(
+        read_json(&cli_path)["permissions"]["allow"],
+        json!(["mcp(proxenos/*)"])
+    );
+    let failed = fail_permissions(REMOVE);
+    assert_eq!(failed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("configuration file may already have changed"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), mcp_original);
+    assert_eq!(
+        read_json(&cli_path)["permissions"]["allow"],
+        json!(["mcp(proxenos/*)"])
+    );
+    assert!(sb.manifest_path().is_file());
+
+    assert_success(&run(&sb, REMOVE));
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), mcp_original);
+    assert_eq!(fs::read_to_string(&cli_path).unwrap(), cli_original);
+    assert!(!sb.manifest_path().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn fresh_install_requires_a_private_state_directory_before_writing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = Sandbox::new();
+    fs::create_dir_all(sb.state_dir()).unwrap();
+    fs::set_permissions(sb.state_dir(), fs::Permissions::from_mode(0o755)).unwrap();
+    let refused = run(&sb, INSTALL);
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("is not a private directory"), "{stderr}");
+    assert!(!sb.manifest_path().exists());
+    assert!(!config_path(&sb).exists());
+    assert!(!cli_settings_path(&sb).exists());
+
+    fs::set_permissions(sb.state_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_success(&run(&sb, INSTALL));
+    assert_success(&run(&sb, REMOVE));
+}
+
+#[test]
+fn two_file_planning_duplicate_rule_size_caps_and_shared_target() {
     // 1. Two-file planning on --remove: invalid settings.json or tampered CLI backup fails BEFORE
     // modifying mcp_config.json, and semantic removal never deletes a tampered backup.
     let sb = Sandbox::new();
@@ -2198,6 +2289,22 @@ fn two_file_planning_duplicate_rule_size_caps_shared_target_and_legacy_backups()
         assert!(!sb_same.manifest_path().exists());
     }
 
+    // Distinct names on disk can still refer to the same file.
+    let sb_link = Sandbox::new();
+    let mcp_path = config_path(&sb_link);
+    let cli_path = cli_settings_path(&sb_link);
+    let original = "{\"user\": true}\n";
+    write_config(&cli_path, original);
+    fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+    fs::hard_link(&cli_path, &mcp_path).unwrap();
+    let refused = run(&sb_link, INSTALL);
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("resolve to the same file"), "{stderr}");
+    assert_eq!(fs::read_to_string(&mcp_path).unwrap(), original);
+    assert_eq!(fs::read_to_string(&cli_path).unwrap(), original);
+    assert!(!sb_link.manifest_path().exists());
+
     // 4. Compact valid JSON (<1 MiB) that pretty-prints to >1 MiB is refused before writing
     // either Antigravity file, while >1 MiB Claude Code settings continue to work.
     let compact_expanding = format!("{{\"items\":[{}0]}}", "0,".repeat(180_000));
@@ -2230,72 +2337,14 @@ fn two_file_planning_duplicate_rule_size_caps_shared_target_and_legacy_backups()
         big_claude
     );
 
-    // 5. Legacy pre-digest Claude Code and Codex manifests (no backup_sha256) remove semantically
-    // and leave the unverifiable legacy backup untouched on disk with a note.
-    let sb_leg_claude = Sandbox::new();
-    write_config(&sb_leg_claude.settings_path(), "{\n  \"keep\": true\n}\n");
-    assert_success(&run(&sb_leg_claude, CLAUDE_INSTALL));
-    let mut leg_claude_manifest = read_json(&sb_leg_claude.manifest_path());
-    leg_claude_manifest["clients"]["claude-code"]
-        .as_object_mut()
-        .unwrap()
-        .shift_remove("backup_sha256");
-    fs::write(
-        sb_leg_claude.manifest_path(),
-        format!(
-            "{}\n",
-            serde_json::to_string_pretty(&leg_claude_manifest).unwrap()
-        ),
-    )
-    .unwrap();
-    let out_leg_claude = run(&sb_leg_claude, CLAUDE_REMOVE);
-    assert_success(&out_leg_claude);
-    assert!(
-        String::from_utf8_lossy(&out_leg_claude.stdout).contains("Left legacy backup"),
-        "{}",
-        String::from_utf8_lossy(&out_leg_claude.stdout)
-    );
-    assert!(sb_leg_claude.backup_path().is_file());
-    assert_eq!(
-        read_json(&sb_leg_claude.settings_path()),
-        json!({ "keep": true })
-    );
-
-    let sb_leg_codex = Sandbox::new();
-    let codex_cfg = sb_leg_codex.home.join(".codex").join("config.toml");
-    write_config(&codex_cfg, "model = 'keep'\n");
-    assert_success(&run(&sb_leg_codex, CODEX_INSTALL));
-    let mut leg_codex_manifest = read_json(&sb_leg_codex.manifest_path());
-    leg_codex_manifest["clients"]["codex"]
-        .as_object_mut()
-        .unwrap()
-        .shift_remove("backup_sha256");
-    fs::write(
-        sb_leg_codex.manifest_path(),
-        format!(
-            "{}\n",
-            serde_json::to_string_pretty(&leg_codex_manifest).unwrap()
-        ),
-    )
-    .unwrap();
-    let codex_bk = sb_leg_codex
-        .state_dir()
-        .join("integrate")
-        .join("backups")
-        .join("codex-config.toml");
-    let out_leg_codex = run(&sb_leg_codex, CODEX_REMOVE);
-    assert_success(&out_leg_codex);
-    assert!(
-        String::from_utf8_lossy(&out_leg_codex.stdout).contains("Left legacy backup"),
-        "{}",
-        String::from_utf8_lossy(&out_leg_codex.stdout)
-    );
-    assert!(codex_bk.is_file());
-    assert!(
-        fs::read_to_string(&codex_cfg)
-            .unwrap()
-            .contains("model = 'keep'")
-    );
+    // 5. Codex also accepts and byte-restores a configuration larger than the Antigravity cap.
+    let sb_big_codex = Sandbox::new();
+    let codex_config = sb_big_codex.home.join(".codex/config.toml");
+    let big_codex = format!("model = 'keep'\n# {}\n", "x".repeat(1024 * 1024 + 64));
+    write_config(&codex_config, &big_codex);
+    assert_success(&run(&sb_big_codex, CODEX_INSTALL));
+    assert_success(&run(&sb_big_codex, CODEX_REMOVE));
+    assert_eq!(fs::read_to_string(&codex_config).unwrap(), big_codex);
 
     // 7. Removing after a recorded created_dir was already deleted skips it cleanly and still
     // removes the remaining owned directories and manifest.

@@ -28,6 +28,12 @@ use crate::supervise::cleanup::{TemporaryFile, remove_files_blocking};
 use crate::supervise::{Accounting, Ending, StartError, finish_reap};
 
 const GRACE: Duration = Duration::from_secs(3);
+
+pub fn same_open_file(left: &fs::File, right: &fs::File) -> io::Result<bool> {
+    let left = left.metadata()?;
+    let right = right.metadata()?;
+    Ok((left.dev(), left.ino()) == (right.dev(), right.ino()))
+}
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(target_os = "macos")]
 // Bound the SIGCHLD wait when XNU returns EPERM during leader teardown: long enough for the

@@ -104,8 +104,6 @@ pub struct ClientRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backup_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_written_sha256: Option<String>,
     pub entries: RecordedEntries,
     pub files: Vec<String>,
@@ -289,6 +287,7 @@ fn require_regular_backup(meta: &fs::Metadata, backup: &Path) -> Result<(), Inte
 fn check_existing_backup(
     backup: &Path,
     recorded_backup: Option<&str>,
+    recorded_digest: Option<&str>,
 ) -> Result<(bool, String), IntegrateError> {
     let backup_string = state::path_string(backup).map_err(io_err(backup))?;
     let Some(meta) = symlink_metadata_optional(backup)? else {
@@ -301,7 +300,16 @@ fn check_existing_backup(
         )));
     }
     require_regular_backup(&meta, backup)?;
-    Ok((true, backup_string))
+    let expected = recorded_digest.ok_or_else(|| {
+        IntegrateError::Message(format!(
+            "Backup {} has no recorded digest.",
+            backup.display()
+        ))
+    })?;
+    Ok((
+        read_verified_backup(backup, expected)?.is_some(),
+        backup_string,
+    ))
 }
 
 fn write_new_backup(path: &Path, content: &[u8]) -> Result<(), IntegrateError> {
@@ -327,7 +335,6 @@ fn write_new_backup(path: &Path, content: &[u8]) -> Result<(), IntegrateError> {
 fn read_verified_backup(
     backup: &Path,
     expected_sha256: &str,
-    max_bytes: Option<u64>,
 ) -> Result<Option<Vec<u8>>, IntegrateError> {
     let Some(meta) = symlink_metadata_optional(backup)? else {
         return Ok(None);
@@ -345,20 +352,14 @@ fn read_verified_backup(
         &mut options,
         windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
     );
-    let mut file = options.open(backup).map_err(io_err(backup))?;
+    let file = options.open(backup).map_err(io_err(backup))?;
     let opened_meta = file.metadata().map_err(io_err(backup))?;
     require_regular_backup(&opened_meta, backup)?;
     let mut bytes = Vec::new();
-    if let Some(limit) = max_bytes {
-        file.take(limit + 1)
-            .read_to_end(&mut bytes)
-            .map_err(io_err(backup))?;
-    } else {
-        file.read_to_end(&mut bytes).map_err(io_err(backup))?;
-    }
-    if max_bytes.is_some_and(|limit| bytes.len() as u64 > limit)
-        || sha256_hex(&bytes) != expected_sha256
-    {
+    file.take(MAX_INTEGRATION_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_err(backup))?;
+    if bytes.len() as u64 > MAX_INTEGRATION_FILE_BYTES || sha256_hex(&bytes) != expected_sha256 {
         return Err(IntegrateError::Message(format!(
             "Refusing to restore backup {}: backup contents changed after integrate.",
             backup.display()
@@ -448,7 +449,11 @@ fn plan_settings_backup(
 ) -> Result<BackupPlan, IntegrateError> {
     let backup_dir = backups_dir(state_dir);
     let backup = backup_dir.join(backup_name);
-    let (backup_exists, backup_string) = check_existing_backup(&backup, existing_backup_path)?;
+    let (backup_exists, backup_string) = check_existing_backup(
+        &backup,
+        existing_backup_path,
+        existing_backup_sha256.as_deref(),
+    )?;
     let need_backup = !backup_exists && can_take_backup;
     let backup_path = (backup_exists || need_backup).then_some(backup_string);
     let backup_sha256 = if need_backup {
@@ -678,11 +683,10 @@ fn require_regular_file(
     Ok(())
 }
 
-fn read_regular_file(
+fn open_regular_file(
     path: &Path,
-    max_bytes: Option<u64>,
     no_follow: bool,
-) -> Result<(Vec<u8>, fs::Metadata), IntegrateError> {
+) -> Result<(fs::File, fs::Metadata), IntegrateError> {
     let meta = if no_follow {
         fs::symlink_metadata(path)
     } else {
@@ -708,9 +712,18 @@ fn read_regular_file(
             windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
         );
     }
-    let mut file = options.open(path).map_err(io_err(path))?;
+    let file = options.open(path).map_err(io_err(path))?;
     let opened_meta = file.metadata().map_err(io_err(path))?;
     require_regular_file(&opened_meta, path, no_follow)?;
+    Ok((file, opened_meta))
+}
+
+fn read_regular_file(
+    path: &Path,
+    max_bytes: Option<u64>,
+    no_follow: bool,
+) -> Result<(Vec<u8>, fs::Metadata), IntegrateError> {
+    let (mut file, opened_meta) = open_regular_file(path, no_follow)?;
     let mut bytes = Vec::new();
     if let Some(limit) = max_bytes {
         file.take(limit + 1)
@@ -839,9 +852,7 @@ fn load_manifest(path: &Path) -> Result<(Manifest, Option<fs::Metadata>), Integr
 
 fn load_trusted_manifest(state_dir: &Path, path: &Path) -> Result<Manifest, IntegrateError> {
     let (manifest, meta) = load_manifest(path)?;
-    if !manifest.clients.is_empty() {
-        require_private_state_and_manifest(state_dir, path, meta.as_ref())?;
-    }
+    require_private_state_and_manifest(state_dir, path, meta.as_ref())?;
     Ok(manifest)
 }
 
@@ -1076,6 +1087,21 @@ fn parse_json_object(
     Ok(object)
 }
 
+fn parse_settings(path: &Path, bytes: &[u8]) -> Result<Map<String, Value>, IntegrateError> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|err| {
+        IntegrateError::Message(format!(
+            "Could not parse Claude Code settings {}: {err}",
+            path.display()
+        ))
+    })?;
+    value.as_object().cloned().ok_or_else(|| {
+        IntegrateError::Message(format!(
+            "Claude Code settings {} must be a JSON object.",
+            path.display()
+        ))
+    })
+}
+
 fn section_object<'a>(
     settings: &'a Map<String, Value>,
     key: &str,
@@ -1189,7 +1215,7 @@ pub fn integrate_claude_code() -> Result<String, IntegrateError> {
     let (mut settings_map, orig_bytes, orig_mode) =
         match read_optional_unbounded(&resolved_settings.target)? {
             Some(data) => (
-                parse_json_object("Claude Code settings", &settings_path, &data.bytes)?,
+                parse_settings(&settings_path, &data.bytes)?,
                 Some(data.bytes),
                 data.mode,
             ),
@@ -1233,7 +1259,7 @@ pub fn integrate_claude_code() -> Result<String, IntegrateError> {
     let plugin_meta_dir = plugin_dir.join(".claude-plugin");
 
     let bfile = backup_path(&state_dir);
-    let bfile_exists = symlink_metadata_optional(&bfile)?.is_some();
+    let bfile_exists = bfile.exists();
     let need_backup = !bfile_exists
         && existing
             .as_ref()
@@ -1241,23 +1267,6 @@ pub fn integrate_claude_code() -> Result<String, IntegrateError> {
         && orig_bytes.is_some();
     let backup = if bfile_exists || need_backup {
         Some(state::path_string(&bfile).map_err(io_err(&bfile))?)
-    } else {
-        None
-    };
-    let backup_sha256 = if need_backup {
-        Some(sha256_hex(
-            orig_bytes
-                .as_deref()
-                .expect("backup requires existing settings"),
-        ))
-    } else if bfile_exists {
-        match &existing {
-            Some(record) => record.backup_sha256.clone(),
-            None => {
-                let (bytes, _) = read_regular_file(&bfile, None, true)?;
-                Some(sha256_hex(&bytes))
-            }
-        }
     } else {
         None
     };
@@ -1333,7 +1342,6 @@ pub fn integrate_claude_code() -> Result<String, IntegrateError> {
         created_extra_known_marketplaces: created_ekm,
         created_enabled_plugins: created_ep,
         backup_path: backup,
-        backup_sha256,
         settings_written_sha256: if will_write_settings {
             None
         } else {
@@ -1347,23 +1355,23 @@ pub fn integrate_claude_code() -> Result<String, IntegrateError> {
         created_dirs,
     };
 
-    // Write any new backup before claiming it in the pending manifest, and persist the pending
-    // manifest before creating settings or marketplace files so interrupted writes remain
-    // recoverable without ever claiming an unwritten backup.
+    // Ensure only `<state_dir>/integrate` for the manifest and persist the pending manifest
+    // before taking backups or creating the settings or marketplace directories, so an
+    // interrupted write never strands directories or entries as foreign.
+    state::ensure_private_dir_tree(&state_dir, &integrate_dir).map_err(io_err(&integrate_dir))?;
+    manifest.insert(CLIENT_CLAUDE_CODE, &record);
+    write_manifest(&manifest_file, &manifest)?;
+
     let took_backup = if need_backup {
         state::ensure_private_dir_tree(&state_dir, &backups_dir).map_err(io_err(&backups_dir))?;
         let bytes = orig_bytes
             .as_deref()
             .expect("backup requires existing settings");
-        write_new_backup(&bfile, bytes)?;
+        state::write_atomic(&bfile, bytes, None).map_err(io_err(&bfile))?;
         true
     } else {
         false
     };
-
-    state::ensure_private_dir_tree(&state_dir, &integrate_dir).map_err(io_err(&integrate_dir))?;
-    manifest.insert(CLIENT_CLAUDE_CODE, &record);
-    write_manifest(&manifest_file, &manifest)?;
 
     state::ensure_private_dir_tree(claude_dir, claude_dir).map_err(io_err(claude_dir))?;
     state::ensure_private_dir_tree(&state_dir, &marketplace_meta_dir)
@@ -1511,32 +1519,22 @@ pub fn remove_claude_code() -> Result<String, IntegrateError> {
         &resolved_settings,
         settings_path,
     )?;
-    let verified_backup = match (
-        record.backup_path.as_deref(),
-        record.backup_sha256.as_deref(),
-    ) {
-        (Some(backup_path), Some(expected_backup_sha)) => {
-            read_verified_backup(Path::new(backup_path), expected_backup_sha, None)?
-                .map(|bytes| (backup_path, bytes))
-        }
-        _ => None,
-    };
     let mut refused = Vec::new();
     if let Some(data) = read_optional_unbounded(&resolved_settings.target)? {
-        let restore_bytes = if record.settings_written_sha256.as_deref()
-            == Some(&sha256_hex(&data.bytes))
-            && let Some((_, original_bytes)) = &verified_backup
+        let restore_bytes = if let (Some(expected), Some(backup_path)) = (
+            record.settings_written_sha256.as_deref(),
+            record.backup_path.as_deref(),
+        ) && expected == sha256_hex(&data.bytes)
         {
-            Some(original_bytes.as_slice())
+            read_optional_unbounded(Path::new(backup_path))?.map(|file| file.bytes)
         } else {
             None
         };
         if let Some(original_bytes) = restore_bytes {
-            state::write_atomic(&resolved_settings.target, original_bytes, data.mode)
+            state::write_atomic(&resolved_settings.target, &original_bytes, data.mode)
                 .map_err(io_err(&resolved_settings.target))?;
         } else {
-            let mut settings_map =
-                parse_json_object("Claude Code settings", settings_path, &data.bytes)?;
+            let mut settings_map = parse_settings(settings_path, &data.bytes)?;
             let _ = section_object(&settings_map, "extraKnownMarketplaces", settings_path)?;
             let _ = section_object(&settings_map, "enabledPlugins", settings_path)?;
 
@@ -1579,32 +1577,24 @@ pub fn remove_claude_code() -> Result<String, IntegrateError> {
     for file in &record.files {
         remove_if_exists(Path::new(file))?;
     }
-    let backups: Vec<&str> = verified_backup
-        .as_ref()
-        .map(|(path, _)| *path)
-        .into_iter()
-        .collect();
-    finish_client_removal(
-        &mut manifest,
-        &manifest_file,
-        CLIENT_CLAUDE_CODE,
-        &record.created_dirs,
-        &backups,
-    )?;
+    if let Some(backup) = &record.backup_path {
+        remove_if_exists(Path::new(backup))?;
+    }
+
+    manifest.clients.remove(CLIENT_CLAUDE_CODE);
+    if manifest.clients.is_empty() {
+        remove_if_exists(&manifest_file)?;
+    } else {
+        write_manifest(&manifest_file, &manifest)?;
+    }
+
+    for dir in record.created_dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
 
     if !refused.is_empty() {
         return Err(IntegrateError::Message(refused.join("\n")));
     }
 
-    let mut message = "Removed Proxenos Claude Code integration.\n".to_owned();
-    if let Some(legacy_backup) = record
-        .backup_path
-        .as_deref()
-        .filter(|_| record.backup_sha256.is_none())
-    {
-        message.push_str(&format!(
-            "Left legacy backup {legacy_backup} in place because the manifest has no backup digest.\n"
-        ));
-    }
-    Ok(message)
+    Ok("Removed Proxenos Claude Code integration.\n".to_owned())
 }

@@ -472,14 +472,48 @@ fn ensure_one_private_dir(dir: &Path) -> io::Result<()> {
 /// On Unix, files Proxenos owns use mode `0600`; when `preserve_mode` is `Some(mode)`, that
 /// permission mode is applied instead to preserve an existing user file's permissions.
 pub fn write_atomic(path: &Path, content: &[u8], preserve_mode: Option<u32>) -> io::Result<()> {
-    install_atomic(path, content, preserve_mode)?;
-    #[cfg(unix)]
-    fs::File::open(path.parent().expect("atomic target has a parent directory"))?.sync_all()?;
-    Ok(())
+    stage_atomic(path, content, preserve_mode)?.commit()
 }
 
 /// Flushes the staged file and replaces the target. The caller handles directory durability.
 pub fn install_atomic(path: &Path, content: &[u8], preserve_mode: Option<u32>) -> io::Result<()> {
+    stage_atomic(path, content, preserve_mode)?.replace()
+}
+
+/// A flushed temporary file in the target directory. Dropping it abandons the write.
+pub struct StagedWrite {
+    target: PathBuf,
+    temp: Option<PathBuf>,
+}
+
+impl StagedWrite {
+    fn replace(&mut self) -> io::Result<()> {
+        fs::rename(self.temp.as_ref().expect("write is staged"), &self.target)?;
+        self.temp = None;
+        Ok(())
+    }
+
+    pub fn commit(mut self) -> io::Result<()> {
+        self.replace()?;
+        #[cfg(unix)]
+        fs::File::open(self.target.parent().expect("atomic target has a parent"))?.sync_all()?;
+        Ok(())
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if let Some(temp) = &self.temp {
+            let _ = fs::remove_file(temp);
+        }
+    }
+}
+
+pub fn stage_atomic(
+    path: &Path,
+    content: &[u8],
+    preserve_mode: Option<u32>,
+) -> io::Result<StagedWrite> {
     let parent = path.parent().expect("atomic target has a parent directory");
     let temp = parent.join(format!(".proxenos.tmp.{}", Uuid::new_v4()));
     let mut options = fs::OpenOptions::new();
@@ -490,7 +524,7 @@ pub fn install_atomic(path: &Path, content: &[u8], preserve_mode: Option<u32>) -
     let _ = preserve_mode;
 
     let mut file = options.open(&temp)?;
-    let write_and_rename = || -> io::Result<()> {
+    let result = (|| -> io::Result<()> {
         #[cfg(unix)]
         if let Some(mode) = preserve_mode {
             use std::os::unix::fs::PermissionsExt;
@@ -501,15 +535,14 @@ pub fn install_atomic(path: &Path, content: &[u8], preserve_mode: Option<u32>) -
         if std::env::var_os("PROXENOS_TEST_SESSION_FILE_SYNC_ERROR").is_some() {
             return Err(io::Error::other("injected staged file sync error"));
         }
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)
+        file.sync_all()
+    })();
+    drop(file);
+    let staged = StagedWrite {
+        target: path.to_owned(),
+        temp: Some(temp),
     };
-    let result = write_and_rename();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    result.map(|()| staged)
 }
 
 #[cfg(test)]

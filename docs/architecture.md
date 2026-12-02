@@ -1245,8 +1245,9 @@ Proxenos edits `mcpServers.proxenos` directly in `mcp_config.json` rather than s
 
 Proxenos resolves `<HOME>/.gemini/config` and `<HOME>/.gemini/antigravity-cli` through existing
 directory links (matching Codex's default-directory binding), refuses retargeted or dangling parent
-directory links on rerun, `--remove`, and `doctor`, and refuses if both files resolve to the same
-target. It reads Antigravity configuration and settings files as bounded regular files (up to
+directory links on rerun, `--remove`, and `doctor`, and refuses if both files refer to the same
+target. It compares existing files by their filesystem identity, which detects hard links and
+alternate path spellings on case-insensitive volumes. It reads Antigravity configuration and settings files as bounded regular files (up to
 1 MiB, non-blocking on Unix so special files such as FIFOs fail closed instead of hanging), checks
 that serialized output stays within 1 MiB before writing, and requires strict, value-lossless JSON
 (refusing JSONC comments, trailing commas, UTF-8 BOMs, duplicate keys, and numbers that do not
@@ -1254,16 +1255,18 @@ round-trip losslessly before writing anything; semantic edits may reformat white
 preserving key order and all JSON values, and verbatim byte restoration uses the verified backup
 when unchanged). Both files and their recorded backups are validated before either file is modified
 during install or `--remove`, and `manifest.json` is opened without following symlinks or Windows
-reparse points after verifying private state-directory safety before trusting ownership. It writes
+reparse points. Integration requires private state directories before the first write and verifies
+the manifest before trusting ownership. It writes
 `mcpServers.proxenos` in `mcp_config.json` with `command` set to the invoked absolute binary path
 and `args` set to `["mcp", "--client", "antigravity"]`, records ownership under
 `clients.antigravity`, saves any pre-existing `mcp_config.json` verbatim via atomic no-clobber
 creation to `<state_dir>/integrate/backups/antigravity-mcp-config.json` alongside its SHA-256
 digest before claiming backup ownership in the manifest, preserves unrelated keys and key order,
 and restores the verified non-symlink backup verbatim on `--remove` while the file matches the
-bytes Proxenos wrote when taking the backup (editing semantically otherwise, removing at most one
-owned `"mcp(proxenos/*)"` rule copy, refusing if a recorded backup was tampered with or replaced by
-a symlink or directory, and leaving legacy pre-digest Claude/Codex backups untouched on disk).
+bytes Proxenos wrote when taking the backup. Otherwise it edits semantically and removes at most
+one owned `"mcp(proxenos/*)"` rule copy. Install and removal refuse a recorded Antigravity backup
+with changed contents or one replaced by a symlink or directory. The Claude Code and Codex
+backup protocols above still apply to those clients.
 
 For headless `agy -p`, Proxenos also manages `"mcp(proxenos/*)"` in `permissions.allow` inside
 `~/.gemini/antigravity-cli/settings.json` (inferred `%USERPROFILE%\.gemini\antigravity-cli\settings.json`
@@ -1275,11 +1278,15 @@ success). `integrate antigravity` backs up any pre-existing `settings.json` verb
 `"mcp(proxenos/*)"` idempotently without claiming ownership when the rule already existed, refuses
 non-object `permissions` or non-array `permissions.allow`, and removes only the owned rule and
 created containers (`allow`, `permissions`, `settings.json`, and empty directories) on `--remove`.
-Immediately before writing either file on install (and immediately before replacing or unlinking on
-`--remove`, after staging replacement bytes), Proxenos revalidates logical parent directory links,
-leaf symlink targets, and file bytes and aborts without modifying user files if anything changed
-concurrently (rolling back any pending manifest or new backups created by that install call while
-preserving the primary error). When Antigravity is integrated, `doctor` performs a read-only
+Proxenos stages and flushes both replacement files before revalidating the logical parent links,
+leaf targets, and bytes of the files it is about to edit. It publishes only after those checks
+pass. Each replacement is atomic on its own. The two configuration files cannot be committed
+together, and edits by another process can still race the final checks. If a commit fails, one
+file may already have changed. The error says so and the ownership record stays available for
+a retry of install or `--remove`. When a check fails before either commit, Proxenos rolls back
+the pending install and removes new backups whose contents it can verify.
+
+When Antigravity is integrated, `doctor` performs a read-only
 `antigravity.permissions` check that reports `ok` when `"mcp(proxenos/*)"` is present in
 `permissions.allow` (noting that a matching `permissions.deny` rule can still block MCP tools) and
 warns (never failing the run and never printing the settings file's contents) when that file is

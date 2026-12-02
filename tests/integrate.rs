@@ -1929,9 +1929,8 @@ fn failed_integrate_on_unwritable_integrate_dir_recovers_on_rerun_and_remove() {
 
 #[test]
 fn failed_backup_after_pending_manifest_recovers_on_rerun_and_remove() {
-    // Variant 1: backup dir creation fails before writing the pending manifest because a file
-    // occupies <state>/integrate/backups. Clearing the blocker lets rerun take the backup and
-    // succeed cleanly without leaving a premature pending manifest.
+    // Variant 1: pending manifest succeeds, backup dir creation fails because a file occupies
+    // <state>/integrate/backups. Clearing the blocker lets rerun take the backup and succeed.
     let sb = Sandbox::new();
     let original = "{\n  \"theme\": \"dark\"\n}\n";
     fs::create_dir_all(sb.settings_path().parent().unwrap()).unwrap();
@@ -1949,7 +1948,8 @@ fn failed_backup_after_pending_manifest_recovers_on_rerun_and_remove() {
 
     let failed = sb.run(&["integrate", "claude-code"]);
     assert_eq!(failed.status.code(), Some(1));
-    assert!(!sb.manifest_path().exists());
+    let pending_manifest = read_json(&sb.manifest_path());
+    assert_eq!(pending_manifest["clients"]["claude-code"]["pending"], true);
     assert!(!sb.marketplace_dir().exists());
     assert_eq!(fs::read_to_string(sb.settings_path()).unwrap(), original);
 
@@ -1980,7 +1980,7 @@ fn failed_backup_after_pending_manifest_recovers_on_rerun_and_remove() {
     assert!(!sb.manifest_path().exists());
     assert!(!sb.backup_path().exists());
 
-    // Variant 2: --remove directly after a failed backup leaves settings untouched and no manifest.
+    // Variant 2: --remove directly after a failed backup cleans up the pending manifest cleanly.
     let sb2 = Sandbox::new();
     fs::create_dir_all(sb2.settings_path().parent().unwrap()).unwrap();
     fs::write(sb2.settings_path(), original).unwrap();
@@ -1999,7 +1999,10 @@ fn failed_backup_after_pending_manifest_recovers_on_rerun_and_remove() {
         sb2.run(&["integrate", "claude-code"]).status.code(),
         Some(1)
     );
-    assert!(!sb2.manifest_path().exists());
+    assert_eq!(
+        read_json(&sb2.manifest_path())["clients"]["claude-code"]["pending"],
+        true
+    );
 
     fs::remove_file(&backups_blocker2).unwrap();
     let rm2 = sb2.run(&["integrate", "claude-code", "--remove"]);

@@ -31,6 +31,32 @@ use crate::supervise::cleanup::{self, TemporaryFile};
 use crate::supervise::{Accounting, StartError, finish_reap};
 
 const METHOD: &str = "windows_job_totals";
+
+pub fn same_open_file(left: &fs::File, right: &fs::File) -> io::Result<bool> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    fn identity(file: &fs::File) -> io::Result<(u64, [u8; 16])> {
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: the File owns a valid handle and info gives the API a writable FILE_ID_INFO
+        // buffer with exactly the supplied size for the duration of this call.
+        let success = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        (success != 0)
+            .then_some((info.VolumeSerialNumber, info.FileId.Identifier))
+            .ok_or_else(io::Error::last_os_error)
+    }
+
+    Ok(identity(left)? == identity(right)?)
+}
+
 const CAVEATS: &[&str] = &[
     "Peak memory is the job's peak committed memory across all processes assigned to the job.",
     "A memory limit asks Windows to refuse allocations above the job limit; the CLI may fail on allocation failure or carry on.",

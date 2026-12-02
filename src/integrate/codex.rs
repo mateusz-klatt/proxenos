@@ -9,12 +9,10 @@ use serde_json::Value as JsonValue;
 use toml_edit::{Array, Document, InlineTable, Item, RawString, TableLike, Value};
 
 use super::{
-    FileData, IntegrateError, MCP_SERVER_NAME, Manifest, ResolvedSettingsPath, ServerRecordFields,
-    ServerRegistration, backups_dir, begin_client_install, begin_client_remove,
-    check_settings_location, commit_client_install, finish_client_removal, io_err,
-    open_registered_settings, parse_validated_record, pending_previous_registration,
-    plan_settings_backup, read_optional, read_verified_backup, remove_if_exists, sha256_hex,
-    shared_created_dirs, write_manifest, write_new_backup,
+    FileData, IntegrateError, MCP_SERVER_NAME, Manifest, ResolvedSettingsPath,
+    check_settings_path_unchanged, check_settings_target_unchanged, io_err, load_trusted_manifest,
+    manifest_path, read_optional_unbounded, remove_if_exists, resolve_settings_target, sha256_hex,
+    shared_created_dirs, verify_state_dirs_non_link, write_manifest,
 };
 use crate::state;
 
@@ -24,24 +22,36 @@ const SERVERS: &str = "mcp_servers";
 const ARGS: &[&str] = &["mcp", "--client", "codex"];
 const NOT_INSTALLED: &str = "Codex integration is not installed; nothing to remove.\n";
 
-fn entry_matches(entry: &ServerRegistration, item: &Item) -> bool {
-    let Some(table) = item.as_table_like() else {
-        return false;
-    };
-    table.len() == 2
-        && table.get("command").and_then(Item::as_str) == Some(&entry.command)
-        && table
-            .get("args")
-            .and_then(Item::as_array)
-            .is_some_and(|args| {
-                args.iter()
-                    .map(Value::as_str)
-                    .eq(entry.args.iter().map(|arg| Some(arg.as_str())))
-            })
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Registration {
+    command: String,
+    args: Vec<String>,
 }
 
-fn entry_arguments(entry: &ServerRegistration) -> Array {
-    entry.args.iter().cloned().map(Value::from).collect()
+impl Registration {
+    fn is_valid(&self) -> bool {
+        Path::new(&self.command).is_absolute() && self.args == ARGS
+    }
+
+    fn matches(&self, item: &Item) -> bool {
+        let Some(table) = item.as_table_like() else {
+            return false;
+        };
+        table.len() == 2
+            && table.get("command").and_then(Item::as_str) == Some(&self.command)
+            && table
+                .get("args")
+                .and_then(Item::as_array)
+                .is_some_and(|args| {
+                    args.iter()
+                        .map(Value::as_str)
+                        .eq(self.args.iter().map(|arg| Some(arg.as_str())))
+                })
+    }
+
+    fn arguments(&self) -> Array {
+        self.args.iter().cloned().map(Value::from).collect()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -58,13 +68,11 @@ struct Record {
     settings_symlink_target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     backup_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    backup_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     settings_written_sha256: Option<String>,
-    entries: ServerRegistration,
+    entries: Registration,
     #[serde(skip_serializing_if = "Option::is_none")]
-    previous_entries: Option<ServerRegistration>,
+    previous_entries: Option<Registration>,
     created_dirs: Vec<String>,
 }
 
@@ -75,47 +83,60 @@ impl Record {
         path_string: &str,
         resolved: &ResolvedSettingsPath,
     ) -> Result<(), IntegrateError> {
-        check_settings_location(
-            DISPLAY_NAME,
-            path,
-            path_string,
-            &self.settings_path,
+        check_settings_path_unchanged(DISPLAY_NAME, &self.settings_path, path_string)?;
+        check_settings_target_unchanged(
             self.settings_is_symlink,
             self.settings_symlink_target.as_deref(),
             resolved,
-        )
+            path,
+        )?;
+        if self.settings_is_symlink && resolved.symlink_target.is_none() {
+            return Err(IntegrateError::Message(format!(
+                "Refusing to modify {}: settings symlink is missing.",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 
     fn owns(&self, item: &Item) -> bool {
-        entry_matches(&self.entries, item)
+        self.entries.matches(item)
             || (self.pending
                 && self
                     .previous_entries
                     .as_ref()
-                    .is_some_and(|entry| entry_matches(entry, item)))
+                    .is_some_and(|entry| entry.matches(item)))
     }
 }
 
 fn read_record(value: &JsonValue) -> Result<Record, IntegrateError> {
-    parse_validated_record(value, DISPLAY_NAME, CLIENT, ARGS, |record: &Record| {
-        ServerRecordFields {
-            client: &record.client,
-            pending: record.pending,
-            binary_path: &record.binary_path,
-            entries: &record.entries,
-            previous_entries: record.previous_entries.as_ref(),
-        }
-    })
+    let record: Record = serde_json::from_value(value.clone()).map_err(|error| {
+        IntegrateError::Message(format!("Could not parse Codex integration record: {error}"))
+    })?;
+    if record.client != CLIENT
+        || !record.entries.is_valid()
+        || record.binary_path != record.entries.command
+        || record.previous_entries.as_ref().is_some_and(|previous| {
+            !record.pending || !previous.is_valid() || previous.command == record.entries.command
+        })
+    {
+        return Err(IntegrateError::Message(
+            "Codex integration manifest contains an invalid command or arguments.".to_owned(),
+        ));
+    }
+    Ok(record)
 }
 
 fn manifest_record(manifest: &Manifest) -> Result<Option<Record>, IntegrateError> {
     manifest.clients.get(CLIENT).map(read_record).transpose()
 }
 
-const BACKUP_FILE_NAME: &str = "codex-config.toml";
+fn backups_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("integrate").join("backups")
+}
 
 fn backup_file(state_dir: &Path) -> PathBuf {
-    backups_dir(state_dir).join(BACKUP_FILE_NAME)
+    backups_dir(state_dir).join("codex-config.toml")
 }
 
 fn config_path() -> Result<PathBuf, IntegrateError> {
@@ -129,7 +150,7 @@ fn read_config(path: &Path) -> Result<Option<FileData>, IntegrateError> {
             path.display()
         )));
     }
-    read_optional(path)
+    read_optional_unbounded(path)
 }
 
 fn parse_config<'a>(
@@ -175,7 +196,7 @@ fn modified(path: &Path, operation: &str) -> IntegrateError {
     ))
 }
 
-fn insert_registration(doc: &Document<&str>, entry: &ServerRegistration) -> String {
+fn insert_registration(doc: &Document<&str>, entry: &Registration) -> String {
     let mut text = doc.raw().to_owned();
     if let Some(table) = doc.as_table().get(SERVERS).and_then(Item::as_inline_table) {
         // Leave all existing trivia before the closing brace where it was, including
@@ -191,7 +212,7 @@ fn insert_registration(doc: &Document<&str>, entry: &ServerRegistration) -> Stri
         let member = format!(
             "{prefix}{MCP_SERVER_NAME} = {{ command = {}, args = {} }}{suffix}",
             Value::from(&entry.command),
-            entry_arguments(entry),
+            entry.arguments(),
         );
         text.insert_str(close, &member);
         return text;
@@ -207,13 +228,13 @@ fn insert_registration(doc: &Document<&str>, entry: &ServerRegistration) -> Stri
         text,
         "[{SERVERS}.{MCP_SERVER_NAME}]{eol}command = {}{eol}args = {}{eol}",
         Value::from(&entry.command),
-        entry_arguments(entry),
+        entry.arguments(),
     )
     .expect("writing to a String succeeds");
     text
 }
 
-fn replace_command(doc: &Document<&str>, current: &Item, entry: &ServerRegistration) -> String {
+fn replace_command(doc: &Document<&str>, current: &Item, entry: &Registration) -> String {
     let command = current
         .as_table_like()
         .and_then(|table| table.get("command"))
@@ -387,216 +408,245 @@ fn append_comments(text: &mut String, raw: &str, trivia: Range<usize>) {
 }
 
 pub fn integrate_codex() -> Result<String, IntegrateError> {
-    let (mut ctx, existing) = begin_client_install(config_path, ARGS, manifest_record)?;
+    let state_dir = state::require_state_dir().map_err(IntegrateError::Message)?;
+    let path = config_path()?;
+    let path_string = state::path_string(&path).map_err(io_err(&path))?;
+    let binary = state::current_executable().map_err(io_err("current executable"))?;
+    let binary_path = state::path_string(&binary).map_err(io_err(&binary))?;
+    let entry = Registration {
+        command: binary_path.clone(),
+        args: ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+    };
+
+    let manifest_file = manifest_path(&state_dir);
+    verify_state_dirs_non_link(&state_dir)?;
+    let _lock = state::lock_integration(&state_dir).map_err(io_err(&manifest_file))?;
+    let mut manifest = load_trusted_manifest(&state_dir, &manifest_file)?;
+    let existing = manifest_record(&manifest)?;
+    let resolved = resolve_settings_target(&path)?;
     if let Some(record) = &existing {
-        record.check_path(&ctx.path, &ctx.path_string, &ctx.resolved)?;
+        record.check_path(&path, &path_string, &resolved)?;
     }
-    let data = read_config(&ctx.resolved.target)?;
-    let doc = parse_config(&ctx.path, data.as_ref())?;
-    let current = servers(&doc, &ctx.path)?.and_then(|servers| servers.get(MCP_SERVER_NAME));
+    let data = read_config(&resolved.target)?;
+    let doc = parse_config(&path, data.as_ref())?;
+    let current = servers(&doc, &path)?.and_then(|servers| servers.get(MCP_SERVER_NAME));
     if let Some(current) = current {
         let Some(record) = &existing else {
             return Err(IntegrateError::Message(format!(
                 "Refusing to take over existing {SERVERS}.{MCP_SERVER_NAME} in {}; it was not written by proxenos.",
-                ctx.path.display()
+                path.display()
             )));
         };
         if !record.owns(current) {
-            return Err(modified(&ctx.path, "overwrite"));
+            return Err(modified(&path, "overwrite"));
         }
     }
 
-    let previous_entries = pending_previous_registration(
-        current,
-        |found| entry_matches(&ctx.entry, found),
-        |found| {
-            existing
-                .as_ref()
-                .is_some_and(|record| entry_matches(&record.entries, found))
-        },
-        existing.as_ref().map(|record| &record.entries),
-        existing
-            .as_ref()
-            .and_then(|record| record.previous_entries.as_ref()),
-    );
+    let previous_entries = current
+        .filter(|current| !entry.matches(current))
+        .and_then(|current| {
+            existing.as_ref().map(|record| {
+                if record.entries.matches(current) {
+                    record.entries.clone()
+                } else {
+                    record
+                        .previous_entries
+                        .clone()
+                        .expect("previous registration is owned")
+                }
+            })
+        });
     let settings_created = existing
         .as_ref()
         .map_or(data.is_none(), |record| record.settings_created);
     let writing = match current {
-        Some(current) if entry_matches(&ctx.entry, current) => None,
-        Some(current) => Some(replace_command(&doc, current, &ctx.entry)),
-        None => Some(insert_registration(&doc, &ctx.entry)),
+        Some(current) if entry.matches(current) => None,
+        Some(current) => Some(replace_command(&doc, current, &entry)),
+        None => Some(insert_registration(&doc, &entry)),
     };
 
-    let backup_plan = plan_settings_backup(
-        &ctx.state_dir,
-        BACKUP_FILE_NAME,
-        existing
-            .as_ref()
-            .and_then(|record| record.backup_path.as_deref()),
-        existing
-            .as_ref()
-            .and_then(|record| record.backup_sha256.clone()),
-        existing
-            .as_ref()
-            .and_then(|record| record.settings_written_sha256.clone()),
-        data.is_some()
-            && !settings_created
-            && current.is_none()
-            && existing.as_ref().is_none_or(|record| record.pending),
-        data.as_ref().map(|file| file.bytes.as_slice()),
-        writing.as_deref().map(str::as_bytes),
-    )?;
+    let backup_dir = backups_dir(&state_dir);
+    let backup = backup_file(&state_dir);
+    let backup_string = state::path_string(&backup).map_err(io_err(&backup))?;
+    let backup_exists = fs::symlink_metadata(&backup).is_ok();
+    let recorded_backup = existing
+        .as_ref()
+        .and_then(|record| record.backup_path.as_deref());
+    if backup_exists && recorded_backup != Some(&backup_string) {
+        return Err(IntegrateError::Message(format!(
+            "Refusing to use existing backup {}; it was not written by proxenos.",
+            backup.display()
+        )));
+    }
+    let need_backup = !backup_exists
+        && data.is_some()
+        && !settings_created
+        && current.is_none()
+        && existing.as_ref().is_none_or(|record| record.pending);
+    let backup_path = (backup_exists || need_backup).then_some(backup_string);
+    let previous_digest = existing
+        .as_ref()
+        .and_then(|record| record.settings_written_sha256.clone());
+    let settings_written_sha256 = match &writing {
+        None => previous_digest,
+        Some(text) => {
+            let digest = sha256_hex(text.as_bytes());
+            (need_backup || (backup_exists && previous_digest.as_ref() == Some(&digest)))
+                .then_some(digest)
+        }
+    };
 
-    let integrate_dir = ctx.state_dir.join("integrate");
-    let config_dir = ctx.path.parent().expect("Codex settings path has a parent");
+    let integrate_dir = state_dir.join("integrate");
+    let config_dir = path.parent().expect("Codex settings path has a parent");
     let mut created_dirs = existing
         .as_ref()
         .map(|record| record.created_dirs.clone())
         .unwrap_or_default();
-    state::plan_private_dir_tree(&ctx.state_dir, &integrate_dir, &mut created_dirs)
+    state::plan_private_dir_tree(&state_dir, &integrate_dir, &mut created_dirs)
         .map_err(io_err(&integrate_dir))?;
     state::plan_private_dir_tree(config_dir, config_dir, &mut created_dirs)
         .map_err(io_err(config_dir))?;
-    if backup_plan.need_backup {
-        state::plan_private_dir_tree(&ctx.state_dir, &backup_plan.backup_dir, &mut created_dirs)
-            .map_err(io_err(&backup_plan.backup_dir))?;
+    if need_backup {
+        state::plan_private_dir_tree(&state_dir, &backup_dir, &mut created_dirs)
+            .map_err(io_err(&backup_dir))?;
     }
-    let created_dirs =
-        shared_created_dirs(&ctx.state_dir, &[config_dir], &ctx.manifest, created_dirs);
+    let created_dirs = shared_created_dirs(&state_dir, &[config_dir], &manifest, created_dirs);
 
     let mut record = Record {
         client: CLIENT.to_owned(),
         pending: true,
-        binary_path: ctx.binary_path.clone(),
-        settings_path: ctx.path_string.clone(),
+        binary_path: binary_path.clone(),
+        settings_path: path_string.clone(),
         settings_created,
-        settings_is_symlink: ctx.resolved.symlink_target.is_some(),
-        settings_symlink_target: ctx.resolved.symlink_target.clone(),
-        backup_path: backup_plan.backup_path,
-        backup_sha256: backup_plan.backup_sha256,
-        settings_written_sha256: backup_plan.settings_written_sha256,
-        entries: ctx.entry.clone(),
+        settings_is_symlink: resolved.symlink_target.is_some(),
+        settings_symlink_target: resolved.symlink_target,
+        backup_path,
+        settings_written_sha256,
+        entries: entry,
         previous_entries,
         created_dirs,
     };
 
-    if backup_plan.need_backup {
-        state::ensure_private_dir_tree(&ctx.state_dir, &backup_plan.backup_dir)
-            .map_err(io_err(&backup_plan.backup_dir))?;
+    state::ensure_private_dir_tree(&state_dir, &integrate_dir).map_err(io_err(&integrate_dir))?;
+    manifest.insert(CLIENT, &record);
+    write_manifest(&manifest_file, &manifest)?;
+
+    if need_backup {
+        state::ensure_private_dir_tree(&state_dir, &backup_dir).map_err(io_err(&backup_dir))?;
         let source = data
             .as_ref()
             .expect("backup requires an existing configuration");
-        write_new_backup(&backup_plan.backup, &source.bytes)?;
+        state::write_atomic(&backup, &source.bytes, None).map_err(io_err(&backup))?;
     }
-    state::ensure_private_dir_tree(&ctx.state_dir, &integrate_dir)
-        .map_err(io_err(&integrate_dir))?;
-    ctx.manifest.insert(CLIENT, &record);
-    write_manifest(&ctx.manifest_file, &ctx.manifest)?;
     if let Some(text) = &writing {
         state::ensure_private_dir_tree(config_dir, config_dir).map_err(io_err(config_dir))?;
         state::write_atomic(
-            &ctx.resolved.target,
+            &resolved.target,
             text.as_bytes(),
             data.as_ref().and_then(|file| file.mode),
         )
-        .map_err(io_err(&ctx.resolved.target))?;
+        .map_err(io_err(&resolved.target))?;
+    }
+
+    #[cfg(feature = "test-tools")]
+    if std::env::var_os("PROXENOS_TEST_FAIL_FINAL_MANIFEST").is_some() {
+        return Err(IntegrateError::Message(
+            "Injected failure before committing final integration manifest.".to_owned(),
+        ));
     }
 
     record.pending = false;
     record.previous_entries = None;
-    commit_client_install(
-        &mut ctx,
-        CLIENT,
-        DISPLAY_NAME,
-        &record,
-        existing.as_ref().map(|previous| previous.pending),
-        writing.is_some(),
-    )
+    manifest.insert(CLIENT, &record);
+    write_manifest(&manifest_file, &manifest)?;
+    let status = match existing {
+        None => "Integrated Proxenos with Codex.",
+        Some(previous) if previous.pending || writing.is_some() => {
+            "Updated Proxenos Codex integration."
+        }
+        Some(_) => "Proxenos Codex integration is up to date.",
+    };
+    Ok(format!(
+        "{status}\n  settings: {path_string}\n  binary: {binary_path}\n"
+    ))
 }
 
 pub fn remove_codex() -> Result<String, IntegrateError> {
-    let Some(mut ctx) = begin_client_remove(config_path, manifest_record)? else {
+    let state_dir = state::require_state_dir().map_err(IntegrateError::Message)?;
+    if !state_dir.try_exists().map_err(io_err(&state_dir))? {
+        return Ok(NOT_INSTALLED.to_owned());
+    }
+    let path = config_path()?;
+    let manifest_file = manifest_path(&state_dir);
+    verify_state_dirs_non_link(&state_dir)?;
+    let _lock = state::lock_integration(&state_dir).map_err(io_err(&manifest_file))?;
+    let mut manifest = load_trusted_manifest(&state_dir, &manifest_file)?;
+    let Some(record) = manifest_record(&manifest)? else {
         return Ok(NOT_INSTALLED.to_owned());
     };
-    ctx.record
-        .check_path(&ctx.path, &ctx.path_string, &ctx.resolved)?;
+    let resolved = resolve_settings_target(&path)?;
+    let path_string = state::path_string(&path).map_err(io_err(&path))?;
+    record.check_path(&path, &path_string, &resolved)?;
 
-    let backup = backup_file(&ctx.state_dir);
+    let backup = backup_file(&state_dir);
     let backup_string = state::path_string(&backup).map_err(io_err(&backup))?;
-    let recorded_backup = ctx.record.backup_path.as_deref() == Some(&backup_string);
-    let verified_backup =
-        if recorded_backup && let Some(expected_backup_sha) = ctx.record.backup_sha256.as_deref() {
-            read_verified_backup(&backup, expected_backup_sha, None)?
-        } else {
-            None
-        };
-    if let Some(data) = read_config(&ctx.resolved.target)? {
-        let doc = parse_config(&ctx.path, Some(&data))?;
+    let recorded_backup = record.backup_path.as_deref() == Some(&backup_string);
+    if let Some(data) = read_config(&resolved.target)? {
+        let doc = parse_config(&path, Some(&data))?;
         if let Some(current) =
-            servers(&doc, &ctx.path)?.and_then(|servers| servers.get(MCP_SERVER_NAME))
+            servers(&doc, &path)?.and_then(|servers| servers.get(MCP_SERVER_NAME))
         {
-            if !ctx.record.owns(current) {
-                return Err(modified(&ctx.path, "remove"));
+            if !record.owns(current) {
+                return Err(modified(&path, "remove"));
             }
-            let restored = if ctx.record.settings_written_sha256.as_deref()
-                == Some(&sha256_hex(&data.bytes))
+            let restored = if recorded_backup
+                && record.settings_written_sha256.as_deref() == Some(&sha256_hex(&data.bytes))
             {
-                verified_backup.as_deref()
+                read_config(&backup)?.map(|file| file.bytes)
             } else {
                 None
             };
-            let semantic;
-            let bytes = match restored {
-                Some(original) => original,
-                None => {
-                    semantic = remove_registration(&doc, current).into_bytes();
-                    &semantic
-                }
-            };
-            if ctx.record.settings_created
-                && ctx.resolved.symlink_target.is_none()
+            let bytes = restored.unwrap_or_else(|| remove_registration(&doc, current).into_bytes());
+            if record.settings_created
+                && resolved.symlink_target.is_none()
                 && bytes.iter().all(u8::is_ascii_whitespace)
             {
-                remove_if_exists(&ctx.path)?;
+                remove_if_exists(&path)?;
             } else {
-                state::write_atomic(&ctx.resolved.target, bytes, data.mode)
-                    .map_err(io_err(&ctx.resolved.target))?;
+                state::write_atomic(&resolved.target, &bytes, data.mode)
+                    .map_err(io_err(&resolved.target))?;
             }
         }
     }
-    let backups: Vec<&str> = verified_backup
-        .as_ref()
-        .map(|_| backup_string.as_str())
-        .into_iter()
-        .collect();
-    finish_client_removal(
-        &mut ctx.manifest,
-        &ctx.manifest_file,
-        CLIENT,
-        &ctx.record.created_dirs,
-        &backups,
-    )?;
-    let mut message = "Removed Proxenos Codex integration.\n".to_owned();
-    if recorded_backup && ctx.record.backup_sha256.is_none() {
-        message.push_str(&format!(
-            "Left legacy backup {backup_string} in place because the manifest has no backup digest.\n"
-        ));
+    if recorded_backup {
+        remove_if_exists(&backup)?;
     }
-    Ok(message)
+    manifest.clients.remove(CLIENT);
+    if manifest.clients.is_empty() {
+        remove_if_exists(&manifest_file)?;
+    } else {
+        write_manifest(&manifest_file, &manifest)?;
+    }
+    for dir in record.created_dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+    Ok("Removed Proxenos Codex integration.\n".to_owned())
 }
 
 pub fn read_codex_registration(
     value: &JsonValue,
 ) -> Result<(PathBuf, PathBuf, Vec<String>), IntegrateError> {
     let record = read_record(value)?;
-    let (path, resolved) = open_registered_settings(
-        DISPLAY_NAME,
-        CLIENT,
-        record.pending,
-        config_path,
-        |p, s, r| record.check_path(p, s, r),
-    )?;
+    if record.pending {
+        return Err(IntegrateError::Message(
+            "Codex registration is pending. Run `proxenos integrate codex` to recover it."
+                .to_owned(),
+        ));
+    }
+    let path = config_path()?;
+    let resolved = resolve_settings_target(&path)?;
+    let path_string = state::path_string(&path).map_err(io_err(&path))?;
+    record.check_path(&path, &path_string, &resolved)?;
     let data = read_config(&resolved.target)?;
     let doc = parse_config(&path, data.as_ref())?;
     let current = servers(&doc, &path)?
