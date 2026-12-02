@@ -1,6 +1,7 @@
 //! Best-effort observations from Git, with private configuration for the worktree scan.
 use std::ffi::OsString;
 use std::fs;
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -70,19 +71,36 @@ pub(super) async fn find_git(
 }
 
 #[cfg(feature = "test-tools")]
+fn gated_event(env_var: &str, prefix: &str, event: impl std::fmt::Display) {
+    if std::env::var_os(env_var).is_some() {
+        eprintln!("{prefix}: {event}");
+    }
+}
+
+#[cfg(feature = "test-tools")]
 fn gated_lookup_event(event: impl std::fmt::Display) {
-    if std::env::var_os("PROXENOS_TEST_GIT_LOOKUP_LOCK").is_some() {
-        eprintln!("proxenos test git lookup: {event}");
+    gated_event(
+        "PROXENOS_TEST_GIT_LOOKUP_LOCK",
+        "proxenos test git lookup",
+        event,
+    );
+}
+
+#[cfg(feature = "test-tools")]
+fn wait_on_test_gate(env_var: &str, message: &str) {
+    if let Some(gate) = std::env::var_os(env_var) {
+        let file = fs::File::open(gate).expect("test gate exists");
+        eprintln!("{message}");
+        file.lock_shared().expect("test gate can be locked");
     }
 }
 
 fn search_path() -> Option<PathBuf> {
     #[cfg(feature = "test-tools")]
-    if let Some(gate) = std::env::var_os("PROXENOS_TEST_GIT_LOOKUP_LOCK") {
-        let file = fs::File::open(gate).expect("test lookup gate exists");
-        eprintln!("proxenos: git lookup waiting on test gate");
-        file.lock_shared().expect("test lookup gate can be locked");
-    }
+    wait_on_test_gate(
+        "PROXENOS_TEST_GIT_LOOKUP_LOCK",
+        "proxenos: git lookup waiting on test gate",
+    );
     // Only search absolute PATH entries. Do not use the provider cwd or a shell.
     std::env::split_paths(&std::env::var_os("PATH")?)
         .filter(|dir| dir.is_absolute())
@@ -146,6 +164,7 @@ pub(super) async fn snapshot(
             "objects",
             "--git-path",
             "index",
+            "--git-common-dir",
             "--show-object-format",
             "--verify",
             "--quiet",
@@ -155,10 +174,11 @@ pub(super) async fn snapshot(
     let metadata = supervise::run(query, cancel, activity.clone()).await.ok()?;
     // --verify --quiet exits 1 with the preceding path fields when HEAD is unborn.
     let metadata = output(&metadata, &[0, 1])?;
-    let mut fields = metadata.lines();
+    let mut fields = metadata.split_terminator('\n');
     let root = Path::new(fields.next()?);
     let objects = fields.next()?;
     let index = fields.next()?;
+    let common_dir = Path::new(fields.next()?);
     let format = fields.next()?;
     let commit = fields.next();
     if !matches!(format, "sha1" | "sha256")
@@ -169,27 +189,77 @@ pub(super) async fn snapshot(
     {
         return None;
     }
+    let query = launch(
+        cwd,
+        &[
+            "--no-pager",
+            "--no-optional-locks",
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+            "config",
+            "--type=bool",
+            "--default=false",
+            "--get",
+            "core.ignoreCase",
+        ],
+    );
+    let ignore_case = supervise::run(query, cancel, activity.clone()).await.ok()?;
+    let ignore_case = output(&ignore_case, &[0])?
+        .strip_suffix('\n')
+        .filter(|value| matches!(*value, "true" | "false"))?;
     // git status can invoke arbitrary clean filters from repository config. Give it the real
-    // objects, index and worktree, but our own Git directory with no hooks, filters or remotes.
-    let config =
-        format!("[core]\nrepositoryformatversion=1\n[extensions]\nobjectformat={format}\n");
+    // objects, index, worktree, effective core.ignoreCase and (when present) info/exclude in our
+    // own Git directory with no hooks, filters or remotes.
+    let config = format!(
+        "[core]\nrepositoryformatversion=1\nignorecase={ignore_case}\n[extensions]\nobjectformat={format}\n"
+    );
     let head = format!("{}\n", commit.unwrap_or("ref: refs/heads/unborn"));
     let root_owned = root.to_path_buf();
+    let common_dir_owned = common_dir.to_path_buf();
     let setup_activity = activity.clone();
-    let (view, relative) = tokio::task::spawn_blocking(move || {
+    let setup = tokio::task::spawn_blocking(move || {
         let view = DirectoryLease::create_blocking(setup_activity).ok()?;
+        #[cfg(feature = "test-tools")]
+        wait_on_test_gate(
+            "PROXENOS_TEST_GIT_VIEW_SETUP_LOCK",
+            "proxenos: git view setup waiting on test gate",
+        );
         fs::create_dir(view.path().join("refs")).ok()?;
         fs::write(view.path().join("config"), config).ok()?;
         fs::write(view.path().join("HEAD"), head).ok()?;
+        if let Some(bytes) = read_exclude_bounded(&common_dir_owned).ok()? {
+            fs::create_dir(view.path().join("info")).ok()?;
+            fs::write(view.path().join("info").join("exclude"), bytes).ok()?;
+        }
         let physical = view.path().canonicalize().ok()?;
         let relative = physical
             .strip_prefix(root_owned.canonicalize().ok()?)
             .ok()
             .map(Path::to_path_buf);
         Some((view, relative))
-    })
-    .await
-    .expect("Git view setup worker finished")?;
+    });
+    let setup_started = Instant::now();
+    let setup_limit = setup_started + GIT_TIMEOUT;
+    let setup_deadline = deadline.map_or(setup_limit, |call| call.min(setup_limit));
+    let (view, relative) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        () = tokio::time::sleep_until(setup_deadline.into()) => {
+            #[cfg(feature = "test-tools")]
+            {
+                let elapsed_ms = setup_started.elapsed().as_millis();
+                let budget = if deadline == Some(setup_deadline) { "call" } else { "setup" };
+                gated_event(
+                    "PROXENOS_TEST_GIT_VIEW_SETUP_LOCK",
+                    "proxenos test git view setup",
+                    format_args!("{budget} deadline elapsed_ms={elapsed_ms}"),
+                );
+            }
+            None
+        }
+        result = setup => result.expect("Git view setup worker finished"),
+    }?;
     let mut status = launch(
         root,
         &[
@@ -229,6 +299,23 @@ pub(super) async fn snapshot(
         }
     }
     Some(json!({"commit":commit,"changed":changed,"untracked":untracked}))
+}
+
+fn read_exclude_bounded(common_dir: &Path) -> io::Result<Option<Vec<u8>>> {
+    let Some(file) =
+        crate::platform::open_readonly_regular_in_dir(&common_dir.join("info"), "exclude")?
+    else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > LIMIT {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "info/exclude exceeds size limit",
+        ));
+    }
+    Ok(Some(bytes))
 }
 
 fn output<'a>(run: &'a Finished, codes: &[i32]) -> Option<&'a str> {
