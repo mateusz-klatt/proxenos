@@ -269,7 +269,7 @@ impl Server {
                         .ok()
                         .map(|state| (state.text.len(), state.eof));
                     return Err(format!(
-                        "MCP response {id} unavailable after {elapsed:?}: {error}. Child status: {child:?}. Stderr (bytes, closed): {stderr:?}."
+                        "MCP response {id} unavailable after {elapsed:?}: {error}. Child status: {child:?}. Captured stderr (normalized bytes, reader finished): {stderr:?}."
                     ));
                 }
             }

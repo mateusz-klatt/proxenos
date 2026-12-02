@@ -41,7 +41,7 @@ fn a_missing_response_identifies_closed_stdout_and_child_exit() {
     );
     assert!(
         report.contains(&format!(
-            "Stderr (bytes, closed): Some(({}, true)).",
+            "Captured stderr (normalized bytes, reader finished): Some(({}, true)).",
             marker.len() + 1
         )),
         "{report}"
