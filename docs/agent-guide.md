@@ -170,7 +170,7 @@ After a successful Proxenos start, send the ID from its `reported.thread_id` to
 | --- | --- |
 | Grok calls Proxenos | [Register manually](../README.md#connect-a-client) with `proxenos mcp --client grok`. Check the handshake and tool list in a fresh Grok session. |
 | Proxenos calls Grok Build 1.0.92 | The native CLI completed start and reply against a local test endpoint on Linux x86_64. [Capture notes](../tests/fixtures/grok/README.md#local-model-start-and-resume) |
-| Proxenos calls Grok Build Unified 2.x | [PR #145](https://github.com/mateusz-klatt/proxenos/pull/145) records start and reply for `2.0.7` build `11c359439e88` and `2.0.9` build `a43f92cc35ed` on WSL x86_64 against a local test endpoint. Check whether your release includes that change. |
+| Proxenos calls Grok Build Unified 2.x | Proxenos 1.0.0 supports `2.0.7` build `11c359439e88` and `2.0.9` build `a43f92cc35ed`. Both completed start and reply on WSL x86_64 against a local test endpoint. [Measurements](../tests/fixtures/grok/README.md#local-model-start-and-resume-on-unified-209) |
 | Cursor | The separate client profile and delegation adapter were removed after the upstream CLI merger. [Cursor decision](adr/006-drop-cursor-after-the-unified-merge.md) |
 
 Hosted Unified turns, Windows launchers and other Unified builds are tracked in

@@ -1,9 +1,13 @@
 # Changelog
 
-## Unreleased
+## [v1.0.0](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.0.0) (2026-12-03)
 
+- First stable release. The [compatibility policy](README.md#compatibility) covers documented CLI commands, MCP tools and versioned results. The [agent guide](docs/agent-guide.md#migrate-an-existing-client) gives start and reply examples for migrating from claude-delegator.
+- Accepts two measured Grok Unified builds, 2.0.7 (`11c359439e88`) and 2.0.9 (`a43f92cc35ed`). Start, reply and session errors were verified on WSL x86_64 against a local endpoint. Unified subscription usage reports as unavailable until that interface is measured.
+- Copilot preserves a redacted diagnostic for the measured HTTP 503 event when it belongs to the failing session and turn. Diagnostics render as plain text in delegation results and version probes.
 - After registering an MCP client, `proxenos integrate` links to the [agent guide](docs/agent-guide.md). The README includes a recorded delegation demo.
-- Updated the MCP SDK (`rmcp`) to 3.12.0. The footprint benchmark now reports which sampling stage failed.
+- Updated the MCP SDK (`rmcp`) to 3.12.0 and moved from the yanked `pin-project-lite` 0.2.18 to 0.2.19. The footprint benchmark reports which sampling stage failed.
+- CI measures line coverage across the release and test-tools configurations and exercises the PE icon verifier.
 
 ## [v0.1.5](https://github.com/mateusz-klatt/proxenos/releases/tag/v0.1.5) (2026-12-02)
 

@@ -1729,9 +1729,9 @@ startup, and Windows SmartScreen.
 - Line coverage is 100% on each platform for the code that platform compiles, enforced in CI.
 - Behavioural tests start the compiled binary and speak MCP to it. Providers run against a stub
   CLI built from this crate, which records what it was started with.
-- Tools that exist only to test the MCP layer, such as one that panics, are compiled in only with
-  the `test-tools` feature. CI lints with and without it and measures coverage with it; a release
-  is built without it.
+- The `test-tools` feature enables tools used by the MCP tests, including a tool that panics.
+  CI lints both feature configurations and combines their line coverage on each platform.
+  Release binaries use the default feature configuration.
 - During the migration, the same scenarios are replayed against claude-delegator 3.5.0 and the
   results compared, apart from a short list of intended differences.
 - No test starts a real agent CLI or spends a model call.
