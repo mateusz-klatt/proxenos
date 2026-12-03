@@ -26,13 +26,14 @@ Download the [latest release](#install-a-release) or install from
 
 ```sh
 cargo install proxenos --locked
-proxenos integrate claude-code   # or: proxenos integrate codex
+proxenos integrate claude-code
 proxenos doctor
 ```
 
-Start a new client session; installed provider CLIs other than the client's own appear as
-`<provider>` and `<provider>-reply` tools alongside `await`, `cancel` and `usage`. For
-Antigravity, Kimi, Grok or Copilot, use [manual MCP registration](#connect-a-client).
+For Codex or Antigravity, use `proxenos integrate codex` or `proxenos integrate antigravity`
+in the same step. For Kimi, Grok or Copilot, use [manual MCP registration](#connect-a-client).
+Start a new client session. Installed provider CLIs other than the client's own appear as
+`<provider>` and `<provider>-reply` tools alongside `await`, `cancel` and `usage`.
 
 ## How it works
 
@@ -69,7 +70,7 @@ sequenceDiagram
 - heuristic withholding of sign-in material from failure and diagnostic text;
 - `integrate` and `doctor` for Claude Code, Codex CLI and Antigravity CLI;
 - `usage` accepts all six providers. Codex, Claude, Antigravity, Copilot and Grok can report
-  subscription windows; Kimi reports that quota is unavailable;
+  subscription windows. Grok Unified and Kimi report that usage is unavailable;
 - model and effort hints from an offline catalogue in the tool schemas, with an [optional user overlay](#configure-model-defaults); unlisted models are still accepted;
 - optional `expert` roles on starts for code review, debugging and claim verification. Roles guide the delegate and grant no permissions.
 
@@ -117,13 +118,13 @@ rather than running it before `tools/list`.
 ## Install a release
 
 Download the archive for your system and [checksums.txt][checksums] into the same directory.
-[Proxenos v0.1.5 release](https://github.com/mateusz-klatt/proxenos/releases/tag/v0.1.5)
+[Proxenos v1.0.0 release](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.0.0)
 
 | System | x86-64 (amd64) | ARM64 |
 | --- | --- | --- |
-| Linux | [proxenos_0.1.5_linux_amd64.tar.gz][linux-amd64] | [proxenos_0.1.5_linux_arm64.tar.gz][linux-arm64] |
-| macOS | [proxenos_0.1.5_darwin_amd64.tar.gz][macos-amd64] (Intel) | [proxenos_0.1.5_darwin_arm64.tar.gz][macos-arm64] (Apple silicon) |
-| Windows | [proxenos_0.1.5_windows_amd64.zip][windows-amd64] | [proxenos_0.1.5_windows_arm64.zip][windows-arm64] |
+| Linux | [proxenos_1.0.0_linux_amd64.tar.gz][linux-amd64] | [proxenos_1.0.0_linux_arm64.tar.gz][linux-arm64] |
+| macOS | [proxenos_1.0.0_darwin_amd64.tar.gz][macos-amd64] (Intel) | [proxenos_1.0.0_darwin_arm64.tar.gz][macos-arm64] (Apple silicon) |
+| Windows | [proxenos_1.0.0_windows_amd64.zip][windows-amd64] | [proxenos_1.0.0_windows_arm64.zip][windows-arm64] |
 
 From the download directory, check the archive with GNU `sha256sum` (`gsha256sum` with
 Homebrew Coreutils on macOS, or `sha256sum` in Git Bash on Windows). Confirm that your archive
@@ -138,7 +139,7 @@ attestations. Substitute the name of the archive you downloaded.
 [GitHub CLI verification](https://cli.github.com/manual/gh_attestation_verify)
 
 ```sh
-gh attestation verify proxenos_0.1.5_linux_amd64.tar.gz --repo mateusz-klatt/proxenos
+gh attestation verify proxenos_1.0.0_linux_amd64.tar.gz --repo mateusz-klatt/proxenos
 ```
 
 To also verify the signature on `checksums.txt`, download [checksums.txt.sigstore.json][bundle]
@@ -162,16 +163,16 @@ directory on your `PATH`. If you change `PATH`, open a new terminal before check
 proxenos --version
 ```
 
-It should print `proxenos 0.1.5`. Then [connect a client](#connect-a-client).
+It should print `proxenos 1.0.0`. Then [connect a client](#connect-a-client).
 
-[checksums]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.5/checksums.txt
-[bundle]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.5/checksums.txt.sigstore.json
-[linux-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.5/proxenos_0.1.5_linux_amd64.tar.gz
-[linux-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.5/proxenos_0.1.5_linux_arm64.tar.gz
-[macos-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.5/proxenos_0.1.5_darwin_amd64.tar.gz
-[macos-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.5/proxenos_0.1.5_darwin_arm64.tar.gz
-[windows-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.5/proxenos_0.1.5_windows_amd64.zip
-[windows-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v0.1.5/proxenos_0.1.5_windows_arm64.zip
+[checksums]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.0.0/checksums.txt
+[bundle]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.0.0/checksums.txt.sigstore.json
+[linux-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.0.0/proxenos_1.0.0_linux_amd64.tar.gz
+[linux-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.0.0/proxenos_1.0.0_linux_arm64.tar.gz
+[macos-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.0.0/proxenos_1.0.0_darwin_amd64.tar.gz
+[macos-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.0.0/proxenos_1.0.0_darwin_arm64.tar.gz
+[windows-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.0.0/proxenos_1.0.0_windows_amd64.zip
+[windows-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.0.0/proxenos_1.0.0_windows_arm64.zip
 
 ## Install with Cargo
 
@@ -321,6 +322,17 @@ starts. Replies can reuse the model passed at the original start when their prov
 accepts it. Run `proxenos doctor` to check the file. The CLI decides which models and effort
 levels it accepts. Remove any `cursor` row from an existing overlay so it can still load.
 [Architecture D8](docs/architecture.md#d8-data-ships-inside-the-binary-and-can-be-overlaid)
+
+## Compatibility
+
+Starting with 1.0.0, Proxenos follows [Semantic Versioning](https://semver.org/).
+Within 1.x, the documented CLI commands and flags and MCP tool names, argument
+schemas and defaults retain their meaning. The documented fields, types and
+enumerated values of existing versioned JSON responses remain stable. Clients
+should ignore additional optional result fields. New response schemas can be
+offered alongside existing ones. Upgrades continue to read existing user
+catalogues and session records. Proxenos may migrate its internal state files.
+Resuming a session also depends on the installed provider CLI and its state.
 
 ## Licence
 

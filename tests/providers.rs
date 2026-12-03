@@ -721,7 +721,16 @@ mod linux_supervision {
     fn an_account_read_reports_a_denied_stop_even_when_the_final_kill_reaps_the_cli() {
         let fleet = Fleet::new(&["codex"]);
         let lock = fleet.root.join("codex-account");
-        fleet.script("codex", json!([{"hold_file":lock,"sleep_ms":60_000}]));
+        // The account reader sends initialize once it owns the spawned child.
+        // Wait for that request before signalling readiness with the lock.
+        fleet.script(
+            "codex",
+            json!([{
+                "rpc": [{"expect": "initialize"}],
+                "hold_file": lock,
+                "sleep_ms": 60_000,
+            }]),
+        );
         let mut server = server_without_sigterm(&fleet);
         server.start_call(9, "usage", json!({"providers":["codex"]}));
         let until = Instant::now() + common::WAIT;

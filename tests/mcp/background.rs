@@ -89,6 +89,60 @@ fn await_background(server: &mut Server, id: i64, handles: &[&str]) -> Value {
     body
 }
 
+#[test]
+fn copilot_drains_descendant_pipes_after_the_leader_exits() {
+    let fleet = Fleet::new(&["copilot"]);
+    let descendant = fleet.root.join("copilot-descendant.lock");
+    let answer_written = fleet.root.join("copilot-stdout.ready");
+    let release_leader = fleet.root.join("copilot-leader.release");
+    fleet.script(
+        "copilot",
+        json!([{
+            "stdout": include_str!("../fixtures/copilot/captured-start-suffix.stdout.jsonl"),
+            "pipe_holding_descendant": descendant,
+            "ready": answer_written,
+            "wait_for": release_leader
+        }]),
+    );
+    let mut server = fleet.server("codex");
+    let (started, is_error) = raw_call(
+        &mut server,
+        1,
+        "copilot",
+        json!({"prompt": "check", "wait": false}),
+    );
+    assert!(!is_error, "{started}");
+    let handle = started["handle"].as_str().unwrap();
+    let locked_pipe = lock_file(&descendant);
+    wait_until("Copilot stub did not write the answer", || {
+        answer_written.exists()
+    });
+    assert!(!is_free(&locked_pipe));
+
+    // The unknown handle satisfies await(any) while the Copilot leader still holds the result.
+    let (before_release, is_error) = raw_call(
+        &mut server,
+        2,
+        "await",
+        json!({"handles": [handle, "not-a-handle"], "condition": "any"}),
+    );
+    assert!(!is_error, "{before_release}");
+    assert_eq!(before_release["results"][0]["state"], "running");
+
+    fs::write(&release_leader, []).unwrap();
+    let completed = await_background(&mut server, 3, &[handle]);
+    let delegation = &completed["results"][0];
+    assert_eq!(delegation["state"], "finished", "{completed}");
+    assert!(delegation["result"]["failure"].is_null(), "{completed}");
+    assert_eq!(
+        delegation["result"]["reported"]["content"],
+        "Deterministic fixture answer."
+    );
+    wait_until("Copilot pipe-holding descendant survived cleanup", || {
+        is_free(&locked_pipe)
+    });
+}
+
 fn kimi_turn(text: &str) -> Value {
     json!({
         "stdout": format!(

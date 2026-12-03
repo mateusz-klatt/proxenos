@@ -4,7 +4,9 @@ mod content;
 mod redact;
 
 pub use content::AnswerArchive;
-pub(crate) use redact::{diagnostic_excerpt, probe_version_excerpt, redact_observed_failure};
+pub(crate) use redact::{
+    after_csi, diagnostic_excerpt, probe_version_excerpt, redact_observed_failure,
+};
 
 use std::time::Instant;
 

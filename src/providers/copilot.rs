@@ -57,6 +57,49 @@ fn cli_failure(stderr: &[u8], expected: Option<&str>) -> Option<Failure> {
     Some(Failure::new(kind, line))
 }
 
+fn is_main_event(event: &Value) -> bool {
+    event["agentId"].is_null()
+        && event["parentToolCallId"].is_null()
+        && event["data"]["parentToolCallId"].is_null()
+}
+
+fn unavailable_query(events: impl Iterator<Item = Value>, session_id: &str) -> Option<String> {
+    let mut matching_session = true;
+    let mut turn_id = None;
+    let mut message = None;
+    for event in events.filter(is_main_event) {
+        let data = &event["data"];
+        let kind = event["type"].as_str();
+        let event_turn_id = data["turnId"].as_str();
+        match kind {
+            Some("session.start" | "result") => {
+                matching_session =
+                    kind == Some("result") || data["sessionId"].as_str() == Some(session_id);
+                turn_id = None;
+                message = None;
+            }
+            Some("assistant.turn_start") => {
+                turn_id = event_turn_id.map(str::to_owned);
+                message = None;
+            }
+            Some("session.error")
+                if matching_session
+                    && turn_id
+                        .as_deref()
+                        .is_none_or(|current| Some(current) == event_turn_id) =>
+            {
+                message = data["message"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                    .filter(|_| data["errorType"] == "query" && data["statusCode"] == 503)
+                    .map(str::to_owned);
+            }
+            _ => {}
+        }
+    }
+    message
+}
+
 fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&str>) -> Report {
     let mut report = Report::default();
     if run.stdout.truncated() && run.code != Some(0) {
@@ -73,9 +116,24 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
         .unwrap_or(Value::Null);
     let result = (terminal["type"] == "result").then_some(&terminal);
     let status = result.and_then(|event| event["exitCode"].as_i64());
+    let id = terminal["sessionId"]
+        .as_str()
+        .filter(|id| is_canonical_uuid(id));
     if run.code != Some(0) || status != Some(0) {
         report.failure = cli_failure(run.stderr.head(), expected).or_else(|| {
             status.filter(|&code| code != 0).map(|code| {
+                if !run.stdout.truncated()
+                    && is_main_event(&terminal)
+                    && let Some(id) = id
+                    && expected.is_none_or(|expected| expected == id)
+                    && let Some(message) = unavailable_query(
+                        lines.filter_map(|line| serde_json::from_slice(line).ok()),
+                        id,
+                    )
+                {
+                    report.diagnostic = Some(message);
+                    return Failure::new(FailureKind::Unknown, "Copilot reported HTTP 503.");
+                }
                 Failure::new(
                     FailureKind::Unknown,
                     format!("Copilot reported exit code {code}."),
@@ -84,9 +142,6 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
         });
         return report;
     }
-    let id = terminal["sessionId"]
-        .as_str()
-        .filter(|id| is_canonical_uuid(id));
     if id.is_none() || expected.is_some() && expected != id {
         report.failure = Some(Failure::new(
             FailureKind::Unknown,

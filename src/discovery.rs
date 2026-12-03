@@ -493,7 +493,7 @@ fn verify_version(
                 FailureKind::Launch,
                 format!("{cli} version check for {expected} failed ({hint}: {version:?})."),
             ),
-            Some(version.replace('\x1b', "\\u{1b}")),
+            Some(version),
             redacted,
         ));
     }
@@ -508,11 +508,7 @@ fn strip_ansi_csi(mut text: &str) -> String {
     let mut plain = String::new();
     while let Some((before, after_escape)) = text.split_once("\x1b[") {
         plain.push_str(before);
-        // A CSI sequence has optional parameter and intermediate bytes, then one final byte.
-        let suffix = after_escape
-            .trim_start_matches(|c| matches!(c, '\x30'..='\x3f'))
-            .trim_start_matches(|c| matches!(c, '\x20'..='\x2f'));
-        text = if let Some(after_csi) = suffix.strip_prefix(|c| matches!(c, '\x40'..='\x7e')) {
+        text = if let Some(after_csi) = crate::envelope::after_csi(after_escape) {
             after_csi
         } else {
             plain.push_str("\x1b[");

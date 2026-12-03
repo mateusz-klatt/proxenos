@@ -10,6 +10,8 @@ const REPLY: &str = include_str!("../fixtures/copilot/captured-reply-suffix.stdo
 const LOGIN_OUT: &str = include_str!("../fixtures/copilot/captured-missing-login.stdout.jsonl");
 const LOGIN_ERR: &str = include_str!("../fixtures/copilot/captured-missing-login.stderr.txt");
 const UNKNOWN_ERR: &str = include_str!("../fixtures/copilot/captured-unknown-session.stderr.txt");
+const UNAVAILABLE_OUT: &str =
+    include_str!("../fixtures/copilot/captured-local-503-suffix.stdout.jsonl");
 const SESSION: &str = "862fd7f3-7ae3-47d6-b775-a11817f3dc50";
 const ABSENT: &str = "00000000-0000-4000-8000-000000000001";
 
@@ -211,6 +213,193 @@ fn stream(events: &[Value]) -> String {
         .map(Value::to_string)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn a_native_query_failure_supplies_a_redacted_diagnostic_and_keeps_the_exit_code() {
+    let fleet = Fleet::new(&["copilot"]);
+    let private = "Authorization: Bearer abcdefghijklmnopqrs12345";
+    let redacted = stream(&[
+        json!({"type":"session.error","data":{"errorType":"query","statusCode":503,"message":private}}),
+        json!({"type":"result","exitCode":1,"sessionId":SESSION}),
+    ]);
+    fleet.script(
+        "copilot",
+        json!([
+            {"code":1,"stdout":UNAVAILABLE_OUT,"stderr":"unclassified stderr"},
+            {"code":1,"stdout":UNAVAILABLE_OUT,"stderr":LOGIN_ERR},
+            {"code":1,"stdout":redacted},
+            {"code":1,"stdout":START}
+        ]),
+    );
+    let mut server = fleet.server("codex");
+    let failed = call(&mut server, "copilot", json!({"prompt":"check"}));
+    assert_reported_failure(
+        &failed,
+        Some(("abnormal_exit", "exit code 1")),
+        "unknown",
+        "Copilot reported HTTP 503.",
+    );
+    assert_eq!(failed["observed"]["attempts"][0]["exit_code"], 1);
+    assert!(failed["reported"]["content"].is_null());
+    assert!(
+        failed["reported"]["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("503 Local fixture service unavailable")
+    );
+    assert!(!failed.to_string().contains("unclassified stderr"));
+
+    let auth = call(&mut server, "copilot", json!({"prompt":"check"}));
+    assert_reported_failure(
+        &auth,
+        Some(("abnormal_exit", "exit code 1")),
+        "authentication",
+        AUTHENTICATION_FAILURE_MESSAGE,
+    );
+    assert_eq!(auth["reported"]["diagnostic"], AUTHENTICATION_DIAGNOSTIC);
+
+    let withheld = call(&mut server, "copilot", json!({"prompt":"check"}));
+    assert_reported_failure(
+        &withheld,
+        Some(("abnormal_exit", "exit code 1")),
+        "unknown",
+        "withheld because it may contain sign-in material",
+    );
+    assert!(
+        withheld["reported"]["diagnostic"]
+            .as_str()
+            .unwrap()
+            .contains("withheld because it may contain sign-in material")
+    );
+    assert!(!withheld.to_string().contains("abcdefghijklmnopqrs12345"));
+
+    let late_exit = call(&mut server, "copilot", json!({"prompt":"check"}));
+    assert_observed_failure(&late_exit, "abnormal_exit", "exit code 1");
+}
+
+#[test]
+fn an_unrelated_query_error_does_not_replace_the_exit_diagnostic() {
+    let fleet = Fleet::new(&["copilot"]);
+    let earlier = json!({"type":"session.error","data":{"turnId":"prior","errorType":"query","statusCode":503,"message":"earlier outage"}});
+    let start = json!({"type":"assistant.turn_start","data":{"turnId":"current"}});
+    let child = json!({"type":"session.error","agentId":"subagent","data":{"turnId":"current","errorType":"query","statusCode":503,"message":"child outage"}});
+    let nested = json!({"type":"session.error","parentToolCallId":"tool","data":{"turnId":"current","errorType":"query","statusCode":503,"message":"nested outage"}});
+    let unidentified = json!({"type":"session.error","data":{"errorType":"query","statusCode":503,"message":"unidentified turn outage"}});
+    let other_status = json!({"type":"session.error","data":{"turnId":"current","errorType":"query","statusCode":404,"message":"model not found"}});
+    let terminal = json!({"type":"result","exitCode":1,"sessionId":SESSION});
+    let unrelated = stream(&[
+        earlier.clone(),
+        start.clone(),
+        other_status,
+        earlier,
+        child,
+        nested,
+        unidentified,
+        terminal.clone(),
+    ]);
+    let empty = stream(&[
+        start,
+        json!({"type":"session.error","data":{"turnId":"current","errorType":"query","statusCode":503,"message":" "}}),
+        terminal,
+    ]);
+    let child_result = stream(&[
+        json!({"type":"session.error","data":{"errorType":"query","statusCode":503,"message":"query outage"}}),
+        json!({"type":"result","exitCode":1,"sessionId":SESSION,"parentToolCallId":"tool"}),
+    ]);
+    fleet.script(
+        "copilot",
+        json!([
+            {"code":1,"stdout":unrelated,"stderr":"ordinary stderr"},
+            {"code":1,"stdout":empty},
+            {"code":1,"stdout":child_result},
+            {"code":1,"stdout":UNAVAILABLE_OUT}
+        ]),
+    );
+    let mut server = fleet.server("codex");
+    let unrelated = call(&mut server, "copilot", json!({"prompt":"check"}));
+    let empty = call(&mut server, "copilot", json!({"prompt":"check"}));
+    let child_result = call(&mut server, "copilot", json!({"prompt":"check"}));
+    let other_session = call(
+        &mut server,
+        "copilot-reply",
+        json!({"prompt":"check","thread_id":ABSENT,"cwd":fleet.root,"access":"full","mode":"advisory"}),
+    );
+    for result in [&unrelated, &empty, &child_result, &other_session] {
+        assert_reported_failure(
+            result,
+            Some(("abnormal_exit", "exit code 1")),
+            "unknown",
+            "Copilot reported exit code 1.",
+        );
+    }
+    assert_eq!(unrelated["reported"]["diagnostic"], "ordinary stderr");
+    assert!(empty["reported"]["diagnostic"].is_null());
+    assert!(child_result["reported"]["diagnostic"].is_null());
+    assert!(other_session["reported"]["diagnostic"].is_null());
+}
+
+#[test]
+fn a_query_diagnostic_belongs_to_the_session_that_produced_the_terminal_result() {
+    let fleet = Fleet::new(&["copilot"]);
+    let foreign_start = json!({"type":"session.start","data":{"sessionId":ABSENT}});
+    let foreign_result = json!({"type":"result","exitCode":1,"sessionId":ABSENT});
+    let old_error = json!({"type":"session.error","data":{"errorType":"query","statusCode":503,"message":"earlier outage"}});
+    let terminal = json!({"type":"result","exitCode":1,"sessionId":SESSION});
+    let wrong_session = stream(&[foreign_start.clone(), old_error.clone(), terminal.clone()]);
+    let earlier_result = stream(&[old_error.clone(), foreign_result.clone(), terminal.clone()]);
+    let new_session = stream(&[
+        foreign_start,
+        old_error,
+        foreign_result,
+        json!({"type":"session.start","data":{"sessionId":SESSION}}),
+        json!({"type":"assistant.turn_start","data":{"turnId":"current"}}),
+        json!({"type":"session.error","data":{"turnId":"current","errorType":"query","statusCode":503,"message":"current outage"}}),
+        terminal,
+    ]);
+    fleet.script(
+        "copilot",
+        json!([
+            {"code":1,"stdout":wrong_session},
+            {"code":1,"stdout":earlier_result},
+            {"code":1,"stdout":new_session}
+        ]),
+    );
+    let mut server = fleet.server("codex");
+    for _ in 0..2 {
+        let failed = call(&mut server, "copilot", json!({"prompt":"check"}));
+        assert_reported_failure(
+            &failed,
+            Some(("abnormal_exit", "exit code 1")),
+            "unknown",
+            "Copilot reported exit code 1.",
+        );
+        assert!(failed["reported"]["diagnostic"].is_null());
+    }
+
+    let failed = call(&mut server, "copilot", json!({"prompt":"check"}));
+    assert_reported_failure(
+        &failed,
+        Some(("abnormal_exit", "exit code 1")),
+        "unknown",
+        "Copilot reported HTTP 503.",
+    );
+    assert_eq!(failed["reported"]["diagnostic"], "current outage");
+}
+
+#[test]
+fn an_elided_stream_does_not_supply_query_diagnostics() {
+    let fleet = Fleet::new(&["copilot"]);
+    let stdout = format!("{}\n{UNAVAILABLE_OUT}", " ".repeat(4 << 20));
+    fleet.script("copilot", json!([{"stdout":stdout}]));
+    let mut server = fleet.server("codex");
+    let failed = call(&mut server, "copilot", json!({"prompt":"check"}));
+    let attempt = &failed["observed"]["attempts"][0];
+    assert_eq!(attempt["exit_code"], 0);
+    assert_eq!(attempt["stdout_middle_elided"], true);
+    assert_eq!(failed["failure"]["kind"], "unknown");
+    assert_eq!(failed["failure"]["source"], "reported");
+    assert!(failed["reported"]["diagnostic"].is_null());
 }
 
 #[test]

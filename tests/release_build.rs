@@ -1,11 +1,11 @@
-//! A build without the `test-tools` feature, as released, serves none of the test tools.
+//! MCP behaviour of the binary built with the release feature set.
 #![cfg(not(feature = "test-tools"))]
 
 #[allow(dead_code)]
 mod common;
 
-use common::Server;
-use serde_json::json;
+use common::{Server, text};
+use serde_json::{Value, json};
 
 #[test]
 fn a_release_build_lists_only_shared_tools_and_refuses_the_test_ones() {
@@ -28,6 +28,32 @@ fn a_release_build_lists_only_shared_tools_and_refuses_the_test_ones() {
         let refused = server.call(id, name, json!({}));
         assert_eq!(refused["error"]["code"], -32602, "{name}: {refused}");
     }
+    let (status, _) = server.finish();
+    assert!(status.success());
+}
+
+#[test]
+fn a_release_build_retains_a_background_failure_for_a_missing_provider() {
+    let (mut server, _) = Server::initialized("2025-11-25");
+    let response = server.call(1, "codex", json!({"prompt": "check", "wait": false}));
+    let started: Value = serde_json::from_str(text(&response)).unwrap();
+    assert_eq!(started["state"], "running", "{started}");
+    let handle = started["handle"].as_str().expect("a background handle");
+
+    for id in [2, 3] {
+        let response = server.call(id, "await", json!({"handles": [handle]}));
+        let awaited: Value = serde_json::from_str(text(&response)).unwrap();
+        assert_eq!(awaited["satisfied"], true, "{awaited}");
+        let entry = &awaited["results"][0];
+        assert_eq!(entry["handle"], handle);
+        assert_eq!(entry["provider"], "codex");
+        assert_eq!(entry["state"], "failed");
+        let result = &entry["result"];
+        assert_eq!(result["failure"]["kind"], "not_found");
+        assert_eq!(result["failure"]["source"], "observed");
+        assert_eq!(result["observed"]["attempts"], json!([]));
+    }
+
     let (status, _) = server.finish();
     assert!(status.success());
 }

@@ -46,6 +46,20 @@ The terminal record reports session-level usage, including premium requests.
 The two captures do not establish the token counts, prices or paid usage of a
 GitHub-hosted turn.
 
+## Local provider HTTP 503
+
+On 2026-12-02, Copilot CLI 1.0.118 ran on WSL x86_64 against a loopback-only
+OpenAI-compatible fixture. Every completion request returned HTTP 503 with
+`Retry-After: 0`. After six requests the CLI emitted a `session.error` query
+event with `statusCode: 503` and exited 1 with empty stderr. The terminal result
+reported exit code 1.
+
+`captured-local-503-suffix.stdout.jsonl` contains 4,309 original bytes from the
+`session.error` through EOF. The full stream contained 19,791 bytes. The earlier
+events contained bundled instructions. The capture measures this local failure.
+The hosted timeout and late process exit remain tracked in
+[#110](https://github.com/mateusz-klatt/proxenos/issues/110).
+
 ## Startup failures
 
 Both failures used a fresh signed-out profile, denied network syscalls and
