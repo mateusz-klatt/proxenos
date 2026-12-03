@@ -63,22 +63,31 @@ fn is_main_event(event: &Value) -> bool {
         && event["data"]["parentToolCallId"].is_null()
 }
 
-fn unavailable_query(events: impl Iterator<Item = Value>) -> Option<String> {
+fn unavailable_query(events: impl Iterator<Item = Value>, session_id: &str) -> Option<String> {
+    let mut matching_session = true;
     let mut turn_id = None;
     let mut message = None;
     for event in events.filter(is_main_event) {
         let data = &event["data"];
+        let kind = event["type"].as_str();
         let event_turn_id = data["turnId"].as_str();
-        match event["type"].as_str() {
+        match kind {
+            Some("session.start" | "result") => {
+                matching_session =
+                    kind == Some("result") || data["sessionId"].as_str() == Some(session_id);
+                turn_id = None;
+                message = None;
+            }
             Some("assistant.turn_start") => {
                 turn_id = event_turn_id.map(str::to_owned);
                 message = None;
             }
             Some("session.error")
-                if turn_id
-                    .as_deref()
-                    .zip(event_turn_id)
-                    .is_none_or(|(current, reported)| current == reported) =>
+                if matching_session
+                    && turn_id
+                        .as_deref()
+                        .zip(event_turn_id)
+                        .is_none_or(|(current, reported)| current == reported) =>
             {
                 message = data["message"]
                     .as_str()
@@ -116,10 +125,11 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
             status.filter(|&code| code != 0).map(|code| {
                 if !run.stdout.truncated()
                     && is_main_event(&terminal)
-                    && id.is_some()
-                    && expected.is_none_or(|expected| Some(expected) == id)
+                    && let Some(id) = id
+                    && expected.is_none_or(|expected| expected == id)
                     && let Some(message) = unavailable_query(
                         lines.filter_map(|line| serde_json::from_slice(line).ok()),
+                        id,
                     )
                 {
                     report.diagnostic = Some(message);
