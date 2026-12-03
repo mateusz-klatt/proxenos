@@ -46,6 +46,30 @@ The terminal record reports session-level usage, including premium requests.
 The two captures do not establish the token counts, prices or paid usage of a
 GitHub-hosted turn.
 
+## HTTP 503 from a local provider
+
+On 2026-12-02, Copilot CLI 1.0.118 ran a start on WSL x86_64 using the same
+local-provider settings and headless flags as above, with `COPILOT_OFFLINE=true`.
+The network namespace contained only loopback. A deterministic HTTP fixture
+returned `503` and `Retry-After: 0` for every completion request. Copilot
+made six requests, emitted a `session.error` with `errorType: "query"` and
+`statusCode: 503`, and exited 1 with an empty stderr. Its terminal `result`
+also reported `exitCode: 1`.
+
+`captured-local-503-suffix.stdout.jsonl` starts at that `session.error` and runs
+through EOF. It contains 4,309 original bytes. The earlier bundled instructions
+were left outside the excerpt. Full stdout contained 19,791 bytes.
+
+| Stream | SHA-256 |
+| --- | --- |
+| Full stdout | `69c587c8a321d775e7362eb5a8cf6903c62f070ccec7b1301da42e52fb3bae43` |
+| Stored stdout suffix | `c1d85441d4ec9093740207a687423e9d57dc015e02ae10501ae3dab3e455188a` |
+| Empty stderr | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+
+This measures a local HTTP failure. The hosted timeout and late process exit
+tracked in [#110](https://github.com/mateusz-klatt/proxenos/issues/110) still
+need their native stdout captures.
+
 ## Startup failures
 
 Both failures used a fresh signed-out profile, denied network syscalls and
