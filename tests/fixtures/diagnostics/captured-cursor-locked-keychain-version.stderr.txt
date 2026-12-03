@@ -1,0 +1,2 @@
+[33mError: Your macOS login keychain is locked.[0m
+Run [36msecurity unlock-keychain[0m and try again.

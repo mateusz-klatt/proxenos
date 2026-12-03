@@ -189,10 +189,9 @@ their 2 KiB truncation. The detector also applies to `observed.failure.message`,
   tainted if **any** of the following holds:
   - the linear-time heuristic detector matches anywhere in `reported.failure.message` (cue
     required), anywhere in a text-derived `reported.failure.reset_at` (`no-cue mode`), or anywhere
-    in the full captured `reported.diagnostic` source before 2 KiB truncation (cue required;
-    failed version-probe diagnostics are checked on the full captured stream by
-    `diagnostic_excerpt` before 2 KiB truncation and marked `diagnostic_scanned` so cut clean
-    identifiers are never rescanned at finalization); or
+    in the full captured `reported.diagnostic` source in its raw or plain-text form (cue
+    required). Both checks run before the 2 KiB excerpt. Discovery marks prechecked probe
+    excerpts `diagnostic_scanned` so cut identifiers are never rescanned at finalization; or
   - `from_truncated_capture` is `true` — set by delegation whenever `stdout` or `stderr` was cut at
     the 4 MiB capture limit (`total > captured`) and the turn failed (`finished.code != Some(0)`,
     `!report.completed`, or `report.failure.is_some()`) — or a failed version-probe stream was
@@ -242,13 +241,16 @@ their 2 KiB truncation. The detector also applies to `observed.failure.message`,
     contain sign-in or secret material; inspect the state directory directly."` and
     `observed.redacted` becomes `true`;
   - if the selected zero-exit version-probe stream was truncated at the capture limit or the
-    detector matches either the raw stream or the stream with ANSI CSI sequences removed, the
-    version excerpt becomes `"Provider version output was withheld because it may contain sign-in
-    material; run the CLI directly to see it."`. This applies to versions shown by `doctor`
-    and to the excerpt in an identity failure message.
-- When a `Report` or single field is **not** tainted, its original failure text, clean text-derived
-  `reset_at`, diagnostics, and `>16 KiB` failure archive (`observed.failure_file`) pass through
-  verbatim with `observed.redacted` equal to `false`.
+    detector matches the raw, CSI-stripped, or plain-text stream, the version excerpt becomes
+    `"Provider version output was withheld because it may contain sign-in material; run the CLI
+    directly to see it."`. This applies to versions shown by `doctor` and to the excerpt in an
+    identity failure message.
+- Clean diagnostics and zero-exit version excerpts drop CSI and OSC in ESC or UTF-8 C1 form.
+  They drop control characters except newlines and tabs before the UTF-8-safe 2 KiB cut.
+  OSC ends at BEL or ST (`ESC \` or U+009C) and consumes the remaining text if unterminated.
+  An incomplete CSI loses its control character and keeps printable text. Formatting removal
+  leaves `observed.redacted` false. Clean failure messages, text-derived `reset_at`, and
+  `>16 KiB` failure archives (`observed.failure_file`) retain their original text.
 
 What this cannot do: detection is still a heuristic filter, not a guarantee:
 - undetected token formats, login URLs without query strings or the listed path words, wrapped or

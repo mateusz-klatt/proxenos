@@ -26,6 +26,9 @@ const GROK_LOGIN_ERR: &str = include_str!("../fixtures/grok/captured-missing-log
 const KIMI_LOGIN_OUT: &str = include_str!("../fixtures/kimi/captured-missing-login.stdout.jsonl");
 const KIMI_LOGIN_ERR: &str = include_str!("../fixtures/kimi/captured-missing-login.stderr.txt");
 const AGY_ID: &str = "paper-crane";
+// Cleaning CSI can hide a boundary, and cleaning OSC can join a split prefix.
+const RAW_ONLY_DIAGNOSTIC_SECRET: &str = "x\x1b[2@sk-raw-only-diagnostic-secret";
+const CLEAN_ONLY_DIAGNOSTIC_SECRET: &str = "s\x1b]0;title\x07k-clean-only-diagnostic-secret";
 
 #[test]
 fn authentication_omits_peer_login_material_in_foreground_and_background() {
@@ -1231,6 +1234,45 @@ fn clean_diagnostics_and_non_auth_urls_are_not_over_redacted() {
 }
 
 #[test]
+fn failed_turn_cleans_terminal_controls_and_checks_both_diagnostic_forms() {
+    let fleet = Fleet::new(&["agy"]);
+    let decorated = concat!(
+        "\x1b[31mprovider failed\x1b[0m\x00\r\n",
+        "\t\x1b]0;hidden title\x07",
+        "\x1b]8;;https://support.example.invalid/help\x1b\\details\x1b]8;;\x1b\\\n",
+        "\u{9b}32mwide\u{9b}0m\u{9d}0;wide title\u{9c}\u{85}\n",
+        "Malformed \x1b[12☃ stays\r\n",
+        "\x1b]0;unfinished title\x1b[31m\nalso hidden",
+    );
+    let cases = [
+        (
+            decorated,
+            "provider failed\n\tdetails\nwide\nMalformed [12☃ stays\n",
+            false,
+        ),
+        (RAW_ONLY_DIAGNOSTIC_SECRET, WITHHELD_DIAGNOSTIC, true),
+        (CLEAN_ONLY_DIAGNOSTIC_SECRET, WITHHELD_DIAGNOSTIC, true),
+    ];
+    let steps = cases
+        .iter()
+        .map(|(stderr, _, _)| json!({"stderr": stderr, "code": 1}))
+        .collect();
+    fleet.script("agy", Value::Array(steps));
+    let mut server = fleet.server("claude");
+    for (_, expected, redacted) in cases {
+        let result = call(&mut server, "antigravity", json!({"prompt": "fail"}));
+        assert_observed_failure(&result, "abnormal_exit", "exit code 1");
+        assert_eq!(result["reported"]["diagnostic"], expected, "{result}");
+        assert_eq!(result["observed"]["redacted"], redacted, "{result}");
+        assert!(
+            !result.to_string().contains("diagnostic-secret"),
+            "{result}"
+        );
+    }
+    fleet.assert_steps_remaining("agy", 0);
+}
+
+#[test]
 fn answer_content_containing_urls_codes_and_secrets_is_unchanged() {
     let fleet = Fleet::new(&["agy"]);
     let short_answer = concat!(
@@ -1856,6 +1898,66 @@ fn doctor_withholds_sign_in_prompts_from_zero_exit_probes() {
 }
 
 #[test]
+fn failed_version_probe_cleans_captured_stderr_and_checks_both_diagnostic_forms() {
+    let stderr = std::str::from_utf8(include_bytes!(
+        "../fixtures/diagnostics/captured-cursor-locked-keychain-version.stderr.txt"
+    ))
+    .unwrap();
+    let cases = [
+        (
+            stderr,
+            concat!(
+                "Error: Your macOS login keychain is locked.\n",
+                "Run security unlock-keychain and try again."
+            ),
+            false,
+        ),
+        (RAW_ONLY_DIAGNOSTIC_SECRET, WITHHELD_DIAGNOSTIC, true),
+        (CLEAN_ONLY_DIAGNOSTIC_SECRET, WITHHELD_DIAGNOSTIC, true),
+    ];
+    let fleet = Fleet::new(&["codex"]);
+    let mut server = fleet.server("claude");
+    for (stderr, expected, redacted) in cases {
+        fs::write(
+            fleet.root.join("codex.version"),
+            json!({"stderr": stderr, "code": 1}).to_string(),
+        )
+        .unwrap();
+        let result = call(&mut server, "codex", json!({"prompt": "probe"}));
+        assert_observed_failure(&result, "launch", "exit code 1");
+        assert_eq!(result["reported"]["diagnostic"], expected, "{result}");
+        assert_eq!(result["observed"]["redacted"], redacted, "{result}");
+        assert!(
+            !result.to_string().contains("diagnostic-secret"),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn identity_refusal_cleans_terminal_controls_in_its_diagnostic() {
+    let fleet = Fleet::new(&["codex"]);
+    let version = concat!(
+        "\x1b[32mgrok 1.0.92\x1b[0m\x1b]0;hidden title\x07\t\x01",
+        "\x1b]8;;https://support.example.invalid/help\x1b\\details\x1b]8;;\x1b\\",
+        " \x1b[12☃\x1b]0;unfinished title\nalso hidden\n",
+    );
+    fs::write(
+        fleet.root.join("codex.version"),
+        json!({"stdout": version, "code": 0}).to_string(),
+    )
+    .unwrap();
+    let mut server = fleet.server("claude");
+    let result = call(&mut server, "codex", json!({"prompt": "probe"}));
+    assert_observed_failure(&result, "launch", "another product answered");
+    assert_eq!(
+        result["reported"]["diagnostic"], "grok 1.0.92\tdetails [12☃",
+        "{result}"
+    );
+    assert_eq!(result["observed"]["redacted"], false, "{result}");
+}
+
+#[test]
 fn a_version_identity_refusal_withholds_sign_in_material_from_the_entire_stream() {
     let fleet = Fleet::new(&["codex"]);
     let mut server = fleet.server("claude");
@@ -1868,6 +1970,7 @@ fn a_version_identity_refusal_withholds_sign_in_material_from_the_entire_stream(
         ("s\x1b[31mk-stripped-only-secret", "stripped-only-secret"),
         // Stripping CSI removes the boundary between the prefix and the preceding letter.
         ("x\x1b[2@sk-raw-only-secret", "raw-only-secret"),
+        (CLEAN_ONLY_DIAGNOSTIC_SECRET, "clean-only-diagnostic-secret"),
     ] {
         fs::write(
             fleet.root.join("codex.version"),
@@ -1978,10 +2081,12 @@ fn already_scanned_truncated_diagnostic_does_not_rescan_cut_identifier() {
     assert_eq!(stderr_cut_id.find("LONGBUILDID12345"), Some(2040));
     assert_eq!(probe_cut_id.find("LONGPROBEID12345"), Some(2040));
 
-    fleet.script("agy", json!([{"stderr": stderr_cut_id, "code": 2}]));
+    // Both excerpts must count bytes after removing terminal controls.
+    let color = |text| format!("\x1b[34m{text}\x1b[0m");
+    fleet.script("agy", json!([{"stderr": color(&stderr_cut_id), "code": 2}]));
     fs::write(
         fleet.root.join("codex.version"),
-        json!({"stderr": probe_cut_id, "code": 3}).to_string(),
+        json!({"stderr": color(&probe_cut_id), "code": 3}).to_string(),
     )
     .unwrap();
 
