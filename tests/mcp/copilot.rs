@@ -338,6 +338,53 @@ fn an_unrelated_query_error_does_not_replace_the_exit_diagnostic() {
 }
 
 #[test]
+fn a_query_diagnostic_belongs_to_the_session_that_produced_the_terminal_result() {
+    let fleet = Fleet::new(&["copilot"]);
+    let foreign_start = json!({"type":"session.start","data":{"sessionId":ABSENT}});
+    let foreign_result = json!({"type":"result","exitCode":1,"sessionId":ABSENT});
+    let old_error = json!({"type":"session.error","data":{"errorType":"query","statusCode":503,"message":"earlier outage"}});
+    let terminal = json!({"type":"result","exitCode":1,"sessionId":SESSION});
+    let wrong_session = stream(&[foreign_start.clone(), old_error.clone(), terminal.clone()]);
+    let earlier_result = stream(&[old_error.clone(), foreign_result.clone(), terminal.clone()]);
+    let new_session = stream(&[
+        foreign_start,
+        old_error,
+        foreign_result,
+        json!({"type":"session.start","data":{"sessionId":SESSION}}),
+        json!({"type":"session.error","data":{"errorType":"query","statusCode":503,"message":"current outage"}}),
+        terminal,
+    ]);
+    fleet.script(
+        "copilot",
+        json!([
+            {"code":1,"stdout":wrong_session},
+            {"code":1,"stdout":earlier_result},
+            {"code":1,"stdout":new_session}
+        ]),
+    );
+    let mut server = fleet.server("codex");
+    for _ in 0..2 {
+        let failed = call(&mut server, "copilot", json!({"prompt":"check"}));
+        assert_reported_failure(
+            &failed,
+            Some(("abnormal_exit", "exit code 1")),
+            "unknown",
+            "Copilot reported exit code 1.",
+        );
+        assert!(failed["reported"]["diagnostic"].is_null());
+    }
+
+    let failed = call(&mut server, "copilot", json!({"prompt":"check"}));
+    assert_reported_failure(
+        &failed,
+        Some(("abnormal_exit", "exit code 1")),
+        "unknown",
+        "Copilot reported HTTP 503.",
+    );
+    assert_eq!(failed["reported"]["diagnostic"], "current outage");
+}
+
+#[test]
 fn an_elided_stream_does_not_supply_query_diagnostics() {
     let fleet = Fleet::new(&["copilot"]);
     let stdout = format!("{}\n{UNAVAILABLE_OUT}", " ".repeat(4 << 20));
