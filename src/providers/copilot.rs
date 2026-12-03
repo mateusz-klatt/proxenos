@@ -86,8 +86,7 @@ fn unavailable_query(events: impl Iterator<Item = Value>, session_id: &str) -> O
                 if matching_session
                     && turn_id
                         .as_deref()
-                        .zip(event_turn_id)
-                        .is_none_or(|(current, reported)| current == reported) =>
+                        .is_none_or(|current| Some(current) == event_turn_id) =>
             {
                 message = data["message"]
                     .as_str()
