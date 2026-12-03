@@ -323,6 +323,17 @@ accepts it. Run `proxenos doctor` to check the file. The CLI decides which model
 levels it accepts. Remove any `cursor` row from an existing overlay so it can still load.
 [Architecture D8](docs/architecture.md#d8-data-ships-inside-the-binary-and-can-be-overlaid)
 
+## Compatibility
+
+Starting with 1.0.0, Proxenos follows [Semantic Versioning](https://semver.org/).
+Within 1.x, the documented CLI commands and flags and MCP tool names, argument
+schemas and defaults retain their meaning. The documented fields, types and
+enumerated values of existing versioned JSON responses remain stable. Clients
+should ignore additional optional result fields. New response schemas can be
+offered alongside existing ones. Upgrades continue to read existing user
+catalogues and session records. Proxenos may migrate its internal state files.
+Resuming a session also depends on the installed provider CLI and its state.
+
 ## Licence
 
 [Apache-2.0](LICENSE).
