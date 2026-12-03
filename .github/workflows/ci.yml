@@ -116,16 +116,18 @@ jobs:
         with:
           tool: cargo-llvm-cov@0.9.2
 
-      # The build as released, without the test tools.
+      # Each hosted runner starts with a fresh coverage directory. Record the tests
+      # for the release feature set first and keep their profiles for the combined report.
       - name: Test the release configuration
-        run: cargo test --locked
+        run: cargo llvm-cov --locked --no-report
 
       # Builds the unpacked crate on every platform. Unlike `cargo package`, a dry run also
       # fails if `publish = false` comes back. It needs no registry token.
       - name: Verify the crates.io package
         run: cargo publish --dry-run --locked
 
-      # Runs the tests. Each platform must cover every line it compiles, including `build.rs`.
+      # Run the test-tools suite and retain the release profiles with `--no-clean`.
+      # Each platform must cover every line across both feature sets, including `build.rs`.
       # `--include-build-script` measures that wrapper. The Windows and non-Windows plans live
       # in `src/embed_icons.rs` and are both exercised by the unit tests, so a Linux host still
       # covers the Windows resource branch. The MCP tests need the `test-tools` feature, which
@@ -133,7 +135,7 @@ jobs:
       # Job or group termination can interrupt a per-process profile write. LLVM warns about
       # those inputs and merges the valid profiles. The report still requires full line coverage.
       - name: Test with full line coverage
-        run: cargo llvm-cov --locked --features test-tools --include-build-script --failure-mode all --lcov --output-path lcov.info --fail-under-lines 100
+        run: cargo llvm-cov --locked --features test-tools --no-clean --include-build-script --failure-mode all --lcov --output-path lcov.info --fail-under-lines 100
 
       # SonarCloud reads the Linux profile. The gate above is what holds every platform
       # to 100%; the paths in the other platforms' profiles would not resolve on the
