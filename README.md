@@ -26,13 +26,14 @@ Download the [latest release](#install-a-release) or install from
 
 ```sh
 cargo install proxenos --locked
-proxenos integrate claude-code   # or: proxenos integrate codex
+proxenos integrate claude-code
 proxenos doctor
 ```
 
-Start a new client session; installed provider CLIs other than the client's own appear as
-`<provider>` and `<provider>-reply` tools alongside `await`, `cancel` and `usage`. For
-Antigravity, Kimi, Grok or Copilot, use [manual MCP registration](#connect-a-client).
+For Codex or Antigravity, use `proxenos integrate codex` or `proxenos integrate antigravity`
+in the same step. For Kimi, Grok or Copilot, use [manual MCP registration](#connect-a-client).
+Start a new client session. Installed provider CLIs other than the client's own appear as
+`<provider>` and `<provider>-reply` tools alongside `await`, `cancel` and `usage`.
 
 ## How it works
 

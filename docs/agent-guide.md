@@ -105,6 +105,80 @@ sharing. [Open a Proxenos issue](https://github.com/mateusz-klatt/proxenos/issue
 4. After a full week without a required fallback, give the owner the cutover record and results
    for the decision on retiring the previous registration, package, and user-level rules.
 
+### Translate existing tool calls
+
+Use the tool list from a fresh client session to find the Proxenos names. When replacing calls
+to claude-delegator 3.5.1, update both the request and the result path.
+
+| claude-delegator 3.5.1 | Proxenos |
+| --- | --- |
+| `agy` and `agy-reply` | `antigravity` and `antigravity-reply` |
+| `sandbox: "read-only"` or `"workspace-write"` | `access: "read-only"` or `"full"` where the provider supports it. Check the [access table](#choose-a-provider-and-scope-the-task). |
+| `timeout` | `timeout_ms`. Both values are in milliseconds. Set it for each turn that needs a deadline. |
+| Result `threadId` | Result `reported.thread_id`. Check `failure` before using it. |
+| Reply argument `threadId` | Reply argument `thread_id` |
+
+**Start a Codex session.** The old `codex` request used these arguments.
+
+```json
+{
+  "prompt": "Review the changes for regressions.",
+  "cwd": "/work/app",
+  "sandbox": "read-only",
+  "timeout": 120000
+}
+```
+
+Send these arguments to Proxenos `codex`.
+
+```json
+{
+  "prompt": "Review the changes for regressions.",
+  "cwd": "/work/app",
+  "access": "read-only",
+  "timeout_ms": 120000
+}
+```
+
+**Reply to the same session.** The old `codex-reply` request sent the ID from the old result
+and repeated the directory and access setting.
+
+```json
+{
+  "threadId": "00000000-0000-4000-8000-000000000001",
+  "prompt": "Which test would catch the first regression?",
+  "cwd": "/work/app",
+  "sandbox": "read-only",
+  "timeout": 120000
+}
+```
+
+After a successful Proxenos start, send the ID from its `reported.thread_id` to
+`codex-reply`. This reply uses the remembered directory and access setting.
+
+```json
+{
+  "thread_id": "00000000-0000-4000-8000-000000000002",
+  "prompt": "Which test would catch the first regression?",
+  "timeout_ms": 120000
+}
+```
+
+### Check Grok and Cursor compatibility
+
+| Direction | Configuration or measured behavior |
+| --- | --- |
+| Grok calls Proxenos | [Register manually](../README.md#connect-a-client) with `proxenos mcp --client grok`. Check the handshake and tool list in a fresh Grok session. |
+| Proxenos calls Grok Build 1.0.92 | The native CLI completed start and reply against a local test endpoint on Linux x86_64. [Capture notes](../tests/fixtures/grok/README.md#local-model-start-and-resume) |
+| Proxenos calls Grok Build Unified 2.x | [PR #145](https://github.com/mateusz-klatt/proxenos/pull/145) records start and reply for `2.0.7` build `11c359439e88` on WSL x86_64 against a local test endpoint. Check whether your release includes that change. |
+| Cursor | The separate client profile and delegation adapter were removed after the upstream CLI merger. [Cursor decision](adr/006-drop-cursor-after-the-unified-merge.md) |
+
+Hosted Unified turns, Windows launchers and other Unified builds are tracked in
+[#106](https://github.com/mateusz-klatt/proxenos/issues/106). Unified subscription usage is
+tracked in [#104](https://github.com/mateusz-klatt/proxenos/issues/104).
+
+### Rehearse Codex registration on Linux
+
 For a Codex CLI rehearsal on Linux, set `CODEX_HOME` and `XDG_STATE_HOME` to two separate,
 private, existing absolute directories. `CODEX_HOME` selects the user configuration that
 `proxenos integrate codex` edits. `XDG_STATE_HOME` isolates the registration ownership record
