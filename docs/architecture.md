@@ -675,6 +675,14 @@ resume option; checking the returned UUID can detect a different session only af
 The capture method and its limits are recorded with the
 [Copilot fixtures](../tests/fixtures/copilot/README.md).
 
+Copilot CLI 1.0.118 reported a `session.error` with `errorType: "query"` and HTTP 503
+after a local endpoint failed. On a failed main-session terminal result that confirms
+the session UUID, Proxenos uses the diagnostic when the latest main-turn error in an intact
+capture has that shape. It keeps
+the public failure kind `unknown`, records the process exit status, and applies the shared
+redaction to the event's diagnostic. Recognized stderr errors still take precedence.
+The diagnostic describes the failed request for that run.
+
 Grok Build 1.0.92 completed a Linux headless start and an explicit UUID resume using its
 documented custom-model configuration and an isolated local endpoint. On start, Proxenos chooses
 a random UUID and passes it as `--session-id <uuid>`. A reply uses `--resume <uuid>` and requires
