@@ -424,6 +424,11 @@ reply must repeat, and by what means `read-only` is enforced, if at all. The sch
 validation are both derived from that declaration. A provider says a delegation succeeded only on
 evidence that a turn completed, not on a plausible answer or a zero exit status.
 
+Proxenos leaves the CLI's MCP configuration in place under every access mode. The CLI's own MCP
+policy decides which configured tools are reachable. Proxenos's depth guard applies to nested
+Proxenos requests that carry a supported marker. Another delegator applies its own policy.
+Section 4 describes these limits and what has been measured.
+
 The interface is fixed only after two providers with unlike reply rules, Codex and Antigravity,
 have been built against it. Building both in the first milestone was a provisional choice of vote
 4, and vote 6 backed it: eight of nine positions are for both, and one would start with Codex
