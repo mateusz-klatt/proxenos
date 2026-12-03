@@ -697,6 +697,12 @@ a loopback-only network namespace, and disabled updates, memory, and subagents. 
 read-only enforcement, and account usage for this build remain outside the measurement.
 [Unified captures](../tests/fixtures/grok/README.md#local-model-start-and-resume-on-unified-207)
 
+On 2026-12-03, Unified 2.0.9 build `a43f92cc35ed` also completed start and reply against a
+local endpoint on WSL x86_64. The reply sent the previous prompt and answer and the new
+prompt to the endpoint. Both UUID error cases still returned structured errors at exit 1.
+Proxenos applies the same command and result checks to this exact build.
+[Unified 2.0.9 captures](../tests/fixtures/grok/README.md#local-model-start-and-resume-on-unified-209)
+
 Windows launcher resolution still follows D7. The Unified wrapper behavior on Windows remains
 unmeasured.
 
@@ -902,10 +908,10 @@ ignored for identity. The six provider recognisers match case-sensitive shapes a
 | Kimi | Three dot-separated decimal components (captured `2.8.1`) with optional prerelease and build suffixes (unmeasured) |
 | Claude Code | Three dot-separated decimal components with ` (Claude Code)` suffix (captured `2.1.333 (Claude Code)`; prerelease/build suffixes unmeasured) |
 | GitHub Copilot CLI | `GitHub Copilot CLI ` followed by a digit (captured `GitHub Copilot CLI 1.0.117.`) |
-| Grok | `grok ` followed by a digit without `[unified]` (such as `1.0.92`), or the measured `grok 2.0.7 (11c359439e88, public 1.0.98) [unified]` line |
+| Grok | `grok ` followed by a digit without `[unified]` (such as `1.0.92`), or the measured `grok 2.0.7 (11c359439e88, public 1.0.98) [unified]` and `grok 2.0.9 (a43f92cc35ed, public 1.0.100) [unified]` lines |
 
 A match for another provider's distinctive signature takes priority over an ambiguous bare
-version. Grok version lines with a standalone `[unified]` token require the exact measured line above.
+version. Grok version lines with a standalone `[unified]` token require one of the exact measured lines above.
 Other recognised Unified build lines fail as unmeasured CLI generations (issue #106).
 A missing, unmeasured-generation, or mismatched version fails with kind `launch`. The failure names
 the expected CLI and identifies the other product when a foreign signature matches (or `#106` for
@@ -1065,7 +1071,7 @@ the version check cannot establish how the CLI will handle `/usage`.
   `freshness_unknown` while the period remains open, and `stale` once the reported end
   has elapsed. Both set `source: "grok_acp_billing"` and `routable: false`. ACP errors
   -32000 and -32601 return `unavailable` with reasons `authentication` and
-  `method_not_found` and fixed diagnostics. `usage` checks the measured Unified 2.0.7 build
+  `method_not_found` and fixed diagnostics. `usage` checks the measured Unified builds
   with `--version` and returns `unavailable` with reason `unmeasured_unified_usage` without
   launching an account command. Unified subscription reads and their background service are
   tracked in [issue #104](https://github.com/mateusz-klatt/proxenos/issues/104).

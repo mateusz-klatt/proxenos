@@ -7,8 +7,8 @@ Behavioural tests use the compiled Proxenos stub to replay captured streams and 
 `captured-usage-version-macos-2026-11-30.stdout.txt` preserves stdout from
 `grok --version` on macOS x86_64 (`grok 2.0.5 ... [unified]`). The doctor and
 discovery tests check the earlier `grok 1.0.92 (b06756fd6256)` format and refuse the
-unmeasured `grok 2.0.5 ... [unified]` line. The measured 2.0.7 build below is accepted
-for delegation. A different 2.0.7 build ID is also tested as unmeasured.
+unmeasured `grok 2.0.5 ... [unified]` line. The exact measured 2.0.7 and 2.0.9
+builds below are accepted for delegation. A different 2.0.7 build ID remains unmeasured.
 [Issue #100](https://github.com/mateusz-klatt/proxenos/issues/100)
 
 ## Local model start and resume on Unified 2.0.7
@@ -41,6 +41,29 @@ All named streams are unchanged. The version, start and reply stderr streams wer
 
 The compiled stub replays the reply and errors verbatim. Start replay substitutes the chosen
 UUID in memory. Hosted models, other Unified builds and account usage remain unmeasured.
+
+## Local model start and resume on Unified 2.0.9
+
+On 2026-12-03, Grok Build Unified `2.0.9 (a43f92cc35ed, public 1.0.100)` ran as a native
+x86_64 ELF on WSL. It used the same headless flags as 2.0.7, a fresh signed-out profile, and
+a local deterministic Chat Completions endpoint in a network namespace with only loopback.
+The endpoint returned distinct fixed answers for the start and reply. Both turns returned
+the selected UUID, `end_turn`, one turn, and 10 input and 2 output tokens. The local reply
+requests included the previous prompt and answer and the new prompt. Duplicate and unknown
+UUIDs returned structured errors at exit 1 and made no completion requests.
+
+The version, start and reply stderr streams were empty. The nonempty streams below are
+unchanged. The stub substitutes the start UUID in memory and replays the reply and errors.
+
+| Filename after `captured-unified-2.0.9-` | SHA-256 |
+| --- | --- |
+| `version.stdout.txt` | `ad081abb5c43dfb427fd847b06f9eb3912ac47a6e5ad115fe38a2e75c36b84bf` |
+| `start.stdout.json` | `ad976a04558100766a1e11ab1b01cf2bda24fb6334c147dd7a0ff3e6d6a2302c` |
+| `reply.stdout.json` | `700364cb7eb98bb9e943431bb1ee59f975a0be1fcbb6b5d7d26ed6f1f0334a13` |
+| `existing-id.stdout.json` | `c8542b4cbed0737a892ad983fb2354d64ba7da42c5770e1a187a16ee21074445` |
+| `existing-id.stderr.txt` | `91d4bbb6abe37e0ebb3d0a8efa03ecf212b506e22f4ea77ff4b1ce5031f6f50a` |
+| `unknown-session.stdout.json` | `1608a604aad132fc2e6530f9b5e2607fa6a26ad0fa32c3fdb30a2eb5e350cf16` |
+| `unknown-session.stderr.txt` | `353a0fbed0ffe8c55dfaae07328f4120ca23f7acfb5ee2a336967173a9b999bd` |
 
 ## Subscription usage on macOS
 

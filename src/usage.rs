@@ -115,7 +115,7 @@ impl Source {
                 let (exe, version) = CommandRead::new(&providers::GROK, &[])
                     .checked_cli(deadline, cancel, activity.clone())
                     .await?;
-                if version == providers::GROK_UNIFIED_VERSION {
+                if providers::GROK_UNIFIED_VERSIONS.contains(&version.as_str()) {
                     return Err(UNMEASURED_UNIFIED_USAGE.into());
                 }
                 Ok(grok::read(exe, deadline, cancel, activity).await?)

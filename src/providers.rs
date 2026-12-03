@@ -23,7 +23,7 @@ use crate::supervise::Finished;
 pub(crate) use codex::SPEC as CODEX;
 pub(crate) use grok::SPEC as GROK;
 pub(crate) use version::{
-    GROK_UNIFIED_VERSION, VersionFormat, VersionMismatch, VersionSignature,
+    GROK_UNIFIED_VERSIONS, VersionFormat, VersionMismatch, VersionSignature,
     identify as identify_version,
 };
 
