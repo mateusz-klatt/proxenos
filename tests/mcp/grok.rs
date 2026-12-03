@@ -17,6 +17,10 @@ const MISSING: &str = include_str!("../fixtures/grok/captured-unknown-session.st
 const MISSING_ERR: &str = include_str!("../fixtures/grok/captured-unknown-session.stderr.txt");
 const ID_IN_USE: &str = include_str!("../fixtures/grok/captured-session-id-in-use.stdout.json");
 const ID_IN_USE_ERR: &str = include_str!("../fixtures/grok/captured-session-id-in-use.stderr.txt");
+pub(super) const UNIFIED_VERSION: &str =
+    include_str!("../fixtures/grok/captured-unified-2.0.7-version.stdout.txt");
+pub(super) const UNIFIED_209_VERSION: &str =
+    include_str!("../fixtures/grok/captured-unified-2.0.9-version.stdout.txt");
 const SESSION: &str = "01a21907-cf8c-7550-ad5c-dadebae7ae4b";
 const ABSENT: &str = "00000000-0000-4000-8000-000000000001";
 const INTERRUPTED_TURN_HISTORY: &str = "Grok keeps the interrupted turn in the session history.";
@@ -25,6 +29,124 @@ const TIMEOUT_MESSAGE: &str = "exceeded the call's deadline. Edits on disk are n
 fn echo_session(mut result: Value, flag: &str) -> Value {
     result["sessionId"] = json!("{{arg}}");
     json!({"stdout": result.to_string(), "stdout_arg": flag})
+}
+
+#[test]
+fn measured_unified_grok_reports_captured_turns_and_session_errors() {
+    assert_unified_capture(&UnifiedCapture {
+        version: UNIFIED_VERSION,
+        session: "fd383d57-168b-4890-a157-90c8540ab944",
+        absent: ABSENT,
+        start: include_str!("../fixtures/grok/captured-unified-2.0.7-start.stdout.json"),
+        reply: include_str!("../fixtures/grok/captured-unified-2.0.7-reply.stdout.json"),
+        existing: (
+            include_str!("../fixtures/grok/captured-unified-2.0.7-existing-id.stdout.json"),
+            include_str!("../fixtures/grok/captured-unified-2.0.7-existing-id.stderr.txt"),
+        ),
+        unknown: (
+            include_str!("../fixtures/grok/captured-unified-2.0.7-unknown-session.stdout.json"),
+            include_str!("../fixtures/grok/captured-unified-2.0.7-unknown-session.stderr.txt"),
+        ),
+    });
+}
+
+#[test]
+fn measured_unified_grok_209_reports_captured_turns_and_session_errors() {
+    assert_unified_capture(&UnifiedCapture {
+        version: UNIFIED_209_VERSION,
+        session: "a3f00600-6275-4ef0-921f-9080e8486412",
+        absent: "9264264f-5132-47b1-899c-784a56f927c2",
+        start: include_str!("../fixtures/grok/captured-unified-2.0.9-start.stdout.json"),
+        reply: include_str!("../fixtures/grok/captured-unified-2.0.9-reply.stdout.json"),
+        existing: (
+            include_str!("../fixtures/grok/captured-unified-2.0.9-existing-id.stdout.json"),
+            include_str!("../fixtures/grok/captured-unified-2.0.9-existing-id.stderr.txt"),
+        ),
+        unknown: (
+            include_str!("../fixtures/grok/captured-unified-2.0.9-unknown-session.stdout.json"),
+            include_str!("../fixtures/grok/captured-unified-2.0.9-unknown-session.stderr.txt"),
+        ),
+    });
+}
+
+struct UnifiedCapture {
+    version: &'static str,
+    session: &'static str,
+    absent: &'static str,
+    start: &'static str,
+    reply: &'static str,
+    existing: (&'static str, &'static str),
+    unknown: (&'static str, &'static str),
+}
+
+fn assert_unified_capture(capture: &UnifiedCapture) {
+    let fleet = Fleet::new(&["grok"]);
+    super::usage::stub_version(&fleet, "grok", capture.version);
+    fleet.script(
+        "grok",
+        json!([
+            {"stdout": capture.start.replace(capture.session, "{{arg}}"), "stdout_arg": "--session-id"},
+            {"stdout": capture.reply},
+            {"code": 1, "stdout": capture.existing.0, "stderr": capture.existing.1},
+            {"code": 1, "stdout": capture.unknown.0, "stderr": capture.unknown.1}
+        ]),
+    );
+    let mut server = fleet.server("codex");
+    let start = call(
+        &mut server,
+        "grok",
+        json!({"prompt":"Start.","model":"proxenos-local"}),
+    );
+    let chosen = recorded_session_arg(&fleet, "--session-id");
+    assert_eq!(Uuid::parse_str(&chosen).unwrap().get_version_num(), 4);
+    let reply = call(
+        &mut server,
+        "grok-reply",
+        json!({"prompt":"Reply.","thread_id":capture.session,"cwd":fleet.root,"mode":"advisory","access":"full","model":"proxenos-local"}),
+    );
+    assert_eq!(recorded_session_arg(&fleet, "--resume"), capture.session);
+
+    for (result, expected_id, native_output) in [
+        (&start, chosen.as_str(), capture.start),
+        (&reply, capture.session, capture.reply),
+    ] {
+        let native_output: Value = serde_json::from_str(native_output).unwrap();
+        assert_eq!(result["observed"]["state"], "finished", "{result}");
+        assert!(result["failure"].is_null(), "{result}");
+        assert_eq!(result["reported"]["thread_id"], expected_id);
+        assert_eq!(result["reported"]["content"], native_output["result"]);
+        assert_eq!(result["reported"]["model"], "proxenos-local");
+        assert_eq!(
+            result["reported"]["usage"],
+            json!({"input_tokens":10,"output_tokens":2,"total_tokens":12,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"reasoning_tokens":0})
+        );
+    }
+    assert_eq!(
+        reply["observed"]["attempts"][0]["stdout_bytes"],
+        capture.reply.len()
+    );
+
+    let existing = call(&mut server, "grok", json!({"prompt":"Duplicate."}));
+    let unknown = call(
+        &mut server,
+        "grok-reply",
+        json!({"prompt":"Missing.","thread_id":capture.absent,"cwd":fleet.root,"mode":"advisory","access":"full"}),
+    );
+    for (result, diagnostic, detail) in [
+        (&existing, capture.existing.1, "is already in use"),
+        (&unknown, capture.unknown.1, "No session found"),
+    ] {
+        assert_reported_failure(
+            result,
+            Some(("abnormal_exit", "exit code 1")),
+            "unknown",
+            detail,
+        );
+        assert_eq!(result["reported"]["diagnostic"], diagnostic);
+        assert!(result["reported"]["thread_id"].is_null(), "{result}");
+        assert!(result["reported"]["content"].is_null(), "{result}");
+    }
+    fleet.assert_steps_remaining("grok", 0);
 }
 
 #[test]

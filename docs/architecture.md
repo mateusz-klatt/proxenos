@@ -687,6 +687,25 @@ only when exactly one model-usage entry reports a positive call count. With seve
 enforcement of read-only access across Grok tools is unverified. The
 [Grok fixtures](../tests/fixtures/grok/README.md) record the local measurement and its limits.
 
+On 2026-12-02, Grok Build Unified 2.0.7 build `11c359439e88` accepted the same JSON print
+and UUID flags against a deterministic local model on WSL x86_64. A start with `--session-id`
+and a reply with `--resume` both echoed the selected UUID, reported `end_turn`, and returned
+one turn with token and model data. A duplicate start UUID and an unknown resume UUID each
+exited 1 with a structured error. Proxenos applies the same command construction, completion
+checks, and full access mode to this build. The experiment used a fresh signed-out profile,
+a loopback-only network namespace, and disabled updates, memory, and subagents. Hosted models,
+read-only enforcement, and account usage for this build remain outside the measurement.
+[Unified captures](../tests/fixtures/grok/README.md#local-model-start-and-resume-on-unified-207)
+
+On 2026-12-03, Unified 2.0.9 build `a43f92cc35ed` also completed start and reply against a
+local endpoint on WSL x86_64. The reply sent the previous prompt and answer and the new
+prompt to the endpoint. Both UUID error cases still returned structured errors at exit 1.
+Proxenos applies the same command and result checks to this exact build.
+[Unified 2.0.9 captures](../tests/fixtures/grok/README.md#local-model-start-and-resume-on-unified-209)
+
+Windows launcher resolution still follows D7. The Unified wrapper behavior on Windows remains
+unmeasured.
+
 Proxenos sets `IRIS_GROK_NO_WAKE=1` in the child environment on Grok starts and replies.
 In Iris 0.1.18 or later, the Grok Stop hook skips its wake-monitor requirement. Iris and other
 MCP servers still follow the user's configuration. Hosts running Iris 0.1.17 or earlier ignore
@@ -889,13 +908,12 @@ ignored for identity. The six provider recognisers match case-sensitive shapes a
 | Kimi | Three dot-separated decimal components (captured `2.8.1`) with optional prerelease and build suffixes (unmeasured) |
 | Claude Code | Three dot-separated decimal components with ` (Claude Code)` suffix (captured `2.1.333 (Claude Code)`; prerelease/build suffixes unmeasured) |
 | GitHub Copilot CLI | `GitHub Copilot CLI ` followed by a digit (captured `GitHub Copilot CLI 1.0.117.`) |
-| Grok | `grok ` followed by a digit for the unmeasured 1.x format (such as `1.0.92`), excluding the captured `[unified]` generation |
+| Grok | `grok ` followed by a digit without `[unified]` (such as `1.0.92`), or the measured `grok 2.0.7 (11c359439e88, public 1.0.98) [unified]` and `grok 2.0.9 (a43f92cc35ed, public 1.0.100) [unified]` lines |
 
 A match for another provider's distinctive signature takes priority over an ambiguous bare
-version. For `grok`, the captured `grok <digit>... [unified]` version line is recognised as a new,
-unmeasured CLI generation (issue #106) and refused as unsupported until captured, rather than
-reported as another product. A missing, unmeasured-generation, or mismatched version fails with
-kind `launch`. The failure names
+version. Grok version lines with a standalone `[unified]` token require one of the exact measured lines above.
+Other recognised Unified build lines fail as unmeasured CLI generations (issue #106).
+A missing, unmeasured-generation, or mismatched version fails with kind `launch`. The failure names
 the expected CLI and identifies the other product when a foreign signature matches (or `#106` for
 the unified CLI generation), with an excerpt subject to D2 redaction. Delegation does not remember
 the failed probe. Doctor reports the same reason as `[fail]`, and `usage` reports
@@ -1053,7 +1071,10 @@ the version check cannot establish how the CLI will handle `/usage`.
   `freshness_unknown` while the period remains open, and `stale` once the reported end
   has elapsed. Both set `source: "grok_acp_billing"` and `routable: false`. ACP errors
   -32000 and -32601 return `unavailable` with reasons `authentication` and
-  `method_not_found` and fixed diagnostics.
+  `method_not_found` and fixed diagnostics. `usage` checks the measured Unified builds
+  with `--version` and returns `unavailable` with reason `unmeasured_unified_usage` without
+  launching an account command. Unified subscription reads and their background service are
+  tracked in [issue #104](https://github.com/mateusz-klatt/proxenos/issues/104).
   [Grok CLI reference](https://docs.x.ai/build/cli/reference)
 - Kimi Code 2.8.1 on macOS listed configured providers, model counts and a default model with
   `kimi provider list`, which takes no prompt and exposes no quota. Help documents `-p`

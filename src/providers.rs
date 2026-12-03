@@ -23,7 +23,8 @@ use crate::supervise::Finished;
 pub(crate) use codex::SPEC as CODEX;
 pub(crate) use grok::SPEC as GROK;
 pub(crate) use version::{
-    VersionFormat, VersionMismatch, VersionSignature, identify as identify_version,
+    GROK_UNIFIED_VERSIONS, VersionFormat, VersionMismatch, VersionSignature,
+    identify as identify_version,
 };
 
 pub const ALL: &[Provider] = &[

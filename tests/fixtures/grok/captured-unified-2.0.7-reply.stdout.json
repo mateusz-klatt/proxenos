@@ -1,0 +1,37 @@
+{
+  "text": "PROXENOS_LOCAL_UNIFIED",
+  "stopReason": "end_turn",
+  "sessionId": "fd383d57-168b-4890-a157-90c8540ab944",
+  "requestId": "edc4edfc-8526-4f8f-82b4-133bff4b74f6",
+  "cwd": "/tmp/proxenos-local-grok-6bzsb8w8/workspace",
+  "usage": {
+    "input_tokens": 10,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 2,
+    "reasoning_tokens": 0,
+    "total_tokens": 12,
+    "inputTokens": 10,
+    "outputTokens": 2,
+    "cacheReadTokens": 0,
+    "cacheWriteTokens": 0
+  },
+  "num_turns": 1,
+  "modelUsage": {
+    "proxenos-local": {
+      "inputTokens": 10,
+      "outputTokens": 2,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 1
+    }
+  },
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 311,
+  "duration_api_ms": 311,
+  "result": "PROXENOS_LOCAL_UNIFIED",
+  "session_id": "fd383d57-168b-4890-a157-90c8540ab944",
+  "request_id": "edc4edfc-8526-4f8f-82b4-133bff4b74f6"
+}
