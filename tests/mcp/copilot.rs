@@ -285,6 +285,7 @@ fn an_unrelated_query_error_does_not_replace_the_exit_diagnostic() {
     let start = json!({"type":"assistant.turn_start","data":{"turnId":"current"}});
     let child = json!({"type":"session.error","agentId":"subagent","data":{"turnId":"current","errorType":"query","statusCode":503,"message":"child outage"}});
     let nested = json!({"type":"session.error","parentToolCallId":"tool","data":{"turnId":"current","errorType":"query","statusCode":503,"message":"nested outage"}});
+    let unidentified = json!({"type":"session.error","data":{"errorType":"query","statusCode":503,"message":"unidentified turn outage"}});
     let other_status = json!({"type":"session.error","data":{"turnId":"current","errorType":"query","statusCode":404,"message":"model not found"}});
     let terminal = json!({"type":"result","exitCode":1,"sessionId":SESSION});
     let unrelated = stream(&[
@@ -294,6 +295,7 @@ fn an_unrelated_query_error_does_not_replace_the_exit_diagnostic() {
         earlier,
         child,
         nested,
+        unidentified,
         terminal.clone(),
     ]);
     let empty = stream(&[
@@ -351,7 +353,8 @@ fn a_query_diagnostic_belongs_to_the_session_that_produced_the_terminal_result()
         old_error,
         foreign_result,
         json!({"type":"session.start","data":{"sessionId":SESSION}}),
-        json!({"type":"session.error","data":{"errorType":"query","statusCode":503,"message":"current outage"}}),
+        json!({"type":"assistant.turn_start","data":{"turnId":"current"}}),
+        json!({"type":"session.error","data":{"turnId":"current","errorType":"query","statusCode":503,"message":"current outage"}}),
         terminal,
     ]);
     fleet.script(
