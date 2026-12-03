@@ -816,12 +816,12 @@ fn emit_host_lock_marker(marker: &str) {
     }
 }
 
-#[cfg(feature = "test-tools")]
 async fn acquire_reply_key_lock(
     key_lock: &tokio::sync::Mutex<()>,
 ) -> tokio::sync::MutexGuard<'_, ()> {
+    #[cfg(feature = "test-tools")]
     if save_lock_markers_enabled() {
-        match key_lock.try_lock() {
+        return match key_lock.try_lock() {
             Ok(guard) => guard,
             Err(_) => {
                 write_test_marker("proxenos test session reply: waiting for key lock");
@@ -829,16 +829,8 @@ async fn acquire_reply_key_lock(
                 write_test_marker("proxenos test session reply: acquired key lock");
                 guard
             }
-        }
-    } else {
-        key_lock.lock().await
+        };
     }
-}
-
-#[cfg(not(feature = "test-tools"))]
-async fn acquire_reply_key_lock(
-    key_lock: &tokio::sync::Mutex<()>,
-) -> tokio::sync::MutexGuard<'_, ()> {
     key_lock.lock().await
 }
 
