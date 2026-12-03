@@ -235,7 +235,7 @@ fn version_probe_strips_colour_and_retries_after_a_foreign_version() {
 }
 
 #[test]
-fn version_probe_preserves_incomplete_csi_sequences() {
+fn version_probe_keeps_incomplete_csi_text_for_identity() {
     let fleet = Fleet::new(&["codex"]);
     fleet.script(
         "codex",
@@ -243,20 +243,16 @@ fn version_probe_preserves_incomplete_csi_sequences() {
     );
 
     let mut server = fleet.server("claude");
-    for (stdout, expected_line, expected_diagnostic) in [
-        ("\x1b[3\ncodex-cli 0.172.0\n", "\x1b[3", r"\u{1b}[3"),
-        (
-            "Other Product \x1b[1",
-            "Other Product \x1b[1",
-            r"Other Product \u{1b}[1",
-        ),
+    for (stdout, expected_diagnostic) in [
+        ("\x1b[3\ncodex-cli 0.172.0\n", "[3"),
+        ("Other Product \x1b[1", "Other Product [1"),
     ] {
         version(&fleet, "codex", json!({"stdout": stdout}));
         let rejected = call(&mut server, "codex", json!({"prompt": "incomplete csi"}));
         assert_observed_failure(
             &rejected,
             "launch",
-            &format!("unrecognised format: {expected_line:?}"),
+            &format!("unrecognised format: {expected_diagnostic:?}"),
         );
         let diagnostic = rejected["reported"]["diagnostic"].as_str().unwrap();
         assert_eq!(diagnostic, expected_diagnostic);

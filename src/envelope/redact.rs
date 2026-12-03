@@ -7,6 +7,8 @@
 //! near `"code"`/`"enter"`, or any failed turn with a truncated capture) withhold the entire text
 //! field with a fixed explanation instead of redacting substrings in place.
 
+use std::borrow::Cow;
+
 use crate::providers::Report;
 
 use super::{AUTHENTICATION_FAILURE_MESSAGE, Failure, FailureKind};
@@ -56,10 +58,12 @@ pub(super) fn redact_report(report: &mut Report) -> bool {
                 .is_some_and(|reset| matches_detector(reset, false))
     });
     let diagnostic_matched = !report.diagnostic_scanned
-        && report
-            .diagnostic
-            .as_deref()
-            .is_some_and(|diag| matches_detector(diag, true));
+        && report.diagnostic.as_mut().is_some_and(|diagnostic| {
+            let (excerpt, withheld) =
+                diagnostic_excerpt(diagnostic, DIAGNOSTIC_LIMIT, report.from_truncated_capture);
+            *diagnostic = excerpt;
+            withheld
+        });
     let tainted = report.from_truncated_capture
         || report.diagnostic_redacted
         || failure_matched
@@ -79,9 +83,6 @@ pub(super) fn redact_report(report: &mut Report) -> bool {
             omitted = true;
         }
         return omitted;
-    }
-    if let Some(diagnostic) = &mut report.diagnostic {
-        diagnostic.truncate(diagnostic.floor_char_boundary(DIAGNOSTIC_LIMIT));
     }
     report.diagnostic_scanned = true;
     false
@@ -117,22 +118,22 @@ fn redact_failure_message(message: &mut String, replacement: &str) -> bool {
     true
 }
 
-/// Inspects the full `input` before truncating to at most `max_bytes` on a UTF-8 char boundary.
-/// When `capture_truncated` is `true` or the heuristic detector matches anywhere in `input`,
-/// returns the fixed diagnostic withholding notice and `true`; otherwise returns the clean
-/// bounded excerpt and `false`.
+/// Checks the captured text and its plain-text form before taking a UTF-8-safe excerpt.
 pub(crate) fn diagnostic_excerpt(
     input: &str,
     max_bytes: usize,
     capture_truncated: bool,
 ) -> (String, bool) {
-    if capture_truncated || matches_detector(input, true) {
-        (WITHHELD_DIAGNOSTIC.to_owned(), true)
-    } else {
+    if !capture_truncated
+        && !matches_detector(input, true)
+        && let Some(plain) = checked_plain_diagnostic(input)
+    {
         (
-            input[..input.floor_char_boundary(max_bytes)].to_owned(),
+            plain[..plain.floor_char_boundary(max_bytes)].to_owned(),
             false,
         )
+    } else {
+        (WITHHELD_DIAGNOSTIC.to_owned(), true)
     }
 }
 
@@ -145,17 +146,81 @@ pub(crate) fn probe_version_excerpt(
     max_bytes: usize,
     capture_truncated: bool,
 ) -> (String, bool) {
-    if capture_truncated
-        || matches_detector(raw, true)
-        || (raw != stripped && matches_detector(stripped, true))
+    if !capture_truncated
+        && !matches_detector(raw, true)
+        && (raw == stripped || !matches_detector(stripped, true))
+        && checked_plain_diagnostic(stripped).is_some()
     {
-        (WITHHELD_PROBE_VERSION.to_owned(), true)
-    } else {
+        let line = plain_diagnostic(line);
         (
             line[..line.floor_char_boundary(max_bytes)].to_owned(),
             false,
         )
+    } else {
+        (WITHHELD_PROBE_VERSION.to_owned(), true)
     }
+}
+
+fn checked_plain_diagnostic(input: &str) -> Option<Cow<'_, str>> {
+    let plain = plain_diagnostic(input);
+    (plain.as_ref() == input || !matches_detector(&plain, true)).then_some(plain)
+}
+
+fn plain_diagnostic(mut input: &str) -> Cow<'_, str> {
+    let removable = |ch: char| ch.is_control() && ch != '\n' && ch != '\t';
+    let Some(mut offset) = input.find(removable) else {
+        return Cow::Borrowed(input);
+    };
+    let mut plain = String::new();
+    loop {
+        plain.push_str(&input[..offset]);
+        let control = input[offset..].chars().next().expect("matched control");
+        input = &input[offset + control.len_utf8()..];
+        input = match control {
+            '\u{9b}' => after_csi(input).unwrap_or(input),
+            '\u{9d}' => after_osc(input),
+            '\x1b' => {
+                if let Some(suffix) = input.strip_prefix('[').and_then(after_csi) {
+                    suffix
+                } else if let Some(payload) = input.strip_prefix(']') {
+                    after_osc(payload)
+                } else {
+                    input
+                }
+            }
+            _ => input,
+        };
+        let Some(next) = input.find(removable) else {
+            break;
+        };
+        offset = next;
+    }
+    plain.push_str(input);
+    Cow::Owned(plain)
+}
+
+/// A CSI has optional parameter and intermediate bytes, then one final byte.
+pub(crate) fn after_csi(sequence: &str) -> Option<&str> {
+    sequence
+        .trim_start_matches(|ch| matches!(ch, '\x30'..='\x3f'))
+        .trim_start_matches(|ch| matches!(ch, '\x20'..='\x2f'))
+        .strip_prefix(|ch| matches!(ch, '\x40'..='\x7e'))
+}
+
+fn after_osc(mut payload: &str) -> &str {
+    while let Some(offset) = payload.find(['\x07', '\x1b', '\u{9c}']) {
+        let marker = &payload[offset..];
+        if let Some(suffix) = marker
+            .strip_prefix(['\x07', '\u{9c}'])
+            .or_else(|| marker.strip_prefix("\x1b\\"))
+        {
+            return suffix;
+        }
+        // A bare escape inside the payload is a single byte.
+        payload = &marker[1..];
+    }
+    // An unterminated OSC consumes the remainder of the captured diagnostic.
+    ""
 }
 
 fn matches_detector(input: &str, require_code_cue: bool) -> bool {
