@@ -11,7 +11,7 @@ use crate::supervise::Finished;
 
 const MAX_SESSION_ID_LEN: usize = 128;
 
-pub(super) const SPEC: Provider = Provider {
+pub(crate) const SPEC: Provider = Provider {
     name: "kimi",
     cli: "kimi",
     version: VersionFormat {

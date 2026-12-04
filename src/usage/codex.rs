@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::discovery::Executable;
 use crate::mcp::Activity;
+use crate::platform::Input;
 use crate::supervise::write_stdin;
 
 use super::rpc::{self, Output, ReadResult, bounded, unavailable};
@@ -87,7 +88,15 @@ pub(super) async fn read(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = rpc::spawn(command, deadline, cancel, activity).await?;
+    let mut child = rpc::spawn(
+        command,
+        Input::Piped,
+        Vec::new(),
+        deadline,
+        cancel,
+        activity,
+    )
+    .await?;
     let writer = child.stdin.take().expect("stdin was piped");
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout was piped"))
         .take(super::REPORT_LIMIT as u64 + 1);

@@ -1,0 +1,220 @@
+//! Kimi Code's local server answers an account read with the subscription windows.
+use std::net::Ipv4Addr;
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{self, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
+
+use crate::discovery::Executable;
+use crate::mcp::Activity;
+use crate::platform::Input;
+use crate::supervise::cleanup::DirectoryLease;
+
+use super::rpc::{self, Output, ReadResult, bounded, unavailable};
+
+pub(super) const MINIMUM_VERSION: [u32; 3] = [2, 9, 0];
+pub(super) const AUTHENTICATION: &str = "authentication";
+
+const COMMAND: [&str; 4] = ["web", "--json", "--port", "0"];
+const SOURCE: &str = "kimi_server_usage";
+
+#[derive(Deserialize)]
+struct Ready {
+    origin: String,
+    token: String,
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    data: Account,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Account {
+    Ok { quota: Quota },
+    Error { status: Option<u16> },
+}
+
+#[derive(Deserialize)]
+struct Quota {
+    usages: Usages,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Usages {
+    limit5h: Option<Limit>,
+    limit7d: Option<Limit>,
+    month_total: Option<Limit>,
+    month_code: Option<Limit>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Limit {
+    used_ratio: f64,
+    reset_at: Option<String>,
+}
+
+/// The server prints one line once it listens. The line names its loopback origin and the
+/// bearer token it generated for this run.
+async fn ready(stdout: &mut Output) -> ReadResult<(u16, String)> {
+    let mut line = Vec::new();
+    let size = stdout
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(unavailable)?;
+    if stdout.limit() == 0 {
+        return Err("capture");
+    }
+    if size == 0 {
+        return Err("unavailable");
+    }
+    let Ready { origin, token } = serde_json::from_slice(&line).map_err(|_| "invalid_report")?;
+    // The request goes to the loopback address whatever the line says, and the token goes
+    // into a header line, so the line supplies a port and a token without line breaks.
+    let port = origin
+        .strip_prefix("http://127.0.0.1:")
+        .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|port| port.parse::<u16>().ok());
+    let sendable = !token.is_empty()
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte));
+    port.filter(|_| sendable)
+        .map(|port| (port, token))
+        .ok_or("invalid_report")
+}
+
+/// One GET on a fresh connection. The server closes the connection after its response.
+async fn account(port: u16, token: &str) -> ReadResult<Vec<u8>> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .map_err(unavailable)?;
+    let request = format!(
+        "GET /api/v1/oauth/usage HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(unavailable)?;
+    let mut response = Vec::new();
+    stream
+        .take(super::REPORT_LIMIT as u64 + 1)
+        .read_to_end(&mut response)
+        .await
+        .map_err(unavailable)?;
+    (response.len() <= super::REPORT_LIMIT)
+        .then_some(response)
+        .ok_or("capture")
+}
+
+fn report(response: &[u8]) -> ReadResult<Value> {
+    let response = std::str::from_utf8(response).map_err(|_| "invalid_report")?;
+    let (head, body) = response.split_once("\r\n\r\n").ok_or("invalid_report")?;
+    let status = head
+        .strip_prefix("HTTP/")
+        .and_then(|line| line.split_ascii_whitespace().nth(1))
+        .ok_or("invalid_report")?;
+    if status != "200" {
+        return Err("unavailable");
+    }
+    let answer: Answer = serde_json::from_str(body).map_err(|_| "invalid_report")?;
+    let usages = match answer.data {
+        Account::Ok { quota } => quota.usages,
+        // A signed-out profile answers with this status inside a successful response.
+        Account::Error { status: Some(401) } => return Err(AUTHENTICATION),
+        Account::Error { .. } => return Err("unavailable"),
+    };
+
+    let now = super::unix_now();
+    let mut stale = false;
+    let mut windows = Vec::new();
+    for (limit, bucket, period, duration) in [
+        (usages.limit5h, "all", "five_hour", Some(300)),
+        (usages.limit7d, "all", "weekly", Some(10_080)),
+        (usages.month_total, "all", "monthly", None),
+        (usages.month_code, "kimi_code", "monthly", None),
+    ] {
+        let Some(limit) = limit else {
+            continue;
+        };
+        if !(0.0..=1.0).contains(&limit.used_ratio) {
+            return Err("invalid_report");
+        }
+        let reset = limit
+            .reset_at
+            .map(|at| super::unix_seconds(&at).ok_or("invalid_report"))
+            .transpose()?;
+        stale |= reset.is_some_and(|reset| reset <= now);
+        windows.push(json!({
+            "bucket": bucket,
+            "period": period,
+            "duration_minutes": duration,
+            "used_percent": limit.used_ratio * 100.0,
+            "resets_at_unix_seconds": reset,
+        }));
+    }
+
+    let status = if windows.is_empty() {
+        "no_windows"
+    } else if stale {
+        "stale"
+    } else {
+        "freshness_unknown"
+    };
+    Ok(json!({
+        "status": status,
+        "source": SOURCE,
+        "routable": false,
+        "windows": windows,
+    }))
+}
+
+pub(super) async fn read(
+    exe: Executable,
+    scratch: &DirectoryLease,
+    deadline: Instant,
+    cancel: &CancellationToken,
+    activity: Activity,
+) -> ReadResult<Value> {
+    let mut command = Command::new(exe.program);
+    command
+        .args(exe.prefix)
+        .args(COMMAND)
+        .current_dir(scratch.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let files = vec![scratch.for_child()];
+    let mut child = rpc::spawn(command, Input::Closed, files, deadline, cancel, activity).await?;
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout was piped"))
+        .take(super::REPORT_LIMIT as u64 + 1);
+    let mut stderr = child.stderr.take().expect("stderr was piped");
+    let result = bounded(deadline, cancel, async {
+        let exchange = async {
+            let (port, token) = ready(&mut stdout).await?;
+            account(port, &token).await
+        };
+        tokio::pin!(exchange);
+        let mut sink = io::sink();
+        tokio::select! {
+            result = &mut exchange => result,
+            _ = io::copy(&mut stderr, &mut sink) => exchange.await,
+        }
+    })
+    .await;
+
+    // The server runs until it is stopped, whatever the exchange returned. Its token was
+    // valid for this process only.
+    drop(stdout);
+    drop(stderr);
+    let stopped = child.stop().await;
+    let (status, _) = child.finish().await;
+    stopped.and(status).map_err(|_| "cleanup_failed")?;
+    result.and_then(|response| report(&response))
+}

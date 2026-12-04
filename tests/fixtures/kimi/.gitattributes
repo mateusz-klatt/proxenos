@@ -1,1 +1,2 @@
 captured-usage-help-macos-2026-11-30.stdout.txt whitespace=-blank-at-eof
+captured-usage-*.response.http -text !eol whitespace=-blank-at-eol

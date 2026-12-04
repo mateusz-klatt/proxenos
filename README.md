@@ -69,8 +69,9 @@ sequenceDiagram
 - a result envelope with one top-level `failure`;
 - heuristic withholding of sign-in material from failure and diagnostic text;
 - `integrate` and `doctor` for Claude Code, Codex CLI and Antigravity CLI;
-- `usage` accepts all six providers. Codex, Claude, Antigravity, Copilot and Grok can report
-  subscription windows. Grok Unified and Kimi report that usage is unavailable;
+- `usage` accepts all six providers. Codex, Claude, Antigravity, Kimi, Copilot and Grok can
+  report subscription windows. The Kimi read starts Kimi's local server for one loopback
+  request. Grok Unified reports that usage is unavailable;
 - model and effort hints from an offline catalogue in the tool schemas, with an [optional user overlay](#configure-model-defaults); unlisted models are still accepted;
 - optional `expert` roles on starts for code review, debugging and claim verification. Roles guide the delegate and grant no permissions.
 
