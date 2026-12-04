@@ -106,6 +106,31 @@ usage breakdown in `result` (which includes settings paths and extension names).
 capture also replaces the host's time zone label in its two reset lines. The remaining captures
 contain no credentials, account identifiers, or organization names.
 
+`usage-linux-utc-2026-12-04.stdout.json` is a redacted capture from Claude Code `2.1.336` on
+2026-12-04, Linux x86_64. The command ran in a fresh empty temporary directory with stdin closed
+and `CLAUDECODE` removed from its environment, exited 0, produced empty stderr, and spent no
+model call. `captured-usage-version-linux-2026-12-04.stdout.txt` preserves `claude --version`
+stdout from the same build and date. That command also exited 0 with empty stderr.
+
+```sh
+env -u CLAUDECODE TZ=UTC claude -p /usage --output-format json --setting-sources '' --strict-mcp-config --no-session-persistence
+```
+
+The result has `local_command: "usage"`, `num_turns: 0`, `duration_api_ms: 0`,
+`total_cost_usd: 0`, zero token counters, and an empty `modelUsage` object. Both reset lines read
+`resets Dec 11, 7am (UTC)`. The date and time are joined by a comma where the macOS captures have
+` at `, and a reset on the hour has no minutes. A run on the same host about two hours earlier,
+which was not kept, printed `Dec 11, 6:59am (UTC)` for the same windows. The stdout bytes are
+preserved apart from the replacements made in the macOS captures: `session_id`, `uuid`,
+`credential_expires_at`, and the local usage breakdown in `result`. The capture contains no
+credentials, account identifiers, or organization names.
+
+The installed 2.1.336 program asks its runtime for an en-US date whatever the user's locale is,
+leaves out the minutes when they are zero, and adds the year when the reset falls in another
+calendar year (`Jan 3, 2027, 7am` in the comma form). These points were read from the program's
+text. The year form has not been captured. The macOS and Linux captures differ in platform and
+in release, so which of the two decides the join is not established.
+
 `usage-print-isolated.stdout.json` is the earlier WIP redacted capture of the first command on
 Windows x86_64. Its `session_id` and `uuid` were replaced before it was added. The WIP did not
 record its CLI version, exact date, or exit code. This result reports local session costs and zero

@@ -4,10 +4,15 @@ use std::time::SystemTime;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 
-use super::{measured_usage_fleet, usage};
+use crate::provider_support::Fleet;
+
+use super::{measured_usage_fleet, stub_version, usage};
 
 const MACOS_UTC: &str = include_str!("../fixtures/claude/usage-macos-utc.stdout.json");
 const MACOS_LOCAL: &str = include_str!("../fixtures/claude/usage-macos.stdout.json");
+const LINUX_UTC: &str = include_str!("../fixtures/claude/usage-linux-utc-2026-12-04.stdout.json");
+const LINUX_VERSION: &str =
+    include_str!("../fixtures/claude/captured-usage-version-linux-2026-12-04.stdout.txt");
 const WINDOWS_LOCAL_ONLY: &str =
     include_str!("../fixtures/claude/usage-print-isolated.stdout.json");
 
@@ -128,6 +133,111 @@ fn claude_usage_preserves_bounded_resets_and_flags_expired_or_unknown_windows() 
             .all(|window| window["resets_at_unix_seconds"].is_null())
     );
     assert!(!unknown.to_string().contains("private"));
+}
+
+#[test]
+fn claude_usage_reads_the_linux_capture_that_joins_the_date_with_a_comma() {
+    let fleet = Fleet::new(&["claude"]);
+    stub_version(&fleet, "claude", LINUX_VERSION);
+    fleet.script("claude", json!([{"stdout": LINUX_UTC}]));
+    let mut server = fleet.server("codex");
+    let report = usage(&mut server, json!({"providers":["claude"]}));
+    // Both captured lines end "resets Dec 11, 7am (UTC)". The label has no year, so the reader
+    // reports that instant only while it lies within one weekly window of the clock.
+    let reset = DateTime::parse_from_rfc3339("2026-12-11T07:00:00Z")
+        .unwrap()
+        .timestamp();
+    let now = DateTime::<Utc>::from(SystemTime::now()).timestamp();
+    let known = reset.abs_diff(now) <= 7 * 24 * 60 * 60;
+    let expected = if known { json!(reset) } else { Value::Null };
+    let status = if known && reset <= now {
+        "stale"
+    } else {
+        "freshness_unknown"
+    };
+    assert_eq!(
+        report["claude"],
+        json!({
+            "status":status,
+            "source":"cli_usage",
+            "routable":false,
+            "windows":[
+                {"bucket":"all","period":"weekly","duration_minutes":10_080,
+                 "used_percent":2,"resets_at_unix_seconds":expected},
+                {"bucket":"fable","period":"weekly","duration_minutes":10_080,
+                 "used_percent":3,"resets_at_unix_seconds":expected}
+            ]
+        })
+    );
+    let records = fleet.records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1]["env"]["TZ"], "UTC");
+}
+
+#[test]
+fn claude_usage_reads_each_reset_label_shape_and_reports_the_rest_as_unknown() {
+    let fleet = measured_usage_fleet(&["claude"]);
+    let next = DateTime::<Utc>::from(SystemTime::now()) + TimeDelta::minutes(20);
+    let minute = next.timestamp().div_euclid(60) * 60;
+    // The CLI prints no minutes for a reset on the hour.
+    let hour = (next.timestamp().div_euclid(3600) + 1) * 3600;
+    let on_the_hour = DateTime::from_timestamp(hour, 0).unwrap();
+    let beyond = next + TimeDelta::days(366);
+    let shapes = [
+        // The macOS capture joins date and time with " at ". The Linux capture uses ", ".
+        (next.format("%b %-d at %-I:%M%P").to_string(), Some(minute)),
+        (next.format("%b %-d, %-I:%M%P").to_string(), Some(minute)),
+        (
+            on_the_hour.format("%b %-d at %-I%P").to_string(),
+            Some(hour),
+        ),
+        (on_the_hour.format("%b %-d, %-I%P").to_string(), Some(hour)),
+        // A reset in another calendar year names its year. The reader accepts any named year
+        // within one window of the clock.
+        (
+            next.format("%b %-d, %Y at %-I:%M%P").to_string(),
+            Some(minute),
+        ),
+        (
+            next.format("%b %-d, %Y, %-I:%M%P").to_string(),
+            Some(minute),
+        ),
+        (
+            on_the_hour.format("%b %-d, %Y, %-I%P").to_string(),
+            Some(hour),
+        ),
+        (beyond.format("%b %-d, %Y, %-I:%M%P").to_string(), None),
+        (next.format("%b %-d, soon, %-I:%M%P").to_string(), None),
+        (next.format("%b %-d %-I:%M%P").to_string(), None),
+        (next.format("%b %-d, %-I").to_string(), None),
+        (next.format("%b %-d, pm").to_string(), None),
+        (next.format("%b %-d, \u{e9}m").to_string(), None),
+    ];
+    let steps: Vec<Value> = shapes
+        .iter()
+        .map(|(label, _)| {
+            let reply = with_windows(&format!("Current session: 14% used · resets {label} (UTC)"));
+            json!({"stdout":reply.to_string()})
+        })
+        .collect();
+    fleet.script("claude", json!(steps));
+    let mut server = fleet.server("codex");
+    for (label, reset) in shapes {
+        let report = usage(&mut server, json!({"providers":["claude"]}));
+        assert_eq!(
+            report["claude"],
+            json!({
+                "status":"freshness_unknown",
+                "source":"cli_usage",
+                "routable":false,
+                "windows":[{
+                    "bucket":"all","period":"five_hour","duration_minutes":300,
+                    "used_percent":14,"resets_at_unix_seconds":reset,
+                }]
+            }),
+            "{label}"
+        );
+    }
 }
 
 #[test]

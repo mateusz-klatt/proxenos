@@ -139,13 +139,31 @@ pub(super) fn report(bytes: &[u8]) -> Result<Value, &'static str> {
 
 fn reset_at(label: &str, now: DateTime<Utc>, duration_seconds: u64) -> Option<i64> {
     let label = label.strip_suffix(" (UTC)")?;
-    // The CLI prints the date in UTC without its year. Infer it only within one window of now,
-    // including across New Year. The minute is the smallest unit the CLI displays.
-    [-1, 0, 1]
+    // The CLI formats the reset for en-US whatever the user's locale is. The macOS capture
+    // joins date and time with " at " and the Linux capture with ", ". An hour on the hour has
+    // no minutes, and a reset in another calendar year names that year.
+    let (date, time) = label.rsplit_once(' ')?;
+    let date = date
+        .strip_suffix(" at")
+        .or_else(|| date.strip_suffix(','))?;
+    // Without a year in the label, infer it only within one window of now, including across
+    // New Year. A named year is the only candidate and passes the same bound.
+    let (day, years) = match date.split_once(", ") {
+        Some((day, year)) => (day, [year.parse::<i32>().ok()?; 3]),
+        None => (date, [-1, 0, 1].map(|offset| now.year() + offset)),
+    };
+    // The minute is the smallest unit the CLI displays.
+    let clock = if time.contains(':') {
+        time.to_owned()
+    } else {
+        let (hour, half) = time.split_at_checked(time.len().checked_sub(2)?)?;
+        format!("{hour}:00{half}")
+    };
+    years
         .into_iter()
-        .filter_map(|offset| {
-            let date = format!("{} {label}", now.year() + offset);
-            let reset = NaiveDateTime::parse_from_str(&date, "%Y %b %e at %l:%M%P").ok()?;
+        .filter_map(|year| {
+            let date = format!("{year} {day} {clock}");
+            let reset = NaiveDateTime::parse_from_str(&date, "%Y %b %e %l:%M%P").ok()?;
             Some(reset.and_utc().timestamp())
         })
         .find(|&reset| reset.abs_diff(now.timestamp()) <= duration_seconds)

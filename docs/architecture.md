@@ -1050,9 +1050,16 @@ the version check cannot establish how the CLI will handle `/usage`.
   With the same flags and `TZ=UTC`, it reports UTC reset labels. Proxenos clears `CLAUDECODE` so
   the calling Claude integration can use the reader. Both captures identify the local `usage`
   command and report zero turns, API duration, cost, and tokens. The reader checks those
-  fields and accepts only known subscription window labels and percentages. For a reset label
-  with no year, it infers a year only if the resulting UTC date is within one window of the
-  current time, with minute precision. A reset rounded beyond this bound is reported as null.
+  fields and accepts only known subscription window labels and percentages. That capture joins
+  a reset's date and time with ` at ` (`Dec 4 at 6:59am`). Claude Code 2.1.336 on Linux printed
+  `Dec 11, 7am`: a comma, and no minutes for a reset on the hour. The 2.1.336 program asks its
+  runtime for an en-US date whatever the user's locale is, and adds the year when the reset
+  falls in another calendar year. Both points were read from the installed program. The year
+  form has not been captured, and the two captures differ in platform and in release, so
+  which of the two decides the join is not established. The reader accepts each of these
+  shapes. For a reset label with no year, it infers a year only if the resulting UTC date is
+  within one window of the current time, with minute precision. A named year must pass the
+  same bound. A reset beyond this bound, or a label in another shape, is reported as null.
   The earlier Windows capture reported session cost alone, which yields `no_windows`.
   The output gives no snapshot age, plan tier, or model prices.
   Proxenos discards the local activity breakdown and keeps the read inside the CLI, so it
