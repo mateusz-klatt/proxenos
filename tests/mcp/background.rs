@@ -81,9 +81,24 @@ fn start_background(server: &mut Server, id: i64) -> String {
     body["handle"].as_str().unwrap().to_owned()
 }
 
+/// Awaits until every handle is terminal. One `await` may return at its wait limit while a stub
+/// turn is still running on a loaded host, so it is repeated within `WAIT` before asserting.
 fn await_background(server: &mut Server, id: i64, handles: &[&str]) -> Value {
-    let (body, is_error) = raw_call(server, id, "await", json!({"handles": handles}));
-    assert!(!is_error, "{body}");
+    let deadline = Instant::now() + WAIT;
+    let mut attempt = 0;
+    let body = loop {
+        let (body, is_error) = raw_call(
+            server,
+            id + 100_000 * attempt,
+            "await",
+            json!({"handles": handles}),
+        );
+        assert!(!is_error, "{body}");
+        if body["timed_out"] != true || Instant::now() >= deadline {
+            break body;
+        }
+        attempt += 1;
+    };
     assert_eq!(body["satisfied"], true, "{body}");
     assert_eq!(body["timed_out"], false, "{body}");
     body

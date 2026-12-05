@@ -1388,9 +1388,11 @@ fn adversarial_four_mib_diagnostics_complete_in_linear_time() {
         ),
     ] {
         assert!((3_900_000..=(4 << 20)).contains(&payloads[1].len()));
-        let mut timings = [[0; 3]; 2];
-        // Alternate sizes and use the fastest sample of each to limit scheduler delays.
-        for sample in 0..3 {
+        let mut timings = [[0; 5]; 2];
+        // Alternate sizes and compare the median sample of each. On a loaded host the fastest
+        // small sample can land in a quiet moment while every large sample shares the CPU, so a
+        // ratio of minimums overstates growth. A median ignores two stalled samples per size.
+        for sample in 0..5 {
             for (payload, times) in payloads.iter().zip(&mut timings) {
                 fleet.script("agy", json!([{(stream): payload, "code": code}]));
                 let result = call(&mut server, "antigravity", json!({"prompt": label}));
@@ -1432,7 +1434,7 @@ fn adversarial_four_mib_diagnostics_complete_in_linear_time() {
         for times in &mut timings {
             times.sort_unstable();
         }
-        let [[small, ..], [large, ..]] = timings;
+        let [[_, _, small, ..], [_, _, large, ..]] = timings;
         // Four times the input costs about four times as much for a linear scan, or sixteen
         // times as much for a quadratic scan. Allow for one tick of microsecond rounding.
         assert!(
