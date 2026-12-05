@@ -1,7 +1,7 @@
 //! Subscription windows printed by Claude Code's built-in local usage command.
 use std::time::SystemTime;
 
-use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -150,46 +150,58 @@ fn now() -> DateTime<Utc> {
     DateTime::<Utc>::from(SystemTime::now())
 }
 
-/// `Dec 4` or `Dec 11`: a capitalised three-letter month, one space and a day without a
-/// leading zero.
-fn is_month_day(day: &str) -> bool {
-    let Some((month, number)) = day.split_once(' ') else {
-        return false;
-    };
-    let mut letters = month.chars();
-    month.len() == 3
-        && letters.next().is_some_and(|c| c.is_ascii_uppercase())
-        && letters.all(|c| c.is_ascii_lowercase())
-        && is_unpadded(number, 31)
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Decimal digits only, with no sign or space, as the CLI prints them. Callers pass at most
+/// four digits.
+fn digits<T: From<u8> + std::ops::Add<Output = T> + std::ops::Mul<Output = T>>(
+    text: &str,
+) -> Option<T> {
+    text.bytes().try_fold(T::from(0), |value, byte| {
+        byte.is_ascii_digit()
+            .then(|| value * T::from(10) + T::from(byte - b'0'))
+    })
 }
 
-/// `7am`, `12pm` or `6:59am`: an hour from 1 to 12 without a leading zero, optionally two
-/// minute digits, then `am` or `pm`.
-fn is_clock(time: &str) -> bool {
-    let Some(clock) = time.strip_suffix("am").or_else(|| time.strip_suffix("pm")) else {
-        return false;
-    };
-    let (hour, minute) = clock.split_once(':').unwrap_or((clock, "00"));
-    is_unpadded(hour, 12)
-        && minute.len() == 2
-        && minute.bytes().all(|b| b.is_ascii_digit())
-        && minute < "60"
+/// One or two digits without a leading zero, at most `max`.
+fn unpadded(text: &str, max: u32) -> Option<u32> {
+    if text.starts_with('0') || !(1..=2).contains(&text.len()) {
+        return None;
+    }
+    digits(text).filter(|&value| value <= max)
 }
 
-fn is_unpadded(number: &str, max: u32) -> bool {
-    !number.starts_with('0')
-        && (1..=2).contains(&number.len())
-        && number.bytes().all(|b| b.is_ascii_digit())
-        && number
-            .parse::<u32>()
-            .is_ok_and(|value| (1..=max).contains(&value))
+/// `Dec 4` or `Dec 11`: a three-letter English month, one space and an unpadded day.
+fn month_day(text: &str) -> Option<(u32, u32)> {
+    let (month, day) = text.split_once(' ')?;
+    let month = MONTHS.iter().zip(1..).find(|&(&name, _)| name == month)?.1;
+    Some((month, unpadded(day, 31)?))
+}
+
+/// `7am`, `12pm` or `6:59am`: an unpadded hour from 1 to 12, optionally two minute digits,
+/// then `am` or `pm`.
+fn clock(text: &str) -> Option<NaiveTime> {
+    let (clock, afternoon) = match text.strip_suffix("am") {
+        Some(clock) => (clock, 0),
+        None => (text.strip_suffix("pm")?, 12),
+    };
+    let (hour, minute) = match clock.split_once(':') {
+        Some((hour, minute)) if minute.len() == 2 => (hour, digits(minute)?),
+        Some(_) => return None,
+        None => (clock, 0),
+    };
+    NaiveTime::from_hms_opt(unpadded(hour, 12)? % 12 + afternoon, minute, 0)
 }
 
 fn reset_at(label: &str, now: DateTime<Utc>, duration_seconds: u64) -> Option<i64> {
     let label = label.strip_suffix(" (UTC)")?;
     // The CLI formats the reset for en-US whatever the user's locale is. The macOS capture
     // joins date and time with " at " and the Linux capture with ", ". An hour on the hour has
-    // no minutes, and a reset in another calendar year names that year.
+    // no minutes, and a reset in another calendar year names that year. Chrono's own parser
+    // accepts more than the CLI prints, such as a missing space or a one-digit minute, so the
+    // label is read field by field.
     let (date, time) = label.rsplit_once(' ')?;
     let date = date
         .strip_suffix(" at")
@@ -197,30 +209,15 @@ fn reset_at(label: &str, now: DateTime<Utc>, duration_seconds: u64) -> Option<i6
     // Without a year in the label, infer it only within one window of now, including across
     // New Year. A named year is the only candidate and passes the same bound.
     let (day, years) = match date.split_once(", ") {
-        Some((day, year)) if year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()) => {
-            (day, [year.parse::<i32>().ok()?; 3])
-        }
+        Some((day, year)) if year.len() == 4 => (day, [digits::<i32>(year)?; 3]),
         Some(_) => return None,
         None => (date, [-1, 0, 1].map(|offset| now.year() + offset)),
     };
-    // Chrono accepts more than the CLI prints, such as a missing space or a one-digit minute,
-    // so the label must have the printed shape before it is parsed.
-    if !is_month_day(day) || !is_clock(time) {
-        return None;
-    }
-    // The minute is the smallest unit the CLI displays.
-    let clock = if time.contains(':') {
-        time.to_owned()
-    } else {
-        let (hour, half) = time.split_at_checked(time.len().checked_sub(2)?)?;
-        format!("{hour}:00{half}")
-    };
+    let (month, day) = month_day(day)?;
+    let time = clock(time)?;
     years
         .into_iter()
-        .filter_map(|year| {
-            let date = format!("{year} {day} {clock}");
-            let reset = NaiveDateTime::parse_from_str(&date, "%Y %b %e %l:%M%P").ok()?;
-            Some(reset.and_utc().timestamp())
-        })
+        .filter_map(|year| NaiveDate::from_ymd_opt(year, month, day))
+        .map(|date| date.and_time(time).and_utc().timestamp())
         .find(|&reset| reset.abs_diff(now.timestamp()) <= duration_seconds)
 }

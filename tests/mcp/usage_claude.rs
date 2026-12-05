@@ -222,24 +222,6 @@ fn claude_usage_reads_each_reset_label_shape_and_reports_the_rest_as_unknown() {
         (next.format("%b %-d, %-I").to_string(), None),
         (next.format("%b %-d, pm").to_string(), None),
         (next.format("%b %-d, \u{e9}m").to_string(), None),
-        // Chrono would accept some of these, but the CLI never prints them.
-        ("Dec11, 7:05am".to_owned(), None),
-        ("Dec 04, 7:05am".to_owned(), None),
-        ("Dec 4, 07:05am".to_owned(), None),
-        ("Dec 4, 0:05am".to_owned(), None),
-        ("Dec 4, 13:05pm".to_owned(), None),
-        ("Dec 4, 7:05".to_owned(), None),
-        ("Dec 4, 7:5am".to_owned(), None),
-        ("Dec 4, 7:60am".to_owned(), None),
-        ("Dec 4, 7:x5am".to_owned(), None),
-        ("Dec 4, 7:am".to_owned(), None),
-        ("dec 4, 7:05am".to_owned(), None),
-        ("DEC 4, 7:05am".to_owned(), None),
-        ("December 4, 7:05am".to_owned(), None),
-        ("Dec 32, 7:05am".to_owned(), None),
-        ("Dec 100, 7:05am".to_owned(), None),
-        ("Dec 4, 26, 7:05am".to_owned(), None),
-        ("Dec 4, 20x6, 7:05am".to_owned(), None),
     ];
     let steps: Vec<Value> = shapes
         .iter()
@@ -264,6 +246,101 @@ fn claude_usage_reads_each_reset_label_shape_and_reports_the_rest_as_unknown() {
                 }]
             }),
             "{label}"
+        );
+    }
+}
+
+/// Runs one `usage` call per label with the server's clock pinned to `clock`, or not pinned
+/// when `clock` is not a valid instant, and returns the five-hour reset each label yielded.
+#[cfg(feature = "test-tools")]
+fn resets_at_clock(clock: &str, labels: &[&str]) -> Vec<Value> {
+    let fleet = measured_usage_fleet(&["claude"]);
+    let steps: Vec<Value> = labels
+        .iter()
+        .map(|label| {
+            let reply = with_windows(&format!("Current session: 14% used · resets {label} (UTC)"));
+            json!({"stdout":reply.to_string()})
+        })
+        .collect();
+    fleet.script("claude", json!(steps));
+    let mut command = fleet.command("codex");
+    command.env("PROXENOS_TEST_NOW_UNIX", clock);
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    labels
+        .iter()
+        .map(|_| {
+            let report = usage(&mut server, json!({"providers":["claude"]}));
+            report["claude"]["windows"][0]["resets_at_unix_seconds"].clone()
+        })
+        .collect()
+}
+
+#[cfg(feature = "test-tools")]
+#[test]
+fn claude_usage_rejects_reset_labels_the_cli_never_prints() {
+    // The clock sits two hours before each valid label, well inside the five-hour window, so a
+    // null can only come from the label's shape.
+    let clock = DateTime::parse_from_rfc3339("2026-12-04T05:05:00Z")
+        .unwrap()
+        .timestamp();
+    let at = |text: &str| json!(DateTime::parse_from_rfc3339(text).unwrap().timestamp());
+    let cases = [
+        ("Dec 4, 7:05am", at("2026-12-04T07:05:00Z")),
+        ("Dec 4 at 7am", at("2026-12-04T07:00:00Z")),
+        ("Dec 4, 2026, 7:05am", at("2026-12-04T07:05:00Z")),
+        ("Dec11, 7:05am", Value::Null),
+        ("Dec 04, 7:05am", Value::Null),
+        ("Dec 100, 7:05am", Value::Null),
+        ("Dec 32, 7:05am", Value::Null),
+        ("Dec x4, 7:05am", Value::Null),
+        ("dec 4, 7:05am", Value::Null),
+        ("December 4, 7:05am", Value::Null),
+        ("Dec 4, 07:05am", Value::Null),
+        ("Dec 4, 0:05am", Value::Null),
+        ("Dec 4, 13:05pm", Value::Null),
+        ("Dec 4, x7:05am", Value::Null),
+        ("Dec 4, 7:05", Value::Null),
+        ("Dec 4, 7:5am", Value::Null),
+        ("Dec 4, 7:60am", Value::Null),
+        ("Dec 4, 7:x5am", Value::Null),
+        ("Dec 4, 02026, 7:05am", Value::Null),
+        ("Dec 4, 20x6, 7:05am", Value::Null),
+    ];
+    let labels: Vec<&str> = cases.iter().map(|(label, _)| *label).collect();
+    let resets = resets_at_clock(&clock.to_string(), &labels);
+    for ((label, expected), reset) in cases.iter().zip(&resets) {
+        assert_eq!(reset, expected, "{label}");
+    }
+    // Twelve in the afternoon is noon, twelve at night is midnight, and 2026 has no
+    // February 29.
+    let morning = DateTime::parse_from_rfc3339("2026-02-28T10:00:00Z")
+        .unwrap()
+        .timestamp();
+    assert_eq!(
+        resets_at_clock(&morning.to_string(), &["Feb 28, 12pm", "Feb 29, 12pm"]),
+        [at("2026-02-28T12:00:00Z"), Value::Null]
+    );
+    let night = DateTime::parse_from_rfc3339("2026-02-28T22:00:00Z")
+        .unwrap()
+        .timestamp();
+    assert_eq!(
+        resets_at_clock(&night.to_string(), &["Mar 1, 12am"]),
+        [at("2026-03-01T00:00:00Z")]
+    );
+}
+
+#[cfg(feature = "test-tools")]
+#[test]
+fn an_unusable_test_clock_falls_back_to_the_system_clock() {
+    let next = DateTime::<Utc>::from(SystemTime::now()) + TimeDelta::minutes(20);
+    let label = next.format("%b %-d, %-I:%M%P").to_string();
+    let minute = json!(next.timestamp().div_euclid(60) * 60);
+    for clock in ["not a number", "9223372036854775807"] {
+        assert_eq!(
+            resets_at_clock(clock, &[&label]),
+            [minute.clone()],
+            "{clock}"
         );
     }
 }
