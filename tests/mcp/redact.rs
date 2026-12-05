@@ -12,6 +12,7 @@ use crate::provider_support::{
     AUTHENTICATION_DIAGNOSTIC, AUTHENTICATION_FAILURE_MESSAGE, Fleet, WITHHELD_DIAGNOSTIC,
     WITHHELD_FAILURE_MESSAGE, WITHHELD_OBSERVED_FAILURE_MESSAGE, WITHHELD_PROBE_VERSION,
     WITHHELD_SESSION_SAVE_MESSAGE, assert_observed_failure, assert_reported_failure, call,
+    call_with_id,
 };
 
 const AGY_AUTH: &str = include_str!("../fixtures/antigravity/captured-auth-failed.stdout.json");
@@ -1388,12 +1389,20 @@ fn adversarial_four_mib_diagnostics_complete_in_linear_time() {
         ),
     ] {
         assert!((3_900_000..=(4 << 20)).contains(&payloads[1].len()));
-        let mut timings = [[0; 3]; 2];
-        // Alternate sizes and use the fastest sample of each to limit scheduler delays.
-        for sample in 0..3 {
+        let mut timings = [[0; 7]; 2];
+        // Alternate sizes and compare the fastest sample of each. Load only adds time, so a
+        // minimum is the measurement closest to the scan's own cost. Seven alternating samples
+        // make a quiet moment likely for both sizes on a loaded host.
+        for sample in 0..7 {
             for (payload, times) in payloads.iter().zip(&mut timings) {
                 fleet.script("agy", json!([{(stream): payload, "code": code}]));
-                let result = call(&mut server, "antigravity", json!({"prompt": label}));
+                measurement += 1;
+                let result = call_with_id(
+                    &mut server,
+                    1000 + measurement as i64,
+                    "antigravity",
+                    json!({"prompt": label}),
+                );
                 let observed = &result["observed"];
                 let attempt = &observed["attempts"][0];
                 assert_eq!(attempt["exit_code"], code, "{result}");
@@ -1420,7 +1429,6 @@ fn adversarial_four_mib_diagnostics_complete_in_linear_time() {
                         "{result}"
                     );
                 }
-                measurement += 1;
                 times[sample] = server.wait_for_stderr_u64(
                     "proxenos test redaction elapsed_us=",
                     measurement,

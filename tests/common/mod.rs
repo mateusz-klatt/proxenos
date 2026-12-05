@@ -201,6 +201,11 @@ impl Server {
     }
 
     pub fn send_raw(&mut self, line: &str) {
+        self.send_raw_within(line, WAIT);
+    }
+
+    /// Writes one line, which must be read within `limit`.
+    pub fn send_raw_within(&mut self, line: &str, limit: Duration) {
         let mut stdin = self.take_input();
         let line = line.to_owned();
         let (sent, done) = channel();
@@ -208,7 +213,7 @@ impl Server {
             let result = writeln!(stdin, "{line}").and_then(|()| stdin.flush());
             let _ = sent.send((stdin, result));
         });
-        let (stdin, result) = done.recv_timeout(WAIT).expect("the input write finishes");
+        let (stdin, result) = done.recv_timeout(limit).expect("the input write finishes");
         self.stdin = Some(stdin);
         result.expect("the server reads its input");
     }
@@ -240,10 +245,16 @@ impl Server {
 
     /// Sends a call without waiting for its answer.
     pub fn start_call(&mut self, id: i64, name: &str, arguments: Value) {
-        self.send(&json!({
+        self.start_call_within(id, name, arguments, WAIT);
+    }
+
+    /// Like [`Self::start_call`], with the write bounded by `limit`.
+    pub fn start_call_within(&mut self, id: i64, name: &str, arguments: Value, limit: Duration) {
+        let frame = json!({
             "jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": { "name": name, "arguments": arguments }
-        }));
+        });
+        self.send_raw_within(&frame.to_string(), limit);
     }
 
     /// The next response with `id`; other frames before it are skipped.
