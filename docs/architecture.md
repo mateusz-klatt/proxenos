@@ -1040,7 +1040,7 @@ server that Kimi starts. [ADR 007](adr/007-the-kimi-usage-read-makes-one-loopbac
 
 Each read has a ten-second deadline including CLI lookup and the D7 version probe, followed by
 D6 process cleanup. Every read is backed by a CLI command and probes on every request under
-that same deadline. Copilot's account reader checks `gh --version` for the `gh version ` prefix
+that same deadline, except that a reused Kimi report (below) starts nothing. Copilot's account reader checks `gh --version` for the `gh version ` prefix
 because its command runs through GitHub CLI.
 Failure to read one account leaves the other result available. If the OS stalls while creating a process, the
 account read can return while the launch worker still waits for a handle. D6 cleans up a handle
@@ -1151,7 +1151,12 @@ check with 2.9.0, the release it was measured on, and starts no server for an ol
   and a fixed diagnostic. Any other error or HTTP status yields `unavailable`. The response has no
   observation time, plan tier or model prices. Starting the server starts more of Kimi than the
   read needs, and the port is open to local processes for the length of the read. ADR 007 lists
-  both. Kimi Code 2.8.1 on macOS listed configured providers, model counts and a default model
+  both. Each Proxenos server process keeps its last successful Kimi report and returns it,
+  with `reused: true`, to calls in the next 60 seconds instead of starting Kimi again, because
+  every start repeats Kimi's own start-up work ([#186](https://github.com/mateusz-klatt/proxenos/issues/186)).
+  A report naming a reset that has passed is not reused. Failures are not kept. Every Kimi report
+  carries `read_at_unix_seconds`, the local time of the read it came from. Two calls that both
+  find no report to reuse each start Kimi. Kimi Code 2.8.1 on macOS listed configured providers, model counts and a default model
   with `kimi provider list`, which takes no prompt and exposes no quota. Help documents `-p` as
   model prompt mode, and the CLI documents `/usage` in the interactive UI. The Windows draft's
   account GET with the saved token received HTTP 401. Moonshot API-key balance does not answer the

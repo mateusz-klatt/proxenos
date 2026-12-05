@@ -9,6 +9,7 @@ mod rpc;
 
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,8 @@ use crate::supervise::cleanup::DirectoryLease;
 use crate::supervise::{self, CAPTURE_LIMIT, CaptureMode, Ending, Finished, Launch};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long this server returns its last Kimi report instead of starting Kimi again (#186).
+const KIMI_REUSE: Duration = Duration::from_secs(60);
 const REPORT_LIMIT: usize = 256 << 10;
 const UNMEASURED_UNIFIED_USAGE: &str = "unmeasured_unified_usage";
 const GH_VERSION: VersionFormat = VersionFormat {
@@ -112,6 +115,9 @@ impl Source {
                 .await
             }
             Self::Kimi => {
+                if let Some(report) = reusable_kimi_report() {
+                    return Ok(report);
+                }
                 let mut command = CommandRead::new(&providers::KIMI, &[]);
                 command.isolated_cwd = true;
                 command.minimum_version = Some(kimi::MINIMUM_VERSION);
@@ -121,7 +127,14 @@ impl Source {
                 let scratch = scratch_directory(deadline, cancel, activity.clone()).await?;
                 let report = kimi::read(exe, &scratch, deadline, cancel, activity).await;
                 scratch.finish().await;
-                Ok(report?)
+                let mut report = report?;
+                report["read_at_unix_seconds"] = json!(unix_now());
+                report["reused"] = json!(false);
+                *last_kimi_report() = Some(KimiReading {
+                    read: Instant::now(),
+                    report: report.clone(),
+                });
+                Ok(report)
             }
             Self::Grok => {
                 let (exe, version) = CommandRead::new(&providers::GROK, &[])
@@ -136,6 +149,51 @@ impl Source {
     }
 }
 
+/// The last successful Kimi report of this server process. Failures are not kept.
+struct KimiReading {
+    read: Instant,
+    report: Value,
+}
+
+static LAST_KIMI_REPORT: Mutex<Option<KimiReading>> = Mutex::new(None);
+
+fn last_kimi_report() -> std::sync::MutexGuard<'static, Option<KimiReading>> {
+    LAST_KIMI_REPORT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn kimi_reuse_window() -> Duration {
+    #[cfg(feature = "test-tools")]
+    if let Some(ms) = std::env::var("PROXENOS_TEST_KIMI_USAGE_REUSE_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    KIMI_REUSE
+}
+
+/// The last Kimi report while it is younger than the reuse window and no reset it names has
+/// passed. A passed reset means the windows have moved on, so Kimi is read again.
+fn reusable_kimi_report() -> Option<Value> {
+    let last = last_kimi_report();
+    let reading = last.as_ref()?;
+    let now = unix_now();
+    let reset_passed = reading.report["windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|window| window["resets_at_unix_seconds"].as_i64())
+        .any(|reset| reset <= now);
+    if reset_passed || reading.read.elapsed() >= kimi_reuse_window() {
+        return None;
+    }
+    let mut report = reading.report.clone();
+    report["reused"] = json!(true);
+    Some(report)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -147,7 +205,8 @@ struct Request {
 /// Claude and Antigravity depend on the CLI handling `/usage` as a built-in command.
 /// The version check rejects known older releases. An older CLI that misreports its
 /// version or a changed CLI can still spend a turn before output validation runs.
-/// The Kimi read depends on the CLI's local server and makes one loopback request to it.
+/// The Kimi read depends on the CLI's local server and makes one loopback request to it. A
+/// successful Kimi report is returned again for a minute instead of starting Kimi again.
 pub fn tool() -> ToolSpec {
     let schema = json!({
         "type":"object",
@@ -161,7 +220,7 @@ pub fn tool() -> ToolSpec {
     });
     ToolSpec {
         name: "usage".into(),
-        description: "Read subscription windows or plan information. Reset times are Unix seconds. Claude and Antigravity depend on the CLI handling /usage locally. The Grok read may start configured MCP servers. The Kimi read starts Kimi's local server for one loopback request and stops it.".into(),
+        description: "Read subscription windows or plan information. Reset times are Unix seconds. Claude and Antigravity depend on the CLI handling /usage locally. The Grok read may start configured MCP servers. The Kimi read starts Kimi's local server for one loopback request and stops it; a successful Kimi report is reused for 60 seconds (reused: true, with read_at_unix_seconds).".into(),
         input_schema: schema.as_object().unwrap().clone(),
     }
 }
