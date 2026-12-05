@@ -48,14 +48,19 @@ Kimi Code 2.9.0 on Linux x86_64, 2026-12-04. The captures and their notes are in
    standard input closed, reads the ready line, sends one GET to that server and stops the
    process group through D6.
 2. Proxenos connects to 127.0.0.1 and to no other address. The ready line supplies the port and
-   the token. A line whose origin is not `http://127.0.0.1:<port>`, or whose token could end a
-   header line, is refused before any connection.
+   the token. It is refused before any connection in each of these cases: it is not a single JSON
+   object ended by a newline, its origin is not `http://127.0.0.1:<port>` with a port above 0, or
+   its token could end a header line.
 3. The token stays in memory for the length of the read. Proxenos does not log, store or
    return it.
 4. Kimi still does the authentication and the request to its service. Proxenos reads no Kimi
    credential and has no TLS client.
-5. A release below 2.9.0 is not asked to start its server. `usage` answers
-   `unmeasured_cli_version`.
+5. A release below 2.9.0, or a 2.9.0 prerelease, is not asked to start its server. `usage`
+   answers `unmeasured_cli_version`. SemVer build metadata does not change the comparison.
+6. The status code is read from the status line only. The captured responses declare a
+   `content-length` and close the connection. Proxenos answers `invalid_report` for a body whose
+   length differs from a declared length, for conflicting declared lengths, and for any
+   `transfer-encoding`, which the captures do not use.
 
 D9 in [architecture.md](../architecture.md#d9-usage-reads-subscription-metadata) is written to
 this decision.

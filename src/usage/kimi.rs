@@ -75,13 +75,22 @@ async fn ready(stdout: &mut Output) -> ReadResult<(u16, String)> {
     if size == 0 {
         return Err("unavailable");
     }
-    let Ready { origin, token } = serde_json::from_slice(&line).map_err(|_| "invalid_report")?;
+    // The measured line is one JSON object ended by a newline. A line cut off by the end of
+    // the stream, or another JSON shape that serde would also map onto `Ready`, is refused.
+    if line.last() != Some(&b'\n') {
+        return Err("invalid_report");
+    }
+    let object: serde_json::Map<String, Value> =
+        serde_json::from_slice(&line).map_err(|_| "invalid_report")?;
+    let Ready { origin, token } =
+        serde_json::from_value(Value::Object(object)).map_err(|_| "invalid_report")?;
     // The request goes to the loopback address whatever the line says, and the token goes
     // into a header line, so the line supplies a port and a token without line breaks.
     let port = origin
         .strip_prefix("http://127.0.0.1:")
         .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|port| port.parse::<u16>().ok());
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port != 0);
     let sendable = !token.is_empty()
         && token
             .bytes()
@@ -117,10 +126,37 @@ async fn account(port: u16, token: &str) -> ReadResult<Vec<u8>> {
 fn report(response: &[u8]) -> ReadResult<Value> {
     let response = std::str::from_utf8(response).map_err(|_| "invalid_report")?;
     let (head, body) = response.split_once("\r\n\r\n").ok_or("invalid_report")?;
-    let status = head
-        .strip_prefix("HTTP/")
-        .and_then(|line| line.split_ascii_whitespace().nth(1))
+    let mut lines = head.split("\r\n");
+    // The status comes from the status line alone, so a code on a later line is not read.
+    let status = lines
+        .next()
+        .and_then(|line| line.strip_prefix("HTTP/"))
+        .and_then(|line| line.split(' ').nth(1))
         .ok_or("invalid_report")?;
+    // The captured responses declare their length and close the connection. A body that
+    // does not match the declared length, or a transfer coding, is not that response.
+    let mut length = None;
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or("invalid_report")?;
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err("invalid_report");
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            let declared = value
+                .trim_matches([' ', '\t'])
+                .parse::<usize>()
+                .map_err(|_| "invalid_report")?;
+            if length
+                .replace(declared)
+                .is_some_and(|earlier| earlier != declared)
+            {
+                return Err("invalid_report");
+            }
+        }
+    }
+    if length.is_some_and(|length| length != body.len()) {
+        return Err("invalid_report");
+    }
     if status != "200" {
         return Err("unavailable");
     }

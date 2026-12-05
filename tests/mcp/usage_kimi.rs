@@ -110,6 +110,19 @@ fn answer_with(data: Value) -> Vec<u8> {
     .into_bytes()
 }
 
+/// `response` with its declared length replaced by `header(actual body length)`.
+fn framed(response: &[u8], header: impl Fn(usize) -> String) -> Vec<u8> {
+    let response = std::str::from_utf8(response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let declared = format!("content-length: {}", body.len());
+    assert!(head.contains(&declared), "{head}");
+    let head = head.replace(
+        &declared,
+        &format!("content-length: {}", header(body.len())),
+    );
+    format!("{head}\r\n\r\n{body}").into_bytes()
+}
+
 fn quota(usages: Value) -> Value {
     json!({"kind":"ok","quota":{"usages":usages,"extraUsage":null}})
 }
@@ -318,6 +331,33 @@ fn kimi_refuses_an_answer_that_is_not_the_measured_account_response() {
         (Vec::new(), "invalid_report"),
         (b"not an HTTP response\r\n\r\n{}".to_vec(), "invalid_report"),
         (b"HTTP/1.1\r\n\r\n{}".to_vec(), "invalid_report"),
+        // The code on a later line is not the status.
+        (b"HTTP/1.1\r\n200 OK\r\n\r\n{}".to_vec(), "invalid_report"),
+        (
+            b"HTTP/1.1 200 OK\r\nnot a header\r\n\r\n{}".to_vec(),
+            "invalid_report",
+        ),
+        (
+            framed(ACCOUNT, |length| (length + 1).to_string()),
+            "invalid_report",
+        ),
+        (
+            framed(ACCOUNT, |length| (length - 1).to_string()),
+            "invalid_report",
+        ),
+        (framed(ACCOUNT, |_| "private".to_owned()), "invalid_report"),
+        (
+            framed(ACCOUNT, |length| {
+                format!("{length}\r\nContent-Length: {}", length + 1)
+            }),
+            "invalid_report",
+        ),
+        (
+            framed(ACCOUNT, |length| {
+                format!("{length}\r\nTransfer-Encoding: chunked")
+            }),
+            "invalid_report",
+        ),
         (
             b"HTTP/1.1 200 OK\r\n\r\nnot JSON".to_vec(),
             "invalid_report",
@@ -411,6 +451,20 @@ fn kimi_refuses_a_ready_line_it_cannot_use_without_connecting() {
             )),
             "invalid_report",
         ),
+        (
+            Listener::step(&line("http://127.0.0.1:0", TOKEN)),
+            "invalid_report",
+        ),
+        // serde maps a JSON array onto the same fields, but the server prints an object.
+        (
+            Listener::step(&format!("{}\n", json!([loopback, TOKEN]))),
+            "invalid_report",
+        ),
+        // A usable line that the stream ends before its newline.
+        (
+            json!({"stdout":line(&loopback, TOKEN).trim_end()}),
+            "invalid_report",
+        ),
         (Listener::step(&line(&loopback, "")), "invalid_report"),
         (
             Listener::step(&line(&loopback, "two words")),
@@ -455,6 +509,7 @@ fn kimi_usage_requires_the_measured_release_before_starting_the_server() {
         ),
         ("2.8.999", "unmeasured_cli_version"),
         ("99.1.0-beta.1", "unmeasured_cli_version"),
+        ("2.9.0-rc.1+build.1", "unmeasured_cli_version"),
         ("unrecognized version", "launch"),
     ];
     for (version, reason) in cases {
@@ -544,4 +599,19 @@ fn a_closed_connection_stops_kimi_while_its_server_has_yet_to_answer() {
     let records = fleet.records();
     let cwd = std::path::Path::new(records.last().unwrap()["cwd"].as_str().unwrap());
     assert!(!cwd.exists(), "cancelled usage left its scratch directory");
+}
+
+#[test]
+fn kimi_usage_accepts_build_metadata_on_the_measured_release() {
+    let fleet = measured_usage_fleet(&["kimi"]);
+    stub_version(&fleet, "kimi", "2.9.0+build.1\n");
+    let listener = Listener::bind();
+    let port = listener.port();
+    fleet.script("kimi", json!([Listener::step(&listener.ready())]));
+    let request = listener.answer(SIGNED_OUT.to_vec());
+    let mut server = fleet.server("kimi");
+    let reports = usage(&mut server, json!({"providers":["kimi"]}));
+    // Reaching the account read shows that the version passed the floor.
+    assert_eq!(reports["kimi"]["reason"], "authentication", "{reports}");
+    assert_eq!(request.join().unwrap(), expected_request(port));
 }

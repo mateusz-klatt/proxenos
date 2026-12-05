@@ -351,6 +351,10 @@ fn cli_version(text: &str) -> Option<[u32; 3]> {
     let version = text
         .split_once(" (Claude Code)")
         .map_or(text, |(version, _)| version);
+    // SemVer build metadata does not order releases. A prerelease still fails to parse.
+    let version = version
+        .split_once('+')
+        .map_or(version, |(version, _)| version);
     let (major, remainder) = version.split_once('.')?;
     let (minor, patch) = remainder.split_once('.')?;
     Some([
