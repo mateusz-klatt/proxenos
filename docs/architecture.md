@@ -649,6 +649,9 @@ completion: `. The phrase inside a longer error body does not count. An earlier 
 decides the failure only when `turn.failed` names no cause or only reports a missing answer. When
 the CLI exits without `turn.failed`, a flagged `error` event keeps its text as an `unknown`
 failure, and standard error can name a quota or sign-in failure but never a refusal (#178).
+This cannot catch every refusal. The 0.174.0 JSONL stream drops the structured cause of a failed
+turn and keeps only its text, so a policy refusal worded differently from the measured messages is
+reported as `unknown` with reason `turn_failed`. It is missed, not reported as a false refusal.
 
 Measured for Kimi (`kimi 2.8.0` on Linux x86_64, 2026-11-26):
 

@@ -548,7 +548,8 @@ fn codex_counts_a_refusal_only_from_a_failed_turn() {
             {"stdout":format!("{started}\n{error}"),"code":1},
             {"stdout":started,"stderr":format!("{flagged}\n"),"code":1},
             {"stdout":format!("{started}\n{error}\n{}", failed("Turn ended without a final message.")),"code":1},
-            {"stdout":format!("{started}\n{error}\n{}", failed("Command failed: sandbox denied the write.")),"code":1}
+            {"stdout":format!("{started}\n{error}\n{}", failed("Command failed: sandbox denied the write.")),"code":1},
+            {"stdout":format!("{started}\n{error}\n{}", failed(&json!({"error":{"code":"invalid_api_key","message":"Turn ended without a final message."}}).to_string())),"code":1}
         ]),
     );
     let mut server = fleet.server("claude");
@@ -587,6 +588,14 @@ fn codex_counts_a_refusal_only_from_a_failed_turn() {
         Some(("abnormal_exit", "exit code 1")),
         "unknown",
         "sandbox denied",
+    );
+    // A coded terminal cause keeps its kind even when its text reports a missing answer.
+    let coded = call(&mut server, "codex", json!({"prompt":"check"}));
+    assert_reported_failure(
+        &coded,
+        Some(("abnormal_exit", "exit code 1")),
+        "authentication",
+        AUTHENTICATION_FAILURE_MESSAGE,
     );
     fleet.assert_steps_remaining("codex", 0);
 }

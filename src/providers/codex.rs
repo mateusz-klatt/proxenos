@@ -179,6 +179,10 @@ fn is_valid_reset_timestamp(value: &str) -> bool {
 
 /// A refusal read from text needs one of the whole messages found in the Codex CLI 0.174.0
 /// binary, so a phrase quoted inside some other error body never counts.
+///
+/// Limit: the 0.174.0 JSONL stream drops the structured cause of a failed turn and keeps only
+/// its text. A policy refusal worded differently from these messages therefore reports
+/// `unknown` with reason `turn_failed`. It is missed, never reported as a false refusal.
 fn policy_flag(lower: &str) -> Option<FailureReason> {
     let text = lower.trim().trim_end_matches('.');
     let incomplete = [
@@ -309,7 +313,8 @@ fn parse(
                 // event, which explains the turn only when the end names no cause of its own.
                 let mut failure = match (terminal, last_error.take()) {
                     (Some(summary), Some(detail))
-                        if is_missing_answer(&summary.message)
+                        if summary.kind == FailureKind::Unknown
+                            && is_missing_answer(&summary.message)
                             && detail.kind != FailureKind::Unknown =>
                     {
                         detail

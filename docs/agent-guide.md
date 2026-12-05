@@ -80,7 +80,7 @@ for whether Proxenos observed the failure or classified a provider report, and a
 | `depth_limit` | Proxenos stopped nested delegation. Run the required work from the original caller. |
 | `capture` | Proxenos could not acquire usable process output. Inspect the capture and diagnostic fields. |
 | `authentication` | The provider reported a sign-in problem. Resolve it directly in that CLI. |
-| `refusal` | The provider reported that it declined the request. Review its policy and diagnostic. |
+| `refusal` | The provider reported that it declined the request. Review its policy and diagnostic. Codex is classified only from measured policy codes and messages, so a refusal worded differently arrives as `unknown`. |
 | `quota` | The provider reported a usage limit. Use `reset_at` when available. |
 | `unknown` | The available evidence did not identify a more specific failure. Check the observed and reported fields. |
 
