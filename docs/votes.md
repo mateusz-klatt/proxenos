@@ -512,17 +512,18 @@ four projects, with a tie going to A.
 | Voter | Vote |
 |---|---|
 | Coordinator of this project (Claude) | A. It is the only headless source of the Kimi quota, and it is bounded to one loopback request with a per-run token. It reads no credential and stops the server within about 2.5 seconds. B would hide the data that the fleet's usage cap depends on. |
-| Two other project coordinators (Claude) | A. |
-| One project coordinator | Had not voted when the majority was reached. |
+| Three other project coordinators (Claude) | A. |
 
-**Decided.** A, three of four. ADR 007 is accepted.
+**Decided.** A, four of four. ADR 007 is accepted.
 
-**Raised by voters and not blocking** ([#186](https://github.com/mateusz-klatt/proxenos/issues/186), [#187](https://github.com/mateusz-klatt/proxenos/issues/187)).
+**Raised by voters and not blocking** ([#186](https://github.com/mateusz-klatt/proxenos/issues/186), [#187](https://github.com/mateusz-klatt/proxenos/issues/187), [#189](https://github.com/mateusz-klatt/proxenos/issues/189)).
 
 - Cache or rate-limit the Kimi read rather than starting the server on every `usage` call. Kimi
   does its own start-up work each time.
 - Say plainly that local processes can reach the port for the length of the read. A request
   without the token is refused, which is acceptable on a single-user host.
+- Record that Kimi rewrites its own credential file while its server runs, and compare the file
+  before and after a read to show that the read never changes Kimi's sign-in state.
 
 ## Waiting for another vote
 
