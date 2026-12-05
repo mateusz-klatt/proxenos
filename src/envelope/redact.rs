@@ -23,6 +23,33 @@ const DIAGNOSTIC_LIMIT: usize = 2048;
 const DEVICE_CODE_CONTEXT_BYTES: usize = 160;
 
 // Longest prefixes first so `sk-ant-` matches before `sk-`.
+/// Bytes visited by the detector scans on this thread, for the linear-time test. Each scan adds
+/// the span it walked. Work outside those spans is bounded by a constant multiple of them, so a
+/// scan that revisits its input shows as growth faster than the input. Release builds count
+/// nothing.
+#[cfg(feature = "test-tools")]
+pub(super) mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static VISITED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn add(bytes: usize) {
+        VISITED.with(|visited| visited.set(visited.get() + bytes));
+    }
+
+    pub(in crate::envelope) fn take() -> usize {
+        VISITED.with(|visited| visited.replace(0))
+    }
+}
+
+#[cfg(feature = "test-tools")]
+use work::add as count_work;
+
+#[cfg(not(feature = "test-tools"))]
+fn count_work(_bytes: usize) {}
+
 const SECRET_PREFIXES: &[&str] = &[
     "sk-ant-",
     "github_pat_",
@@ -169,12 +196,14 @@ fn checked_plain_diagnostic(input: &str) -> Option<Cow<'_, str>> {
 fn plain_diagnostic(mut input: &str) -> Cow<'_, str> {
     let removable = |ch: char| ch.is_control() && ch != '\n' && ch != '\t';
     let Some(mut offset) = input.find(removable) else {
+        count_work(input.len());
         return Cow::Borrowed(input);
     };
     let mut plain = String::new();
     loop {
         plain.push_str(&input[..offset]);
         let control = input[offset..].chars().next().expect("matched control");
+        count_work(offset + control.len_utf8());
         input = &input[offset + control.len_utf8()..];
         input = match control {
             '\u{9b}' => after_csi(input).unwrap_or(input),
@@ -191,6 +220,7 @@ fn plain_diagnostic(mut input: &str) -> Cow<'_, str> {
             _ => input,
         };
         let Some(next) = input.find(removable) else {
+            count_work(input.len());
             break;
         };
         offset = next;
@@ -201,25 +231,32 @@ fn plain_diagnostic(mut input: &str) -> Cow<'_, str> {
 
 /// A CSI has optional parameter and intermediate bytes, then one final byte.
 pub(crate) fn after_csi(sequence: &str) -> Option<&str> {
-    sequence
+    let rest = sequence
         .trim_start_matches(|ch| matches!(ch, '\x30'..='\x3f'))
-        .trim_start_matches(|ch| matches!(ch, '\x20'..='\x2f'))
-        .strip_prefix(|ch| matches!(ch, '\x40'..='\x7e'))
+        .trim_start_matches(|ch| matches!(ch, '\x20'..='\x2f'));
+    // The trims stop on the first remaining character, which is also the final-byte candidate.
+    let probed = rest.chars().next().map_or(0, char::len_utf8);
+    count_work(sequence.len() - rest.len() + probed);
+    rest.strip_prefix(|ch| matches!(ch, '\x40'..='\x7e'))
 }
 
 fn after_osc(mut payload: &str) -> &str {
     while let Some(offset) = payload.find(['\x07', '\x1b', '\u{9c}']) {
         let marker = &payload[offset..];
-        if let Some(suffix) = marker
-            .strip_prefix(['\x07', '\u{9c}'])
-            .or_else(|| marker.strip_prefix("\x1b\\"))
-        {
+        let delimiter = marker.chars().next().map_or(0, char::len_utf8);
+        count_work(offset + delimiter);
+        if let Some(suffix) = marker.strip_prefix(['\x07', '\u{9c}']) {
+            return suffix;
+        }
+        if let Some(suffix) = marker.strip_prefix("\x1b\\") {
+            count_work(1);
             return suffix;
         }
         // A bare escape inside the payload is a single byte.
         payload = &marker[1..];
     }
     // An unterminated OSC consumes the remainder of the captured diagnostic.
+    count_work(payload.len());
     ""
 }
 
@@ -241,9 +278,11 @@ fn matches_detector(input: &str, require_code_cue: bool) -> bool {
             _ => None,
         };
         if matched.is_some() {
+            count_work(i + 1);
             return true;
         }
     }
+    count_work(bytes.len());
     false
 }
 
@@ -271,6 +310,7 @@ fn match_prefixed_secret_at(bytes: &[u8], i: usize) -> Option<usize> {
     {
         end += 1;
     }
+    count_work(end - i);
     (end > i + prefix.len()).then_some(end)
 }
 
@@ -295,6 +335,7 @@ fn match_bearer_at(bytes: &[u8], i: usize) -> Option<usize> {
     while end < bytes.len() && bytes[end] == b'=' {
         end += 1;
     }
+    count_work(end - i);
     // Avoid matching `Bearer realm="example"` key=value challenges.
     if end > ws
         && bytes[end - 1] == b'='
@@ -334,6 +375,7 @@ fn is_ascii_url_byte(b: u8) -> bool {
 fn has_auth_marker(path_and_query: &[u8]) -> bool {
     for (idx, &b) in path_and_query.iter().enumerate() {
         if b == b'?' {
+            count_work(idx + 1);
             return true;
         }
         let rest = &path_and_query[idx..];
@@ -349,9 +391,11 @@ fn has_auth_marker(path_and_query: &[u8]) -> bool {
             _ => false,
         };
         if matched {
+            count_work(idx + 1);
             return true;
         }
     }
+    count_work(path_and_query.len());
     false
 }
 
@@ -377,15 +421,19 @@ fn match_auth_url_at(input: &str, i: usize, reject_until: &mut usize) -> Option<
     let mut hash_pos = None;
     let mut parens = (0usize, 0usize);
     let mut brackets = (0usize, 0usize);
+    // The byte or character that ends the URL is read too.
+    let mut stop = 0;
     while end < bytes.len() {
         let b = bytes[end];
         if b < 0x80 {
             if !is_ascii_url_byte(b) {
+                stop = 1;
                 break;
             }
             if b == b'#' && hash_pos.is_none() {
                 hash_pos = Some(end);
                 if !auth_start.is_some_and(|start| has_auth_marker(&bytes[start..end])) {
+                    count_work(end + 1 - i);
                     *reject_until = end;
                     return None;
                 }
@@ -404,12 +452,14 @@ fn match_auth_url_at(input: &str, i: usize, reject_until: &mut usize) -> Option<
         } else {
             let ch = input[end..].chars().next().expect("valid UTF-8 boundary");
             if ch.is_whitespace() {
+                stop = ch.len_utf8();
                 break;
             }
             end += ch.len_utf8();
         }
     }
     let raw_end = end;
+    count_work(raw_end - i + stop);
     while end > scheme_end {
         match bytes[end - 1] {
             b'.' | b',' | b';' | b':' | b'!' | b'?' => end -= 1,
@@ -424,6 +474,8 @@ fn match_auth_url_at(input: &str, i: usize, reject_until: &mut usize) -> Option<
             _ => break,
         }
     }
+    // Each trimmed byte was read, and so was the byte that stopped the trim, if any.
+    count_work(raw_end - end + usize::from(end > scheme_end));
     let is_auth = hash_pos.is_some()
         || auth_start.is_some_and(|start| start < end && has_auth_marker(&bytes[start..end]));
     if is_auth {
@@ -489,6 +541,7 @@ fn has_adjacent_keyword(bytes: &[u8], start: usize, end: usize) -> bool {
             after_max -= 1;
         }
     }
+    count_work(start - before_min + after_max - end);
     has_keyword_before_blank(bytes[before_min..start].split(|&b| b == b'\n').rev())
         || has_keyword_before_blank(bytes[end..after_max].split(|&b| b == b'\n'))
 }
@@ -501,9 +554,73 @@ fn match_device_code_at(bytes: &[u8], i: usize, require_cue: bool) -> Option<usi
     while end < bytes.len() && is_code_word_char(bytes[end]) {
         end += 1;
     }
+    count_work(end - i);
     let tok = &bytes[i..end];
     if !is_device_code_shape(tok) || (require_cue && !has_adjacent_keyword(bytes, i, end)) {
         return None;
     }
     Some(end)
+}
+
+#[cfg(all(test, feature = "test-tools"))]
+mod tests {
+    use super::{match_auth_url_at, plain_diagnostic, work};
+
+    fn charged<T>(scan: impl FnOnce() -> T) -> (T, usize) {
+        work::take();
+        let result = scan();
+        (result, work::take())
+    }
+
+    #[test]
+    fn url_rejected_at_its_first_hash_charges_through_the_hash() {
+        let mut reject_until = 0;
+        let (matched, bytes) = charged(|| match_auth_url_at("https://x#y", 0, &mut reject_until));
+        assert_eq!((matched, bytes, reject_until), (None, 10, 9));
+    }
+
+    #[test]
+    fn url_trimmed_to_its_scheme_charges_each_trimmed_byte_once() {
+        let mut reject_until = 0;
+        let (matched, bytes) = charged(|| match_auth_url_at("http://...", 0, &mut reject_until));
+        // 10 bytes walked to the end of the input, then 3 trimmed without a stopping read.
+        assert_eq!((matched, bytes, reject_until), (None, 13, 10));
+    }
+
+    #[test]
+    fn matched_url_charges_its_stop_byte_trim_probe_and_marker_scan() {
+        let input = "see https://a.example/login?x=1 now";
+        let mut reject_until = 0;
+        let (matched, bytes) = charged(|| match_auth_url_at(input, 4, &mut reject_until));
+        // 27 URL bytes and the space, 1 trim probe, and `/l` read by the marker scan.
+        assert_eq!((matched, bytes, reject_until), (Some(31), 31, 0));
+    }
+
+    #[test]
+    fn exhausted_csi_charges_its_parameters_and_no_final_byte() {
+        let (plain, bytes) = charged(|| plain_diagnostic("a\x1b[12"));
+        // `a` and ESC, the parameters `12`, then the remaining `[12` searched again.
+        assert_eq!((plain.as_ref(), bytes), ("a[12", 7));
+    }
+
+    #[test]
+    fn osc_terminators_charge_their_own_width() {
+        for (input, bytes) in [
+            ("\x1b]0;t\x07b", 6),
+            ("\x1b]0;t\x1b\\b", 7),
+            ("\x1b]0;t\u{9c}b", 7),
+        ] {
+            assert_eq!(
+                charged(|| plain_diagnostic(input).into_owned()),
+                ("b".to_owned(), bytes),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unterminated_osc_charges_the_rest_of_the_input() {
+        let (plain, bytes) = charged(|| plain_diagnostic("\x1b]0;title"));
+        assert_eq!((plain.as_ref(), bytes), ("", 8));
+    }
 }
