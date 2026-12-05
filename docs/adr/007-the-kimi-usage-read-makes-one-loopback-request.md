@@ -57,7 +57,9 @@ Kimi Code 2.9.0 on Linux x86_64, 2026-12-04. The captures and their notes are in
    credential and has no TLS client.
 5. A release below 2.9.0, or a 2.9.0 prerelease, is not asked to start its server. `usage`
    answers `unmeasured_cli_version`. SemVer build metadata does not change the comparison.
-6. The status code is read from the status line only. The captured responses declare a
+6. The head must separate its lines with CRLF only, and every field name must be non-empty with
+   no space or control byte. Otherwise `usage` answers `invalid_report`. The status code is
+   read from the status line only. The captured responses declare a
    `content-length` and close the connection. Proxenos answers `invalid_report` for a body whose
    length differs from a declared length, for conflicting declared lengths, and for any
    `transfer-encoding`, which the captures do not use.

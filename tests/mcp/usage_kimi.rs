@@ -110,6 +110,14 @@ fn answer_with(data: Value) -> Vec<u8> {
     .into_bytes()
 }
 
+/// `response` with `from` in its head replaced by `to`, the body left as captured.
+fn with_head(response: &[u8], from: &str, to: &str) -> Vec<u8> {
+    let response = std::str::from_utf8(response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.contains(from), "{head}");
+    format!("{}\r\n\r\n{body}", head.replacen(from, to, 1)).into_bytes()
+}
+
 /// `response` with its declared length replaced by `header(actual body length)`.
 fn framed(response: &[u8], header: impl Fn(usize) -> String) -> Vec<u8> {
     let response = std::str::from_utf8(response).unwrap();
@@ -331,8 +339,41 @@ fn kimi_refuses_an_answer_that_is_not_the_measured_account_response() {
         (Vec::new(), "invalid_report"),
         (b"not an HTTP response\r\n\r\n{}".to_vec(), "invalid_report"),
         (b"HTTP/1.1\r\n\r\n{}".to_vec(), "invalid_report"),
-        // The code on a later line is not the status.
-        (b"HTTP/1.1\r\n200 OK\r\n\r\n{}".to_vec(), "invalid_report"),
+        // The code on a later line is not the status, even with a valid account body.
+        (
+            with_head(ACCOUNT, "HTTP/1.1 200 OK", "HTTP/1.1\r\n200 OK"),
+            "invalid_report",
+        ),
+        // A bare LF or CR in the head could hide a header from a CRLF reader.
+        (
+            with_head(ACCOUNT, "Connection: close", "X-Note: a\nConnection: close"),
+            "invalid_report",
+        ),
+        (
+            with_head(ACCOUNT, "Connection: close", "X-Note: a\rConnection: close"),
+            "invalid_report",
+        ),
+        (
+            with_head(ACCOUNT, "HTTP/1.1 200 OK", "HTTP/1.1 200 OK\nX-Note: a"),
+            "invalid_report",
+        ),
+        // A field name with space or a control byte, or no name at all.
+        (
+            with_head(ACCOUNT, "content-length:", "content-length :"),
+            "invalid_report",
+        ),
+        (
+            with_head(ACCOUNT, "Connection: close", "Connection: close\r\n: empty"),
+            "invalid_report",
+        ),
+        (
+            with_head(
+                ACCOUNT,
+                "Connection: close",
+                "Connection: close\r\nX\x01Note: a",
+            ),
+            "invalid_report",
+        ),
         (
             b"HTTP/1.1 200 OK\r\nnot a header\r\n\r\n{}".to_vec(),
             "invalid_report",

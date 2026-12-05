@@ -126,6 +126,11 @@ async fn account(port: u16, token: &str) -> ReadResult<Vec<u8>> {
 fn report(response: &[u8]) -> ReadResult<Value> {
     let response = std::str::from_utf8(response).map_err(|_| "invalid_report")?;
     let (head, body) = response.split_once("\r\n\r\n").ok_or("invalid_report")?;
+    // The captured head separates its lines with CRLF only. A bare CR or LF could hide a
+    // status or a header from this reader and show it to one that splits on either byte.
+    if head.split("\r\n").any(|line| line.contains(['\r', '\n'])) {
+        return Err("invalid_report");
+    }
     let mut lines = head.split("\r\n");
     // The status comes from the status line alone, so a code on a later line is not read.
     let status = lines
@@ -138,6 +143,15 @@ fn report(response: &[u8]) -> ReadResult<Value> {
     let mut length = None;
     for line in lines {
         let (name, value) = line.split_once(':').ok_or("invalid_report")?;
+        // A name with space or a control byte, such as `content-length :`, is not a field
+        // name. Refusing it means a framing header cannot go unread under another spelling.
+        if name.is_empty()
+            || name
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        {
+            return Err("invalid_report");
+        }
         if name.eq_ignore_ascii_case("transfer-encoding") {
             return Err("invalid_report");
         }
