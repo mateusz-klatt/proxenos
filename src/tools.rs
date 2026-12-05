@@ -429,6 +429,19 @@ mod test_tools {
                     "additionalProperties": false
                 }),
             ),
+            spec(
+                "test_usage_shift_clocks",
+                "Shifts the clocks that decide Kimi usage reuse: the monotonic one forward, the wall one either way.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "monotonic_ms": { "type": "integer", "minimum": 0 },
+                        "wall_ms": { "type": "integer" }
+                    },
+                    "required": ["monotonic_ms", "wall_ms"],
+                    "additionalProperties": false
+                }),
+            ),
         ]
     }
 
@@ -588,6 +601,7 @@ mod test_tools {
             "test_panic" => panic!("test_panic was called"),
             "test_run" => run_outcome(run(arguments, cancel, activity).await),
             "test_background_advance_time" => background.call_test_advance_clock(arguments),
+            "test_usage_shift_clocks" => crate::usage::call_test_shift_clocks(arguments),
             "test_wait" => {
                 let ms = arguments.get("ms").and_then(Value::as_u64).unwrap_or(0);
                 // The tests read these lines to know the call is running, and how it ended.

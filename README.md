@@ -75,8 +75,9 @@ sequenceDiagram
   about 0.8 s to the ready line, about 1 s for the request and at most 0.6 s to stop, within a
   10-second read deadline. When measured, the usage request without the token that Kimi minted
   for that run got HTTP 401. Kimi's other routes and its WebSocket endpoint were not tested
-  without a token. A successful Kimi report is reused for 60 seconds. Grok Unified reports that
-  usage is unavailable;
+  without a token. Each server reuses a successful Kimi report for up to 60 seconds unless a
+  reset passes, so after switching Kimi accounts the old quota can show until then. Grok
+  Unified reports that usage is unavailable;
 - model and effort hints from an offline catalogue in the tool schemas, with an [optional user overlay](#configure-model-defaults); unlisted models are still accepted;
 - optional `expert` roles on starts for code review, debugging and claim verification. Roles guide the delegate and grant no permissions.
 

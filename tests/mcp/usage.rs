@@ -22,6 +22,29 @@ mod kimi;
 // Synthetic GitHub CLI account response with a plan and no quota snapshot.
 const COPILOT_PLAN: &str = "HTTP/2 200 OK\n\n{\"copilot_plan\":\"individual\"}";
 
+fn unix_seconds() -> i64 {
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(since_epoch.as_secs()).unwrap()
+}
+
+/// Removes the read time every Kimi report carries and checks it lies within the call.
+fn take_read_at(report: &mut Value, from: i64) -> i64 {
+    let to = unix_seconds();
+    let read_at = report
+        .as_object_mut()
+        .unwrap()
+        .remove("read_at_unix_seconds")
+        .and_then(|read_at| read_at.as_i64())
+        .unwrap_or_else(|| panic!("a Kimi report carries its read time: {report}"));
+    assert!(
+        (from..=to).contains(&read_at),
+        "{read_at} not in {from}..={to}"
+    );
+    read_at
+}
+
 fn usage(server: &mut Server, args: Value) -> Value {
     let frame = server.call(7, "usage", args);
     assert_ne!(frame["result"]["isError"], true, "{frame}");
@@ -218,10 +241,12 @@ fn all_providers_share_one_envelope_and_only_verified_commands_run() {
         .env("CLAUDECODE", "1");
     let mut server = Server::start_command(command);
     server.initialize("2025-11-25");
-    let reports = usage(
+    let from = unix_seconds();
+    let mut reports = usage(
         &mut server,
         json!({"providers":["codex","claude","antigravity","kimi","grok","copilot"],"full":true}),
     );
+    take_read_at(&mut reports["kimi"], from);
     assert_eq!(
         reports,
         json!({
@@ -237,18 +262,19 @@ fn all_providers_share_one_envelope_and_only_verified_commands_run() {
         })
     );
 
+    // Kimi is read after the other providers.
     let records = fleet.records();
     let [
         claude_probe,
         claude,
         agy_probe,
         agy,
-        kimi_probe,
-        kimi,
         grok_probe,
         grok,
         gh_probe,
         gh,
+        kimi_probe,
+        kimi,
     ] = records.as_slice()
     else {
         panic!("Expected five usage commands each preceded by a version probe: {records:?}");
@@ -529,10 +555,12 @@ fn an_unavailable_scratch_directory_prevents_the_isolated_reads() {
     }
     let mut server = Server::start_command(command);
     server.initialize("2025-11-25");
-    let reports = usage(
+    let from = unix_seconds();
+    let mut reports = usage(
         &mut server,
         json!({"providers":["claude","antigravity","kimi"]}),
     );
+    take_read_at(&mut reports["kimi"], from);
     for provider in ["claude", "antigravity", "kimi"] {
         assert_eq!(
             reports[provider],
@@ -1012,12 +1040,14 @@ fn a_reported_account_error_allows_the_app_server_to_exit_normally() {
 
 #[test]
 fn a_closed_connection_stops_each_running_account_read() {
-    for (source, cli, next) in [
-        ("codex", "codex", "copilot"),
-        ("copilot", "gh", "codex"),
-        ("antigravity", "agy", "codex"),
-        ("grok", "grok", "codex"),
-        ("kimi", "kimi", "codex"),
+    // The next provider is read after the held one and is cancelled with it. Kimi is read
+    // last, so the provider requested after it was read first and was missing.
+    for (source, cli, next, next_reason) in [
+        ("codex", "codex", "copilot", "cancelled"),
+        ("copilot", "gh", "codex", "cancelled"),
+        ("antigravity", "agy", "codex", "cancelled"),
+        ("grok", "grok", "codex", "cancelled"),
+        ("kimi", "kimi", "codex", "not_found"),
     ] {
         let fleet = measured_usage_fleet(&[cli]);
         let lock = fleet.root.join("holding");
@@ -1035,7 +1065,7 @@ fn a_closed_connection_stops_each_running_account_read() {
             report["providers"][source]["reason"], "cancelled",
             "{report}"
         );
-        assert_eq!(report["providers"][next]["reason"], "cancelled", "{report}");
+        assert_eq!(report["providers"][next]["reason"], next_reason, "{report}");
         assert!(server.finish().0.success());
         if matches!(source, "antigravity" | "kimi") {
             let records = fleet.records();

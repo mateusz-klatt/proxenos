@@ -125,15 +125,19 @@ impl Source {
                     .measured_cli(deadline, cancel, activity.clone())
                     .await?;
                 let scratch = scratch_directory(deadline, cancel, activity.clone()).await?;
-                let report = kimi::read(exe, &scratch, deadline, cancel, activity).await;
+                let read = kimi::read(exe, &scratch, deadline, cancel, activity).await;
                 scratch.finish().await;
-                let mut report = report?;
-                report["read_at_unix_seconds"] = json!(unix_now());
+                let (mut report, arrived) = read?;
                 report["reused"] = json!(false);
-                *last_kimi_report() = Some(KimiReading {
-                    read: Instant::now(),
-                    report: report.clone(),
-                });
+                if let Some(reading) = KimiReading::new(arrived, &report) {
+                    let mut last = last_kimi_report();
+                    // Of two reads that both missed, the later response is kept.
+                    *last = last
+                        .take()
+                        .into_iter()
+                        .chain([reading])
+                        .max_by_key(|kept| kept.arrived);
+                }
                 Ok(report)
             }
             Self::Grok => {
@@ -151,11 +155,88 @@ impl Source {
 
 /// The last successful Kimi report of this server process. Failures are not kept.
 struct KimiReading {
-    read: Instant,
+    /// When the response arrived, on the monotonic clock.
+    arrived: Instant,
+    /// The wall-clock read time, and the end of reuse: a minute later or the earliest reset.
+    read_at: i64,
+    reuse_until: i64,
     report: Value,
 }
 
+impl KimiReading {
+    /// Nothing is kept for a stale reading or one whose earliest reset has already passed.
+    fn new(arrived: Instant, report: &Value) -> Option<Self> {
+        let read_at = report["read_at_unix_seconds"]
+            .as_i64()
+            .filter(|_| report["status"] != "stale")?;
+        let window = kimi_reuse_window();
+        let reuse_until = report["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|window| window["resets_at_unix_seconds"].as_i64())
+            .fold(read_at + window.as_secs_f64().ceil() as i64, i64::min);
+        (reuse_until > read_at).then(|| Self {
+            arrived,
+            read_at,
+            reuse_until,
+            report: report.clone(),
+        })
+    }
+
+    /// Both clocks must agree that the reading is in its window: the monotonic clock can skip
+    /// a suspend, and the wall clock can be set back.
+    fn reusable(&self) -> bool {
+        let (elapsed, now) = (self.arrived.elapsed(), unix_now());
+        #[cfg(feature = "test-tools")]
+        let (elapsed, now) = (
+            elapsed + test_clock::monotonic(),
+            now + test_clock::wall_seconds(),
+        );
+        elapsed < kimi_reuse_window() && (self.read_at..self.reuse_until).contains(&now)
+    }
+}
+
 static LAST_KIMI_REPORT: Mutex<Option<KimiReading>> = Mutex::new(None);
+
+/// Offsets that tests add to the clocks of the reuse decision.
+#[cfg(feature = "test-tools")]
+mod test_clock {
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static MONOTONIC_MS: AtomicU64 = AtomicU64::new(0);
+    static WALL_MS: AtomicI64 = AtomicI64::new(0);
+
+    pub(super) fn shift(monotonic_ms: u64, wall_ms: i64) {
+        MONOTONIC_MS.fetch_add(monotonic_ms, Ordering::SeqCst);
+        WALL_MS.fetch_add(wall_ms, Ordering::SeqCst);
+    }
+
+    pub(super) fn monotonic() -> Duration {
+        Duration::from_millis(MONOTONIC_MS.load(Ordering::SeqCst))
+    }
+
+    pub(super) fn wall_seconds() -> i64 {
+        WALL_MS.load(Ordering::SeqCst).div_euclid(1000)
+    }
+}
+
+#[cfg(feature = "test-tools")]
+pub(crate) fn call_test_shift_clocks(args: &Map<String, Value>) -> ToolOutcome {
+    let monotonic = args.get("monotonic_ms").and_then(Value::as_u64);
+    let wall = args.get("wall_ms").and_then(Value::as_i64);
+    let (Some(monotonic), Some(wall)) = (monotonic, wall) else {
+        return crate::background::invalid_request(
+            "Expected a nonnegative monotonic_ms and an integer wall_ms.",
+        );
+    };
+    test_clock::shift(monotonic, wall);
+    ToolOutcome {
+        is_error: false,
+        text: json!({"monotonic_ms": test_clock::monotonic().as_millis(), "wall_seconds": test_clock::wall_seconds()}).to_string(),
+    }
+}
 
 fn last_kimi_report() -> std::sync::MutexGuard<'static, Option<KimiReading>> {
     LAST_KIMI_REPORT
@@ -174,22 +255,14 @@ fn kimi_reuse_window() -> Duration {
     KIMI_REUSE
 }
 
-/// The last Kimi report while it is younger than the reuse window and no reset it names has
-/// passed. A passed reset means the windows have moved on, so Kimi is read again.
+/// The kept Kimi report while it is reusable. Once it is not, it is dropped.
 fn reusable_kimi_report() -> Option<Value> {
-    let last = last_kimi_report();
-    let reading = last.as_ref()?;
-    let now = unix_now();
-    let reset_passed = reading.report["windows"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|window| window["resets_at_unix_seconds"].as_i64())
-        .any(|reset| reset <= now);
-    if reset_passed || reading.read.elapsed() >= kimi_reuse_window() {
+    let mut last = last_kimi_report();
+    if !last.as_ref().is_some_and(KimiReading::reusable) {
+        *last = None;
         return None;
     }
-    let mut report = reading.report.clone();
+    let mut report = last.as_ref()?.report.clone();
     report["reused"] = json!(true);
     Some(report)
 }
@@ -206,7 +279,7 @@ struct Request {
 /// The version check rejects known older releases. An older CLI that misreports its
 /// version or a changed CLI can still spend a turn before output validation runs.
 /// The Kimi read depends on the CLI's local server and makes one loopback request to it. A
-/// successful Kimi report is returned again for a minute instead of starting Kimi again.
+/// successful Kimi report is returned again for up to a minute unless a reset passes.
 pub fn tool() -> ToolSpec {
     let schema = json!({
         "type":"object",
@@ -220,7 +293,7 @@ pub fn tool() -> ToolSpec {
     });
     ToolSpec {
         name: "usage".into(),
-        description: "Read subscription windows or plan information. Reset times are Unix seconds. Claude and Antigravity depend on the CLI handling /usage locally. The Grok read may start configured MCP servers. The Kimi read starts Kimi's local server for one loopback request and stops it; a successful Kimi report is reused for 60 seconds (reused: true, with read_at_unix_seconds).".into(),
+        description: "Read subscription windows or plan information. Reset times are Unix seconds. Claude and Antigravity depend on the CLI handling /usage locally. The Grok read may start configured MCP servers. The Kimi read starts Kimi's local server for one loopback request and stops it; a successful Kimi report is reused by this server for up to 60 seconds unless a reset passes (reused: true; read_at_unix_seconds gives the read time).".into(),
         input_schema: schema.as_object().unwrap().clone(),
     }
 }
@@ -244,8 +317,19 @@ pub async fn call(
     {
         return crate::background::invalid_request("Select one or more distinct usage providers.");
     }
-    let mut reports = Map::new();
-    for source in request.providers {
+    // Every provider keeps its requested place in the reply.
+    let mut reports: Map<String, Value> = request
+        .providers
+        .iter()
+        .map(|source| (source.name().to_owned(), Value::Null))
+        .collect();
+    // Kimi is read last, so a reused report is checked just before the reply is sent and
+    // cannot outlive its window while other providers are read.
+    let (kimi, others): (Vec<_>, Vec<_>) = request
+        .providers
+        .into_iter()
+        .partition(|source| *source == Source::Kimi);
+    for source in others.into_iter().chain(kimi) {
         let deadline = Instant::now() + READ_TIMEOUT;
         let report = match source.read(deadline, cancel, activity.clone()).await {
             Ok(mut value) => {
@@ -254,7 +338,14 @@ pub async fn call(
                 }
                 value
             }
-            Err(error) => error.report(source),
+            Err(error) => {
+                let mut report = error.report(source);
+                if source == Source::Kimi {
+                    // The time of the failed attempt; a failure is never reused.
+                    report["read_at_unix_seconds"] = json!(unix_now());
+                }
+                report
+            }
         };
         reports.insert(source.name().to_owned(), report);
     }

@@ -24,6 +24,7 @@ fn a_release_build_lists_only_shared_tools_and_refuses_the_test_ones() {
         (4, "test_wait"),
         (5, "test_run"),
         (6, "test_background_advance_time"),
+        (7, "test_usage_shift_clocks"),
     ] {
         let refused = server.call(id, name, json!({}));
         assert_eq!(refused["error"]["code"], -32602, "{name}: {refused}");

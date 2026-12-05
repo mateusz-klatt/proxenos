@@ -120,6 +120,7 @@ fn an_earlier_revision_is_served_after_initialize() {
                 "test_run",
                 "test_wait",
                 "test_background_advance_time",
+                "test_usage_shift_clocks",
                 "await",
                 "cancel",
                 "usage"

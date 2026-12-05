@@ -1152,11 +1152,18 @@ check with 2.9.0, the release it was measured on, and starts no server for an ol
   observation time, plan tier or model prices. Starting the server starts more of Kimi than the
   read needs, and the port is open to local processes for the length of the read. ADR 007 lists
   both. Each Proxenos server process keeps its last successful Kimi report and returns it,
-  with `reused: true`, to calls in the next 60 seconds instead of starting Kimi again, because
-  every start repeats Kimi's own start-up work ([#186](https://github.com/mateusz-klatt/proxenos/issues/186)).
-  A report naming a reset that has passed is not reused. Failures are not kept. Every Kimi report
-  carries `read_at_unix_seconds`, the local time of the read it came from. Two calls that both
-  find no report to reuse each start Kimi. Kimi Code 2.8.1 on macOS listed configured providers, model counts and a default model
+  with `reused: true`, to calls for up to 60 seconds unless a reset it names passes, instead of
+  starting Kimi again, because every start repeats Kimi's own start-up work
+  ([#186](https://github.com/mateusz-klatt/proxenos/issues/186)). A fresh read reports
+  `reused: false`. The minute is measured from the arrival of the response on both the
+  monotonic and the wall clock, and reuse ends when either leaves it, so neither a suspend nor
+  a clock set back extends it. A stale reading and failures are not kept. Every Kimi report,
+  failures included, carries `read_at_unix_seconds`: when the response arrived, or for a
+  failure when the attempt ended. Kimi is read after the other requested providers, so a kept
+  report is checked just before the reply. The kept report belongs to the server process: after
+  switching or signing out of the Kimi account, a call can return the old quota until the
+  minute ends, and restarting the server discards it. Two calls that both find no report to
+  reuse each start Kimi, and the later response is kept. Kimi Code 2.8.1 on macOS listed configured providers, model counts and a default model
   with `kimi provider list`, which takes no prompt and exposes no quota. Help documents `-p` as
   model prompt mode, and the CLI documents `/usage` in the interactive UI. The Windows draft's
   account GET with the saved token received HTTP 401. Moonshot API-key balance does not answer the
