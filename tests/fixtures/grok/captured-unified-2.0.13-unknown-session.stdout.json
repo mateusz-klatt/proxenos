@@ -1,0 +1,1 @@
+{"type":"error","message":"No session found with ID: 6f767675-579c-4522-bede-e9c03fb42335. Sessions saved to the session registry weren't searched: no live xAI login is stored here; run `grok login` to search them."}

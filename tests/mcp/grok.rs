@@ -21,6 +21,8 @@ pub(super) const UNIFIED_VERSION: &str =
     include_str!("../fixtures/grok/captured-unified-2.0.7-version.stdout.txt");
 pub(super) const UNIFIED_209_VERSION: &str =
     include_str!("../fixtures/grok/captured-unified-2.0.9-version.stdout.txt");
+pub(super) const UNIFIED_2013_VERSION: &str =
+    include_str!("../fixtures/grok/captured-unified-2.0.13-version.stdout.txt");
 const SESSION: &str = "01a21907-cf8c-7550-ad5c-dadebae7ae4b";
 const ABSENT: &str = "00000000-0000-4000-8000-000000000001";
 const INTERRUPTED_TURN_HISTORY: &str = "Grok keeps the interrupted turn in the session history.";
@@ -65,6 +67,25 @@ fn measured_unified_grok_209_reports_captured_turns_and_session_errors() {
         unknown: (
             include_str!("../fixtures/grok/captured-unified-2.0.9-unknown-session.stdout.json"),
             include_str!("../fixtures/grok/captured-unified-2.0.9-unknown-session.stderr.txt"),
+        ),
+    });
+}
+
+#[test]
+fn measured_unified_grok_2013_reports_captured_turns_and_session_errors() {
+    assert_unified_capture(&UnifiedCapture {
+        version: UNIFIED_2013_VERSION,
+        session: "3a0ca427-c7bf-4a34-83e9-76c7953764fa",
+        absent: "6f767675-579c-4522-bede-e9c03fb42335",
+        start: include_str!("../fixtures/grok/captured-unified-2.0.13-start.stdout.json"),
+        reply: include_str!("../fixtures/grok/captured-unified-2.0.13-reply.stdout.json"),
+        existing: (
+            include_str!("../fixtures/grok/captured-unified-2.0.13-existing-id.stdout.json"),
+            include_str!("../fixtures/grok/captured-unified-2.0.13-existing-id.stderr.txt"),
+        ),
+        unknown: (
+            include_str!("../fixtures/grok/captured-unified-2.0.13-unknown-session.stdout.json"),
+            include_str!("../fixtures/grok/captured-unified-2.0.13-unknown-session.stderr.txt"),
         ),
     });
 }
