@@ -1,0 +1,39 @@
+{
+  "text": "OK",
+  "stopReason": "end_turn",
+  "sessionId": "bf8abc6c-97c8-43ba-aae1-3c3feebf07a5",
+  "requestId": "4969322e-6e0c-4ed5-a04e-ab951abf6890",
+  "cwd": "<workspace>",
+  "thought": "The user wants me to reply with exactly \"OK\".",
+  "usage": {
+    "input_tokens": 14946,
+    "cache_read_input_tokens": 1152,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 30,
+    "reasoning_tokens": 29,
+    "total_tokens": 16128,
+    "inputTokens": 14946,
+    "outputTokens": 30,
+    "cacheReadTokens": 1152,
+    "cacheWriteTokens": 0,
+    "reasoningTokens": 29
+  },
+  "num_turns": 1,
+  "modelUsage": {
+    "grok-4.7": {
+      "inputTokens": 14946,
+      "outputTokens": 30,
+      "cacheReadInputTokens": 1152,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 1
+    }
+  },
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 4782,
+  "duration_api_ms": 4782,
+  "result": "OK",
+  "session_id": "bf8abc6c-97c8-43ba-aae1-3c3feebf07a5",
+  "request_id": "4969322e-6e0c-4ed5-a04e-ab951abf6890"
+}

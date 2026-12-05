@@ -77,7 +77,7 @@ JSON keys of every stream and both error texts, apart from UUIDs, match 2.0.9.
 
 The version, start and reply stderr streams were empty. The nonempty streams below are
 unchanged. The stub substitutes the start UUID in memory and replays the reply and errors.
-Hosted turns and `grok usage` were not measured: this profile on WSL is not signed in.
+The hosted turns and the usage read below were measured separately on a signed-in profile.
 
 | Filename after `captured-unified-2.0.13-` | SHA-256 |
 | --- | --- |
@@ -88,6 +88,27 @@ Hosted turns and `grok usage` were not measured: this profile on WSL is not sign
 | `existing-id.stderr.txt` | `265d45491040fe337929fc279f38aa33f09975b779c3cf30b7d0507a033efd6f` |
 | `unknown-session.stdout.json` | `f33981ee61921f0ce0bf05ec75996c322e213c144bab868c82834b477a691a30` |
 | `unknown-session.stderr.txt` | `d4c6661009aa51cf7483ab247a3caada70c9088d90b9095687a3d08851421fdd` |
+
+## Hosted turns and usage on Unified 2.0.13
+
+Later on 2026-12-05, on the owner's signed-in profile on WSL, 2.0.13 ran one cheap hosted
+start and reply with the same flags and `--model grok-4.7-low-fast`, from an empty working
+directory with standard input closed. `grok-4.7-build-fast` is not offered to this account
+any more: the CLI refused it before the turn with the list of available models. Both turns
+exited 0 with the selected UUID, `end_turn`, one turn, the answer `OK` and usage for the
+single model `grok-4.7`. Hosted output adds a `thought` field, which Proxenos ignores. In the
+two turn captures the working directory path was replaced with `<workspace>`, and nothing
+else changed. Both stderr streams were empty.
+
+`grok usage --json` on the same profile exited 0 with an empty stderr. Its stdout is kept
+unchanged. Proxenos 1.0.x still reports Unified usage as unmeasured; reading this shape is
+tracked in [#104](https://github.com/mateusz-klatt/proxenos/issues/104).
+
+| Fixture | SHA-256 |
+| --- | --- |
+| `captured-unified-2.0.13-hosted-start.stdout.json` | `ab26e7f7e20e6bdbddde764357f66485295d451320caf8baac3b7691c3c3727e` |
+| `captured-unified-2.0.13-hosted-reply.stdout.json` | `5cc15b012ef5f3881520bc8a349b1170ad709ee1579cb6b28870ee72ad84c115` |
+| `captured-unified-2.0.13-usage.stdout.json` | `e896640cb3d585c6b934afa13c913835763e69451719eb9bbe31867dc62c117e` |
 
 ## Subscription usage on macOS
 

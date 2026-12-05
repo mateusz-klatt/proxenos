@@ -90,6 +90,64 @@ fn measured_unified_grok_2013_reports_captured_turns_and_session_errors() {
     });
 }
 
+#[test]
+fn measured_unified_grok_2013_replays_hosted_turns() {
+    // A signed-in WSL profile ran these turns on a hosted model. Only the working directory was
+    // replaced in the captures.
+    let start = include_str!("../fixtures/grok/captured-unified-2.0.13-hosted-start.stdout.json");
+    let reply = include_str!("../fixtures/grok/captured-unified-2.0.13-hosted-reply.stdout.json");
+    let native: Vec<Value> = [start, reply]
+        .iter()
+        .map(|text| serde_json::from_str(text).unwrap())
+        .collect();
+    let session = native[0]["sessionId"].as_str().unwrap().to_owned();
+    let fleet = Fleet::new(&["grok"]);
+    super::usage::stub_version(&fleet, "grok", UNIFIED_2013_VERSION);
+    fleet.script(
+        "grok",
+        json!([
+            {"stdout": start.replace(&session, "{{arg}}"), "stdout_arg": "--session-id"},
+            {"stdout": reply}
+        ]),
+    );
+    let mut server = fleet.server("codex");
+    let first = call(
+        &mut server,
+        "grok",
+        json!({"prompt":"Reply with exactly OK","model":"grok-4.7-low-fast"}),
+    );
+    let chosen = recorded_session_arg(&fleet, "--session-id");
+    let second = call(
+        &mut server,
+        "grok-reply",
+        json!({"prompt":"Reply with exactly OK again","thread_id":session,"cwd":fleet.root,"mode":"advisory","access":"full","model":"grok-4.7-low-fast"}),
+    );
+    assert_eq!(recorded_session_arg(&fleet, "--resume"), session);
+    for (result, expected_id, native) in [
+        (&first, chosen.as_str(), &native[0]),
+        (&second, session.as_str(), &native[1]),
+    ] {
+        assert_eq!(result["observed"]["state"], "finished", "{result}");
+        assert!(result["failure"].is_null(), "{result}");
+        assert_eq!(result["reported"]["thread_id"], expected_id);
+        assert_eq!(result["reported"]["content"], "OK");
+        assert_eq!(result["reported"]["model"], "grok-4.7");
+        let usage = &native["usage"];
+        assert_eq!(
+            result["reported"]["usage"],
+            json!({
+                "input_tokens":usage["input_tokens"],
+                "output_tokens":usage["output_tokens"],
+                "total_tokens":usage["total_tokens"],
+                "cache_read_input_tokens":usage["cache_read_input_tokens"],
+                "cache_creation_input_tokens":usage["cache_creation_input_tokens"],
+                "reasoning_tokens":usage["reasoning_tokens"],
+            })
+        );
+    }
+    fleet.assert_steps_remaining("grok", 0);
+}
+
 struct UnifiedCapture {
     version: &'static str,
     session: &'static str,

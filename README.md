@@ -264,20 +264,20 @@ cursor` exits with status 2 and reports an unsupported MCP client on standard er
 
 The available providers are Claude Code (`claude`), Codex CLI (`codex`), Antigravity
 (`antigravity`, using `agy`), Kimi Code (`kimi`), GitHub Copilot CLI (`copilot`) and Grok Build
-(`grok`). We measured Grok Build 1.0.92 and Unified builds 2.0.7 `11c359439e88`,
-2.0.9 `a43f92cc35ed` and 2.0.13 `c886b8920efa`. All three Unified builds completed headless starts and replies against a
-deterministic local endpoint on WSL x86_64. Hosted Unified turns, Windows launchers and other
-Unified builds still need measurements [in #106](https://github.com/mateusz-klatt/proxenos/issues/106).
-Unified subscription usage is tracked [in #104](https://github.com/mateusz-klatt/proxenos/issues/104).
+(`grok`). We measured Grok Build 1.0.92 and Unified builds 2.0.7 `11c359439e88`, 2.0.9
+`a43f92cc35ed` and 2.0.13 `c886b8920efa`. All three Unified builds completed headless starts and
+replies against a deterministic local endpoint on WSL x86_64, and 2.0.13 also completed hosted
+turns there. Hosted turns on the other builds, Windows launchers and other Unified builds still
+need measurements [in #106](https://github.com/mateusz-klatt/proxenos/issues/106). Unified
+subscription usage is tracked [in #104](https://github.com/mateusz-klatt/proxenos/issues/104).
 Each provider whose CLI is found offers a start tool and a matching `-reply` tool, alongside
-`await`, `cancel` and `usage`.
-The server omits the client’s own provider. `claude`, `codex` and `antigravity` accept
-`access: "full"` or `"read-only"` (what `read-only` enforces differs by CLI: Codex uses an OS
-sandbox, Claude Code uses plan mode and forwards project/local `permissions.deny` rules, and
-Antigravity's `read-only` denies shell permission in print mode while still permitting file
-writes, web search and URL fetching); `kimi`, `copilot` and `grok` support only `access: "full"`.
-Proxenos leaves the provider's MCP configuration in place: the provider's own policy decides
-which MCP tools it can use, and a provider deny rule can block MCP tools.
+`await`, `cancel` and `usage`. The server omits the client’s own provider. `claude`, `codex` and
+`antigravity` accept `access: "full"` or `"read-only"` (what `read-only` enforces differs by CLI:
+Codex uses an OS sandbox, Claude Code uses plan mode and forwards project/local `permissions.deny`
+rules, and Antigravity's `read-only` denies shell permission in print mode while still permitting
+file writes, web search and URL fetching); `kimi`, `copilot` and `grok` support only `access:
+"full"`. Proxenos leaves the provider's MCP configuration in place: the provider's own policy
+decides which MCP tools it can use, and a provider deny rule can block MCP tools.
 
 For example, Claude Code can call `codex` with a `prompt`, then call `codex-reply` with a
 new prompt and the `thread_id` from `reported.thread_id`.

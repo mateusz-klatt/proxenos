@@ -720,8 +720,9 @@ Proxenos applies the same command and result checks to this exact build.
 
 On 2026-12-05, Unified 2.0.13 build `c886b8920efa` completed the same start, reply and UUID
 error cases against a local endpoint on WSL x86_64, with the same JSON keys and error texts as
-2.0.9. Proxenos applies the same checks to this exact build. Hosted turns and account usage
-for it remain unmeasured.
+2.0.9. Proxenos applies the same checks to this exact build. A signed-in hosted start and
+reply on `grok-4.7-low-fast` also completed with the same result fields plus a `thought`
+field that Proxenos ignores. Reading its `grok usage --json` output is tracked in #104.
 [Unified 2.0.13 captures](../tests/fixtures/grok/README.md#local-model-start-and-resume-on-unified-2013)
 
 Windows launcher resolution still follows D7. The Unified wrapper behavior on Windows remains
