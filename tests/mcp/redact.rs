@@ -1338,6 +1338,10 @@ fn answer_content_containing_urls_codes_and_secrets_is_unchanged() {
     fleet.assert_steps_remaining("agy", 0);
 }
 
+/// SGR colour, an OSC title ended by BEL and a C1 CSI, around plain words.
+const CONTROL_UNIT: &str = "\x1b[1;31mred\x1b[0m \x1b]0;title\x07ok \u{9b}2K";
+const CONTROL_PLAIN: &str = "red ok ";
+
 #[test]
 fn adversarial_four_mib_diagnostics_complete_in_linear_time() {
     let fleet = Fleet::new(&["agy"]);
@@ -1387,6 +1391,13 @@ fn adversarial_four_mib_diagnostics_complete_in_linear_time() {
             2,
             true,
         ),
+        (
+            "terminal control sequences",
+            scales.map(|scale| CONTROL_UNIT.repeat(32_500 * scale)),
+            "stderr",
+            2,
+            false,
+        ),
     ] {
         assert!((3_900_000..=(4 << 20)).contains(&payloads[1].len()));
         let mut timings = [[0; 3]; 2];
@@ -1426,6 +1437,9 @@ fn adversarial_four_mib_diagnostics_complete_in_linear_time() {
                         !result.to_string().contains("auth.example.invalid"),
                         "{result}"
                     );
+                } else if payload.starts_with(CONTROL_UNIT) {
+                    let plain = CONTROL_PLAIN.repeat(2048 / CONTROL_PLAIN.len() + 1);
+                    assert_eq!(result["reported"]["diagnostic"], plain[..2048], "{label}");
                 }
                 times[sample] = server.wait_for_stderr_u64(
                     "proxenos test redaction elapsed_us=",

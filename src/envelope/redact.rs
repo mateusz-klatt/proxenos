@@ -194,16 +194,16 @@ fn checked_plain_diagnostic(input: &str) -> Option<Cow<'_, str>> {
 }
 
 fn plain_diagnostic(mut input: &str) -> Cow<'_, str> {
-    // One pass: each control sequence is removed once and the scan continues after it.
-    count_work(input.len());
     let removable = |ch: char| ch.is_control() && ch != '\n' && ch != '\t';
     let Some(mut offset) = input.find(removable) else {
+        count_work(input.len());
         return Cow::Borrowed(input);
     };
     let mut plain = String::new();
     loop {
         plain.push_str(&input[..offset]);
         let control = input[offset..].chars().next().expect("matched control");
+        count_work(offset + control.len_utf8());
         input = &input[offset + control.len_utf8()..];
         input = match control {
             '\u{9b}' => after_csi(input).unwrap_or(input),
@@ -220,6 +220,7 @@ fn plain_diagnostic(mut input: &str) -> Cow<'_, str> {
             _ => input,
         };
         let Some(next) = input.find(removable) else {
+            count_work(input.len());
             break;
         };
         offset = next;
@@ -230,14 +231,16 @@ fn plain_diagnostic(mut input: &str) -> Cow<'_, str> {
 
 /// A CSI has optional parameter and intermediate bytes, then one final byte.
 pub(crate) fn after_csi(sequence: &str) -> Option<&str> {
-    sequence
+    let rest = sequence
         .trim_start_matches(|ch| matches!(ch, '\x30'..='\x3f'))
-        .trim_start_matches(|ch| matches!(ch, '\x20'..='\x2f'))
-        .strip_prefix(|ch| matches!(ch, '\x40'..='\x7e'))
+        .trim_start_matches(|ch| matches!(ch, '\x20'..='\x2f'));
+    count_work(sequence.len() - rest.len() + 1);
+    rest.strip_prefix(|ch| matches!(ch, '\x40'..='\x7e'))
 }
 
 fn after_osc(mut payload: &str) -> &str {
     while let Some(offset) = payload.find(['\x07', '\x1b', '\u{9c}']) {
+        count_work(offset + 1);
         let marker = &payload[offset..];
         if let Some(suffix) = marker
             .strip_prefix(['\x07', '\u{9c}'])
@@ -249,6 +252,7 @@ fn after_osc(mut payload: &str) -> &str {
         payload = &marker[1..];
     }
     // An unterminated OSC consumes the remainder of the captured diagnostic.
+    count_work(payload.len());
     ""
 }
 
@@ -422,6 +426,7 @@ fn match_auth_url_at(input: &str, i: usize, reject_until: &mut usize) -> Option<
             if b == b'#' && hash_pos.is_none() {
                 hash_pos = Some(end);
                 if !auth_start.is_some_and(|start| has_auth_marker(&bytes[start..end])) {
+                    count_work(end + 1 - i);
                     *reject_until = end;
                     return None;
                 }
@@ -461,6 +466,7 @@ fn match_auth_url_at(input: &str, i: usize, reject_until: &mut usize) -> Option<
             _ => break,
         }
     }
+    count_work(raw_end - end + 1);
     let is_auth = hash_pos.is_some()
         || auth_start.is_some_and(|start| start < end && has_auth_marker(&bytes[start..end]));
     if is_auth {
