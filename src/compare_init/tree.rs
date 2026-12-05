@@ -72,6 +72,8 @@ impl TreeAccumulator {
     }
 
     /// Records a linked process that was left out because it refused to be opened.
+    /// Only the Windows sampler can tell a refusal from a missing process.
+    #[cfg(any(windows, test))]
     pub(super) fn skip_unreadable(&mut self) {
         self.sample.unreadable += 1;
     }

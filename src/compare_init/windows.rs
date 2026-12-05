@@ -327,6 +327,14 @@ mod tests {
         let failure = sample_process_handle(Err(denied()), 0, true).err().unwrap();
         assert_eq!(failure.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
 
+        // Only the raw code counts: a permission error without it still fails.
+        let kind_only = io::Error::from(io::ErrorKind::PermissionDenied);
+        let failure = sample_process_handle(Err(kind_only), 0, false)
+            .err()
+            .unwrap();
+        assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(failure.raw_os_error(), None);
+
         let other = io::Error::from_raw_os_error(ERROR_NO_MORE_FILES as i32);
         let failure = sample_process_handle(Err(other), 0, false).err().unwrap();
         assert_eq!(failure.raw_os_error(), Some(ERROR_NO_MORE_FILES as i32));
