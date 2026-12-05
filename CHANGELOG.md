@@ -1,5 +1,9 @@
 # Changelog
 
+## [v1.1.0](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.1.0) (2026-12-05)
+
+- Added: `usage` reads Kimi Code subscription windows (five-hour, weekly and monthly) from Kimi's local server, for Kimi Code 2.9.0 and later ([#164](https://github.com/mateusz-klatt/proxenos/issues/164), [#167](https://github.com/mateusz-klatt/proxenos/pull/167)). For the length of the read, `kimi web` listens on a loopback port that its own token protects. Proxenos sends one request there and then stops the server. The response must match the framing of the captured answers. The design is [ADR 007](docs/adr/007-the-kimi-usage-read-makes-one-loopback-request.md), still proposed and awaiting the owner's decision.
+
 ## [v1.0.1](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.0.1) (2026-12-05)
 
 - Fixed: `usage` read no reset time from Claude Code 2.1.336 on Linux, which joins date and time with a comma (`resets Dec 11, 7am (UTC)`), so a Claude report could never become `stale`. The reset label is now read field by field, and a label the CLI does not print still yields no reset ([#165](https://github.com/mateusz-klatt/proxenos/issues/165), [#166](https://github.com/mateusz-klatt/proxenos/pull/166)).
