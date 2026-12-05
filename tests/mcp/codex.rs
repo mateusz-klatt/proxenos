@@ -414,10 +414,57 @@ fn codex_classifies_diagnostics_without_treating_a_status_or_a_model_answer_as_q
             "Request rejected",
         ),
         (
-            failed("Request flagged for possible cybersecurity risk"),
+            failed("This request has been flagged for possible cybersecurity risk."),
             "refusal",
             None,
             "cybersecurity risk",
+        ),
+        (
+            backend(400, json!({"code":"cyber_policy","message":"Blocked"})),
+            "refusal",
+            None,
+            "Blocked",
+        ),
+        (
+            backend(400, json!({"code":"bio_policy","message":"Blocked"})),
+            "refusal",
+            None,
+            "Blocked",
+        ),
+        (
+            failed("This content was flagged for possible biological risk."),
+            "refusal",
+            None,
+            "biological risk",
+        ),
+        (
+            failed(
+                "stream disconnected before completion: Incomplete response returned, reason: content_filter",
+            ),
+            "refusal",
+            None,
+            "content_filter",
+        ),
+        (
+            failed("stream error: Incomplete response returned, reason: content_filter"),
+            "refusal",
+            None,
+            "content_filter",
+        ),
+        (
+            failed("Incomplete response returned, reason: max_output_tokens"),
+            "unknown",
+            None,
+            "max_output_tokens",
+        ),
+        (
+            backend(
+                502,
+                json!({"message":"<html>Proxy error: upstream said this request has been flagged for possible cybersecurity risk.</html>"}),
+            ),
+            "unknown",
+            None,
+            "Proxy error",
         ),
         (
             failed("You've hit your usage limit. Please try again at 3:00 PM."),
@@ -491,7 +538,7 @@ fn codex_classifies_diagnostics_without_treating_a_status_or_a_model_answer_as_q
 fn codex_counts_a_refusal_only_from_a_failed_turn() {
     let fleet = Fleet::new(&["codex"]);
     let started = json!({"type":"thread.started","thread_id":THREAD}).to_string();
-    let flagged = "Request flagged for possible cybersecurity risk";
+    let flagged = "This request has been flagged for possible cybersecurity risk.";
     let error = json!({"type":"error","message":flagged});
     let quota = json!({"type":"error","message":"You've hit your usage limit."});
     fleet.script(
@@ -500,7 +547,8 @@ fn codex_counts_a_refusal_only_from_a_failed_turn() {
             {"stdout":format!("{started}\n{quota}"),"code":1},
             {"stdout":format!("{started}\n{error}"),"code":1},
             {"stdout":started,"stderr":format!("{flagged}\n"),"code":1},
-            {"stdout":format!("{started}\n{error}\n{}", failed("Turn ended without a final message.")),"code":1}
+            {"stdout":format!("{started}\n{error}\n{}", failed("Turn ended without a final message.")),"code":1},
+            {"stdout":format!("{started}\n{error}\n{}", failed("Command failed: sandbox denied the write.")),"code":1}
         ]),
     );
     let mut server = fleet.server("claude");
@@ -531,6 +579,14 @@ fn codex_counts_a_refusal_only_from_a_failed_turn() {
         Some(("abnormal_exit", "exit code 1")),
         "refusal",
         "cybersecurity risk",
+    );
+    // A cause named by the event ending the turn wins over the earlier flagged `error` event.
+    let specific = call(&mut server, "codex", json!({"prompt":"check"}));
+    assert_reported_failure(
+        &specific,
+        Some(("abnormal_exit", "exit code 1")),
+        "unknown",
+        "sandbox denied",
     );
     fleet.assert_steps_remaining("codex", 0);
 }
@@ -577,7 +633,7 @@ fn codex_requests_a_missing_final_answer_once_in_the_original_thread() {
 fn codex_retries_only_an_explicit_missing_answer_diagnostic() {
     let fleet = Fleet::new(&["codex"]);
     let started = json!({"type":"thread.started","thread_id":THREAD}).to_string();
-    let filter = "Request flagged for possible cybersecurity risk";
+    let filter = "This request has been flagged for possible cybersecurity risk.";
     let missing = "Turn ended without a final message.";
     let previous = json!({"type":"error","message":filter});
     let step = |terminal: String| json!({"stdout":format!("{started}\n{terminal}"),"code":1});
@@ -592,7 +648,7 @@ fn codex_retries_only_an_explicit_missing_answer_diagnostic() {
     );
     let mut server = fleet.server("claude");
     for (index, (kind, detail)) in [
-        ("refusal", "cybersecurity risk"),
+        ("unknown", "cybersecurity risk"),
         ("refusal", "cybersecurity risk"),
         ("unknown", "Transport closed"),
     ]

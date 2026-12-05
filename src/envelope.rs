@@ -74,6 +74,25 @@ impl FailureKind {
     }
 }
 
+/// What a provider adapter read to classify a reported failure (#178). The set is closed and
+/// carries no provider text, so a tombstone can keep it after the result's body is gone.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureReason {
+    /// A content-filter code, or the CLI's incomplete-response text naming `content_filter`.
+    ContentFilter,
+    /// A `cyber_policy` code or the backend's exact cybersecurity flag.
+    CyberPolicy,
+    /// A `bio_policy` code or the backend's exact biological-risk flag.
+    BioPolicy,
+    /// Another failure that the CLI reported with the event ending the turn.
+    TurnFailed,
+    /// An error event, with no event ending the turn before the CLI exited.
+    ErrorWithoutTurnEnd,
+    /// The CLI's standard error.
+    Stderr,
+}
+
 /// Which half of the envelope supplied the top-level `failure`.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,6 +109,8 @@ pub struct TopLevelFailure {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<String>,
     pub source: FailureSource,
+    #[serde(skip)]
+    pub reason: Option<FailureReason>,
 }
 
 impl TopLevelFailure {
@@ -105,6 +126,7 @@ impl TopLevelFailure {
             message,
             reset_at: failure.reset_at.clone(),
             source,
+            reason: failure.reason,
         }
     }
 }
@@ -117,6 +139,8 @@ pub struct Failure {
     pub reset_at: Option<String>,
     #[serde(skip)]
     pub reset_at_from_text: bool,
+    #[serde(skip)]
+    pub reason: Option<FailureReason>,
     /// Discovery scans full probe text before excerpting it.
     #[serde(skip)]
     pub(crate) message_redacted: Option<bool>,
@@ -129,6 +153,7 @@ impl Failure {
             message: message.into(),
             reset_at: None,
             reset_at_from_text: false,
+            reason: None,
             message_redacted: None,
         }
     }
@@ -154,6 +179,7 @@ impl TerminalState {
 pub(crate) struct FinalizedEnvelope {
     pub(crate) state: TerminalState,
     pub(crate) failure_kind: Option<FailureKind>,
+    pub(crate) failure_reason: Option<FailureReason>,
     pub(crate) value: Value,
 }
 
@@ -346,6 +372,7 @@ impl Envelope {
         self.not_claimed.extend_from_slice(self.access_not_claimed);
         let failure = self.top_level_failure();
         let failure_kind = failure.as_ref().map(|failure| failure.kind);
+        let failure_reason = failure.as_ref().and_then(|failure| failure.reason);
         let value = json!({
             "schema_version": 1,
             "failure": failure,
@@ -356,6 +383,7 @@ impl Envelope {
         FinalizedEnvelope {
             state: self.state,
             failure_kind,
+            failure_reason,
             value,
         }
     }
@@ -417,6 +445,7 @@ pub(crate) fn panic_envelope(provider: &str, message: String) -> FinalizedEnvelo
     FinalizedEnvelope {
         state,
         failure_kind,
+        failure_reason: None,
         value,
     }
 }
