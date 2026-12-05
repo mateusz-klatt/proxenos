@@ -1133,7 +1133,11 @@ check with 2.9.0, the release it was measured on, and starts no server for an ol
   and two monthly entries, and the server closed the connection. Proxenos reads the line, sends
   that one request to 127.0.0.1, and stops and reaps the process group through D6. It refuses a
   line whose origin is not `http://127.0.0.1:<port>` or whose token could end a header line, and
-  it never logs, stores or returns the token. It reads no Kimi credential. Kimi authenticates and
+  it never logs, stores or returns the token. It reads no Kimi credential, but the server it
+  starts writes to Kimi's data directory: it appended to Kimi's log, touched a lock file and, on
+  one measured run, rewrote Kimi's credential file. Whether a read can change Kimi's sign-in
+  state has not been measured ([#189](https://github.com/mateusz-klatt/proxenos/issues/189)).
+  Kimi authenticates and
   makes the request to its own service. The entries `limit5h`, `limit7d` and `monthTotal` become
   the `all` bucket's `five_hour`, `weekly` and `monthly` windows, and `monthCode` becomes the
   `kimi_code` bucket's `monthly` window. The capture had no `limit7d`. That name comes from the

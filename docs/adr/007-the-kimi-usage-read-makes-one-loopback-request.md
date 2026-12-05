@@ -83,6 +83,13 @@ this decision.
   start also initialises telemetry when it is enabled, starts a model catalogue refresh, syncs
   a workspace catalogue and settles interrupted worktree setups. Proxenos cannot switch these
   off. It stops the server as soon as the GET has been answered.
+- It does not leave Kimi's data directory untouched. The server that the read starts appended
+  to Kimi's log and touched a lock file, and on one measured run it rewrote Kimi's credential
+  file. Proxenos reads no credential and never opens that file, but the process it starts can
+  change it. Whether a read can change Kimi's sign-in state has not been measured yet. The
+  comparison of the file's contents, mode and modification time before and after a read, on
+  Linux and macOS, is tracked in
+  [issue #189](https://github.com/mateusz-klatt/proxenos/issues/189).
 - It does not hide the port. For the length of the read any local process can connect to it. A
   request without the token was refused.
 - It does not survive a change in Kimi. The ready line, the route and the response are
