@@ -1,0 +1,7 @@
+HTTP/1.1 200 OK
+content-type: application/json; charset=utf-8
+content-length: 173
+Date: Fri, 04 Dec 2026 15:02:30 GMT
+Connection: close
+
+{"code":0,"msg":"success","data":{"kind":"error","status":401,"message":"No token for \"kimi-code\". Run /login to authenticate."},"request_id":"01M90S82RH5BEMAHAY8BQ9WB2B"}

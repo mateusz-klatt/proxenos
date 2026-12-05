@@ -1,0 +1,7 @@
+HTTP/1.1 200 OK
+content-type: application/json; charset=utf-8
+content-length: 320
+Date: Fri, 04 Dec 2026 15:02:29 GMT
+Connection: close
+
+{"code":0,"msg":"success","data":{"kind":"ok","quota":{"usages":{"limit5h":{"usedRatio":0,"resetAt":"2026-12-04T18:31:27Z"},"monthTotal":{"usedRatio":0.9725,"resetAt":"2026-12-14T00:00:00Z"},"monthCode":{"usedRatio":0.9725,"resetAt":"2026-12-14T00:00:00Z"}},"extraUsage":null}},"request_id":"01M90S7ZXWE78JVKHCK29AB174"}

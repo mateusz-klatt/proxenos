@@ -62,8 +62,78 @@ prompt, request body, redirect, or CLI session. The responses provided no before
 counters. The published client expects up to four windows (`limit_5h`, `limit_7d`,
 `limit_month_total`, `limit_month_code`) with `used_ratio` and an optional `reset_time`, plus
 an optional booster wallet. The HTTP 401 yielded no quota windows, reset times, wallet,
-subscription plan, or model prices. No login or credential refresh ran. Proxenos reports
-Kimi usage as unavailable pending a verified authenticated read.
+subscription plan, or model prices. No login or credential refresh ran. Proxenos reported
+Kimi usage as unavailable until the read in the next section was measured.
+
+## Subscription usage through the local server on Linux
+
+Measured on 2026-12-04 with Kimi Code 2.9.0 on Linux x86_64. Each command ran in a new empty
+temporary directory with standard input closed. `kimi --version` and `kimi web --help` exited 0
+with empty stderr. Each `kimi web --json --port 0` printed one line on stdout after about 0.8
+seconds, printed nothing more on either stream, and exited 0 within 0.6 seconds of a `SIGTERM`
+to its process group. Its working directory stayed empty.
+
+| Fixture | Source | Capture |
+| --- | --- | --- |
+| `captured-usage-version-linux-2026-12-04.stdout.txt` | `kimi --version` | Verbatim |
+| `captured-usage-web-help-linux-2026-12-04.stdout.txt` | `kimi web --help` | Verbatim |
+| `redacted-usage-web-ready-linux-2026-12-04.stdout.jsonl` | stdout of `kimi web --json --port 0` | Redacted capture |
+| `captured-usage-account-linux-2026-12-04.response.http` | Response to the GET below with the token | Verbatim |
+| `captured-usage-unauthorized-linux-2026-12-04.response.http` | Response to the same GET without the `Authorization` line | Verbatim |
+| `captured-usage-signed-out-linux-2026-12-04.response.http` | Response to the GET below with the token, signed-out profile | Verbatim |
+
+The three responses are every byte read from a new loopback connection until the server closed
+it, after this request, where `<port>` and `<token>` come from the ready line of the same run:
+
+```text
+GET /api/v1/oauth/usage HTTP/1.1
+Host: 127.0.0.1:<port>
+Authorization: Bearer <token>
+Accept: application/json
+Connection: close
+```
+
+Each request line ended with CRLF and an empty line followed. The responses keep their CRLF
+line endings, which `.gitattributes` in this directory protects.
+
+The ready line is 170 bytes. Its `token` is a bearer credential that Kimi mints in memory for
+the one process, so the fixture replaces its 43 characters with a placeholder of the same
+length drawn from the same alphabet. Nothing else in the line was changed, and the port is the
+one the system assigned to that run. The first two responses come from that run. They contain
+no account identifier, e-mail address, path or credential. Their `request_id` is one the local
+server generates for a request that brings none. The account response shows the measured
+account's used fractions and reset times.
+
+The signed-out response comes from a second run with `KIMI_CODE_HOME` set to a new empty
+directory. Its ready line had the same shape and was not kept. That start filled the new
+directory with a device identifier, a region file, a project list, a session index, a query
+cache, a log and an empty telemetry directory.
+
+No model was called. The route is the account usage summary. Two GETs in the first run
+returned the same entries, with the five-hour entry at zero in both. In Kimi's own data
+directory the server appended to its log and touched a lock file. On one of the runs it also
+rewrote its credential file.
+
+Observed and not kept: a GET with a `Host` line that does not name the loopback origin
+returned HTTP 403. A GET with `?provider=managed%3Akimi-code` returned the same entries, and
+one with an unknown provider returned the signed-out shape. The server's own
+`GET /openapi.json` (OpenAPI 3.0.3, `Kimi Code Server API` 2.9.0) lists the route as "Get the
+managed account usage summary" with the entries `limit5h`, `limit7d`, `monthTotal` and
+`monthCode`, each a `usedRatio` with an optional `resetAt`, and allows no other entry.
+
+The source published for this release adds what the captures cannot show. `--json` takes the
+token from 32 random bytes, keeps it in memory and skips the instance registry. Kimi's display
+shows `limit5h`, `limit7d` and `monthTotal` as its five-hour, weekly and monthly limits, and
+subtracts `monthCode` from `monthTotal` to show the Kimi Code part of the monthly figure.
+Starting the server also initialises telemetry when it is enabled, starts a model catalogue
+refresh, syncs a workspace catalogue and settles interrupted worktree setups. `kimi acp` lists
+a `usage` command for the tokens of a session.
+[Command reference](https://github.com/MoonshotAI/kimi-code/blob/914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58/docs/en/reference/kimi-command.md)
+[Ready line](https://github.com/MoonshotAI/kimi-code/blob/914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58/apps/kimi-code/src/cli/sub/web/run.ts)
+[Usage entries](https://github.com/MoonshotAI/kimi-code/blob/914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58/packages/oauth/src/managed-usage.ts)
+[Usage display](https://github.com/MoonshotAI/kimi-code/blob/914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58/apps/kimi-code/src/utils/usage/usage-format.ts)
+[Server start](https://github.com/MoonshotAI/kimi-code/blob/914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58/packages/kap-server/src/start.ts)
+[ACP commands](https://github.com/MoonshotAI/kimi-code/blob/914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58/packages/acp-server/src/builtin-commands.ts)
 
 ## Captured fixtures (`captured, not edited`)
 

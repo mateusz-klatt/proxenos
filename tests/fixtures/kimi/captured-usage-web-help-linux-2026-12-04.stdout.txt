@@ -1,0 +1,35 @@
+Usage: kimi web [options] [command]
+
+Run the local Kimi server and open the web UI.
+
+Options:
+  --port <port>             Bind port (default 58627) (default: "58627")
+  --host [host]             Bind host. Omit to bind 127.0.0.1 (this machine only); pass --host to
+                            bind 0.0.0.0 (all interfaces), or --host <host> for a specific host. The
+                            bearer token is printed at startup.
+  --allowed-host <host...>  Extra Host header value to allow through the DNS-rebinding check. Repeat
+                            or comma-separate; a leading dot matches a domain suffix (e.g.
+                            .example.com).
+  --insecure-no-tls         Allow a non-loopback bind without a TLS-terminating reverse proxy.
+                            Defaults to true; only relevant for non-loopback binds. (default: true)
+  --allow-remote-shutdown   On a non-loopback bind, keep POST /api/v1/shutdown enabled (default:
+                            route is disabled → 404). (default: false)
+  --dangerous-bypass-auth   Disable bearer-token auth on every REST and WebSocket route, and
+                            advertise it via /api/v1/meta so the web UI connects without a token.
+                            Only use on a trusted network or behind your own authenticating proxy.
+                            (default: false)
+  --log-level <level>       Server log level: fatal|error|warn|info|debug|trace|silent. Omit to keep
+                            logs off.
+  --debug-endpoints         Mount /api/v1/debug/* routes for test introspection. OFF by default;
+                            production callers leave this unset. (default: false)
+  --web-title <title>       Set a custom browser tab title for this web UI instance (default:
+                            "<workspace dir> | Kimi Code").
+  --rc, --remote-control    Expose the web UI through Kimi Remote Control. (default: false)
+  --no-open                 Do not open the web UI in the default browser.
+  --json                    Start with an in-memory ephemeral bearer token (implies --no-open) and
+                            emit a single ready JSON line on stdout. (default: false)
+  -h, --help                Show help.
+
+Commands:
+  rotate-token              Generate a new persistent server token; the previous token stops working
+                            immediately.

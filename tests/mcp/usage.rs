@@ -16,6 +16,8 @@ mod copilot;
 mod grok;
 #[path = "usage_grok_report.rs"]
 mod grok_report;
+#[path = "usage_kimi.rs"]
+mod kimi;
 
 // Synthetic GitHub CLI account response with a plan and no quota snapshot.
 const COPILOT_PLAN: &str = "HTTP/2 200 OK\n\n{\"copilot_plan\":\"individual\"}";
@@ -46,6 +48,10 @@ fn measured_usage_fleet(clis: &[&str]) -> Fleet {
         (
             "agy",
             include_str!("../fixtures/antigravity/captured-version-macos-2026-11-30.stdout.txt"),
+        ),
+        (
+            "kimi",
+            include_str!("../fixtures/kimi/captured-usage-version-linux-2026-12-04.stdout.txt"),
         ),
     ] {
         if clis.contains(&cli) {
@@ -196,7 +202,7 @@ fn malformed_requests_do_not_launch_a_cli_and_missing_sources_stay_independent()
 #[test]
 fn all_providers_share_one_envelope_and_only_verified_commands_run() {
     let fleet = measured_usage_fleet(&["claude", "agy", "gh", "grok", "kimi"]);
-    for cli in ["claude", "agy", "gh"] {
+    for cli in ["claude", "agy", "gh", "kimi"] {
         fleet.script(cli, json!([{"code":1,"stderr":"private@example.invalid"}]));
     }
     fleet.script(
@@ -222,7 +228,7 @@ fn all_providers_share_one_envelope_and_only_verified_commands_run() {
             "codex":{"status":"unavailable","reason":"not_found"},
             "claude":{"status":"unavailable","reason":"unavailable","routable":false},
             "antigravity":{"status":"unavailable","reason":"unavailable","routable":false},
-            "kimi":{"status":"unavailable","reason":"no_headless_quota_command","routable":false},
+            "kimi":{"status":"unavailable","reason":"unavailable","routable":false},
             "grok":{
                 "status":"unavailable","reason":"method_not_found","routable":false,
                 "detail":"The installed Grok CLI does not expose ACP billing."
@@ -237,17 +243,20 @@ fn all_providers_share_one_envelope_and_only_verified_commands_run() {
         claude,
         agy_probe,
         agy,
+        kimi_probe,
+        kimi,
         grok_probe,
         grok,
         gh_probe,
         gh,
     ] = records.as_slice()
     else {
-        panic!("Expected four usage commands each preceded by a version probe: {records:?}");
+        panic!("Expected five usage commands each preceded by a version probe: {records:?}");
     };
     for (record, cli) in [
         (claude_probe, "claude"),
         (agy_probe, "agy"),
+        (kimi_probe, "kimi"),
         (grok_probe, "grok"),
         (gh_probe, "gh"),
     ] {
@@ -275,7 +284,9 @@ fn all_providers_share_one_envelope_and_only_verified_commands_run() {
         agy["args"],
         json!(["--output-format", "json", "--print", "/usage"])
     );
-    for cli in [claude_probe, claude, agy_probe, agy] {
+    assert_eq!(kimi["cli"], "kimi");
+    assert_eq!(kimi["args"], json!(["web", "--json", "--port", "0"]));
+    for cli in [claude_probe, claude, agy_probe, agy, kimi_probe, kimi] {
         let cwd = std::path::Path::new(cli["cwd"].as_str().unwrap());
         assert!(
             cwd.file_name()
@@ -290,6 +301,7 @@ fn all_providers_share_one_envelope_and_only_verified_commands_run() {
         );
     }
     assert_ne!(claude["cwd"], agy["cwd"]);
+    assert_ne!(agy["cwd"], kimi["cwd"]);
     assert_eq!(grok["cli"], "grok");
     assert_eq!(grok["args"], json!(["agent", "stdio"]));
     assert_eq!(gh["cli"], "gh");
@@ -509,16 +521,19 @@ fn usage_refuses_unified_grok_cli_and_unrecognised_gh_before_running_commands() 
 }
 
 #[test]
-fn an_unavailable_scratch_directory_prevents_the_local_slash_commands() {
-    let fleet = Fleet::new(&["claude", "agy"]);
+fn an_unavailable_scratch_directory_prevents_the_isolated_reads() {
+    let fleet = Fleet::new(&["claude", "agy", "kimi"]);
     let mut command = fleet.command("codex");
     for key in ["TEMP", "TMPDIR", "TMP"] {
         command.env(key, fleet.root.join("missing"));
     }
     let mut server = Server::start_command(command);
     server.initialize("2025-11-25");
-    let reports = usage(&mut server, json!({"providers":["claude","antigravity"]}));
-    for provider in ["claude", "antigravity"] {
+    let reports = usage(
+        &mut server,
+        json!({"providers":["claude","antigravity","kimi"]}),
+    );
+    for provider in ["claude", "antigravity", "kimi"] {
         assert_eq!(
             reports[provider],
             json!({"status":"unavailable","reason":"temp_dir_unavailable","routable":false})
@@ -1002,6 +1017,7 @@ fn a_closed_connection_stops_each_running_account_read() {
         ("copilot", "gh", "codex"),
         ("antigravity", "agy", "codex"),
         ("grok", "grok", "codex"),
+        ("kimi", "kimi", "codex"),
     ] {
         let fleet = measured_usage_fleet(&[cli]);
         let lock = fleet.root.join("holding");
@@ -1021,7 +1037,7 @@ fn a_closed_connection_stops_each_running_account_read() {
         );
         assert_eq!(report["providers"][next]["reason"], "cancelled", "{report}");
         assert!(server.finish().0.success());
-        if source == "antigravity" {
+        if matches!(source, "antigravity" | "kimi") {
             let records = fleet.records();
             let cwd = std::path::Path::new(records.last().unwrap()["cwd"].as_str().unwrap());
             assert_ne!(cwd, fleet.root);
@@ -1044,8 +1060,9 @@ fn a_timeout_releases_the_process_for_each_account_source() {
         (20, "codex", "codex"),
         (21, "copilot", "gh"),
         (22, "grok", "grok"),
+        (23, "kimi", "kimi"),
     ];
-    let fleet = Fleet::new(&sources.map(|(_, _, cli)| cli));
+    let fleet = measured_usage_fleet(&sources.map(|(_, _, cli)| cli));
     let mut server = fleet.server("claude");
     for (id, source, cli) in sources {
         let lock = fleet.root.join(format!("{source}.lock"));

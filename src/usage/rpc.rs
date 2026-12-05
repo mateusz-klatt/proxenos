@@ -1,4 +1,4 @@
-//! Bounded launch and interruption of a stdio account reader.
+//! Bounded launch and interruption of a long-running account reader.
 use std::future::Future;
 use std::process::Command;
 use std::time::Instant;
@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::mcp::Activity;
 use crate::platform;
+use crate::supervise::cleanup::{TemporaryFile, remove_files_blocking};
 use crate::supervise::{StartError, check_start, until_interrupted};
 
 pub(super) type Output = Take<BufReader<ChildStdout>>;
@@ -38,6 +39,8 @@ pub(super) async fn bounded<T>(
 
 pub(super) async fn spawn(
     command: Command,
+    input: platform::Input,
+    mut files: Vec<TemporaryFile>,
     deadline: Instant,
     cancel: &CancellationToken,
     activity: Activity,
@@ -47,15 +50,19 @@ pub(super) async fn spawn(
     let queued = cancel.child_token();
     let _abandoned = queued.clone().drop_guard();
     let launched = tokio::task::spawn_blocking(move || {
-        platform::spawn(
+        let child = platform::spawn(
             command,
-            platform::Input::Piped,
-            &mut Vec::new(),
+            input,
+            &mut files,
             None,
-            activity,
+            activity.clone(),
             &mut None,
             || check_start(&queued, deadline),
-        )
+        );
+        // A successful spawn hands its files to the reaper. Only a failed or skipped launch
+        // leaves them here, and this worker holds its shutdown handle while removing them.
+        remove_files_blocking(files);
+        child
     });
     bounded(deadline, cancel, async {
         launched

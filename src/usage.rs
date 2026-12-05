@@ -4,6 +4,7 @@ mod claude;
 mod codex;
 mod copilot;
 mod grok;
+mod kimi;
 mod rpc;
 
 use std::collections::BTreeMap;
@@ -110,7 +111,18 @@ impl Source {
                 .read(deadline, cancel, activity, copilot::report)
                 .await
             }
-            Self::Kimi => Err("no_headless_quota_command".into()),
+            Self::Kimi => {
+                let mut command = CommandRead::new(&providers::KIMI, &[]);
+                command.isolated_cwd = true;
+                command.minimum_version = Some(kimi::MINIMUM_VERSION);
+                let exe = command
+                    .measured_cli(deadline, cancel, activity.clone())
+                    .await?;
+                let scratch = scratch_directory(deadline, cancel, activity.clone()).await?;
+                let report = kimi::read(exe, &scratch, deadline, cancel, activity).await;
+                scratch.finish().await;
+                Ok(report?)
+            }
             Self::Grok => {
                 let (exe, version) = CommandRead::new(&providers::GROK, &[])
                     .checked_cli(deadline, cancel, activity.clone())
@@ -135,6 +147,7 @@ struct Request {
 /// Claude and Antigravity depend on the CLI handling `/usage` as a built-in command.
 /// The version check rejects known older releases. An older CLI that misreports its
 /// version or a changed CLI can still spend a turn before output validation runs.
+/// The Kimi read depends on the CLI's local server and makes one loopback request to it.
 pub fn tool() -> ToolSpec {
     let schema = json!({
         "type":"object",
@@ -148,7 +161,7 @@ pub fn tool() -> ToolSpec {
     });
     ToolSpec {
         name: "usage".into(),
-        description: "Read subscription windows or plan information. Reset times are Unix seconds. Claude and Antigravity depend on the CLI handling /usage locally. The Grok read may start configured MCP servers.".into(),
+        description: "Read subscription windows or plan information. Reset times are Unix seconds. Claude and Antigravity depend on the CLI handling /usage locally. The Grok read may start configured MCP servers. The Kimi read starts Kimi's local server for one loopback request and stops it.".into(),
         input_schema: schema.as_object().unwrap().clone(),
     }
 }
@@ -230,6 +243,9 @@ impl ReadError {
             (Source::Grok, Self::Reason(UNMEASURED_UNIFIED_USAGE)) => {
                 Some("Grok Unified subscription usage is unmeasured, see #104.")
             }
+            (Source::Kimi, Self::Reason(kimi::AUTHENTICATION)) => {
+                Some("Sign in to Kimi Code to read subscription usage.")
+            }
             _ => None,
         };
         if let Some(detail) = detail {
@@ -298,6 +314,22 @@ impl CommandRead {
         Ok((exe, version.matched_line))
     }
 
+    /// The identity check, then the release floor of the reads that have one.
+    async fn measured_cli(
+        self,
+        deadline: Instant,
+        cancel: &CancellationToken,
+        activity: Activity,
+    ) -> Result<Executable, ReadError> {
+        let (exe, version) = self.checked_cli(deadline, cancel, activity).await?;
+        if let Some(minimum) = self.minimum_version
+            && cli_version(&version).is_none_or(|version| version < minimum)
+        {
+            return Err("unmeasured_cli_version".into());
+        }
+        Ok(exe)
+    }
+
     async fn read(
         self,
         deadline: Instant,
@@ -305,12 +337,9 @@ impl CommandRead {
         activity: Activity,
         report: CommandReport,
     ) -> Result<Value, ReadError> {
-        let (exe, version) = self.checked_cli(deadline, cancel, activity.clone()).await?;
-        if let Some(minimum) = self.minimum_version
-            && cli_version(&version).is_none_or(|version| version < minimum)
-        {
-            return Err("unmeasured_cli_version".into());
-        }
+        let exe = self
+            .measured_cli(deadline, cancel, activity.clone())
+            .await?;
         let run = run_command(&exe, self, deadline, cancel, activity, REPORT_LIMIT).await?;
         let stdout = usage_stdout(run)?;
         Ok(report(&stdout)?)
@@ -322,6 +351,10 @@ fn cli_version(text: &str) -> Option<[u32; 3]> {
     let version = text
         .split_once(" (Claude Code)")
         .map_or(text, |(version, _)| version);
+    // SemVer build metadata does not order releases. A prerelease still fails to parse.
+    let version = version
+        .split_once('+')
+        .map_or(version, |(version, _)| version);
     let (major, remainder) = version.split_once('.')?;
     let (minor, patch) = remainder.split_once('.')?;
     Some([
@@ -339,6 +372,19 @@ async fn read_interruption(deadline: Instant, cancel: &CancellationToken) -> &'s
     }
 }
 
+/// An empty private directory for a read that must not run in the client's directory.
+async fn scratch_directory(
+    deadline: Instant,
+    cancel: &CancellationToken,
+    activity: Activity,
+) -> Result<DirectoryLease, &'static str> {
+    let setup = tokio::task::spawn_blocking(move || DirectoryLease::create_blocking(activity));
+    supervise::until_interrupted(setup, read_interruption(deadline, cancel))
+        .await?
+        .expect("usage scratch setup worker finished")
+        .map_err(|_| "temp_dir_unavailable")
+}
+
 async fn run_command(
     exe: &Executable,
     command: CommandRead,
@@ -350,15 +396,7 @@ async fn run_command(
     let mut args = exe.prefix.clone();
     args.extend(command.args.iter().map(|arg| (*arg).into()));
     let scratch = if command.isolated_cwd {
-        let setup_activity = activity.clone();
-        let setup =
-            tokio::task::spawn_blocking(move || DirectoryLease::create_blocking(setup_activity));
-        Some(
-            supervise::until_interrupted(setup, read_interruption(deadline, cancel))
-                .await?
-                .expect("usage scratch setup worker finished")
-                .map_err(|_| "temp_dir_unavailable")?,
-        )
+        Some(scratch_directory(deadline, cancel, activity.clone()).await?)
     } else {
         None
     };

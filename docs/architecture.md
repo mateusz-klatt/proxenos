@@ -1017,11 +1017,13 @@ independently. Window percentages are used
 percentages. Reset times are Unix seconds when known. `full: true` asks for per-model prices.
 The sources below supply none, so successful full reports include `model_prices: null`.
 Proxenos uses child pipes and leaves account authentication and network access to the CLIs.
+The Kimi read is the one exception to the pipes: it also sends one request over loopback to the
+server that Kimi starts. [ADR 007](adr/007-the-kimi-usage-read-makes-one-loopback-request.md)
 
 Each read has a ten-second deadline including CLI lookup and the D7 version probe, followed by
-D6 process cleanup. Command-backed reads probe on every request under that same deadline.
-Copilot's account reader checks `gh --version` for the `gh version ` prefix because its command
-runs through GitHub CLI. A read with no CLI command does not probe.
+D6 process cleanup. Every read is backed by a CLI command and probes on every request under
+that same deadline. Copilot's account reader checks `gh --version` for the `gh version ` prefix
+because its command runs through GitHub CLI.
 Failure to read one account leaves the other result available. If the OS stalls while creating a process, the
 account read can return while the launch worker still waits for a handle. D6 cleans up a handle
 that arrives while Proxenos is still running, subject to D6's Unix exception: if Proxenos exits
@@ -1034,7 +1036,8 @@ sending `/usage`, Proxenos requires a numeric release at or above 2.1.332 for Cl
 for Antigravity. An older release or a matching version line without a usable release number
 yields `unavailable` with reason `unmeasured_cli_version`. An older executable that misreports
 its version or a changed CLI can still spend a model turn before output validation runs, because
-the version check cannot establish how the CLI will handle `/usage`.
+the version check cannot establish how the CLI will handle `/usage`. The Kimi read has the same
+check with 2.9.0, the release it was measured on, and starts no server for an older one.
 
 - Codex CLI 0.172.0 accepts `account/rateLimits/read` over `app-server --listen stdio://`
   after initialization. Proxenos asks for windows without reset credit details. It prefers the
@@ -1105,16 +1108,39 @@ the version check cannot establish how the CLI will handle `/usage`.
   launching an account command. Unified subscription reads and their background service are
   tracked in [issue #104](https://github.com/mateusz-klatt/proxenos/issues/104).
   [Grok CLI reference](https://docs.x.ai/build/cli/reference)
-- Kimi Code 2.8.1 on macOS listed configured providers, model counts and a default model with
-  `kimi provider list`, which takes no prompt and exposes no quota. Help documents `-p`
-  as model prompt mode, and the CLI documents `/usage` in the interactive UI. The Windows
-  draft's account GET received HTTP 401. Proxenos returns `unavailable`
-  (`no_headless_quota_command`) without launching Kimi or reading credentials. Moonshot
-  API-key balance does not answer the Kimi Code subscription question.
+- Kimi Code 2.9.0 on Linux printed one ready line for `kimi web --json --port 0`, run from an
+  empty temporary directory with standard input closed. The line names a loopback origin with the
+  port the system assigned and a bearer token that Kimi mints in memory for that process. One
+  `GET /api/v1/oauth/usage` on that port with that token returned the account's five-hour entry
+  and two monthly entries, and the server closed the connection. Proxenos reads the line, sends
+  that one request to 127.0.0.1, and stops and reaps the process group through D6. It refuses a
+  line whose origin is not `http://127.0.0.1:<port>` or whose token could end a header line, and
+  it never logs, stores or returns the token. It reads no Kimi credential. Kimi authenticates and
+  makes the request to its own service. The entries `limit5h`, `limit7d` and `monthTotal` become
+  the `all` bucket's `five_hour`, `weekly` and `monthly` windows, and `monthCode` becomes the
+  `kimi_code` bucket's `monthly` window. The capture had no `limit7d`. That name comes from the
+  route's description in the server's own OpenAPI document. The source published for that release
+  subtracts `monthCode` from `monthTotal` for Kimi's own display of one monthly figure in two
+  parts, so the `kimi_code` window is a part of the `all` one and no second allowance. A ratio
+  outside zero to one or an unreadable reset time refuses the report. A month has no fixed length,
+  so its `duration_minutes` is null. Every other entry is ignored, and so is the booster wallet in
+  `extraUsage`, which was null in the capture. A signed-out profile answered with an error of
+  status 401 inside a successful response, which yields `unavailable` with reason `authentication`
+  and a fixed diagnostic. Any other error or HTTP status yields `unavailable`. The response has no
+  observation time, plan tier or model prices. Starting the server starts more of Kimi than the
+  read needs, and the port is open to local processes for the length of the read. ADR 007 lists
+  both. Kimi Code 2.8.1 on macOS listed configured providers, model counts and a default model
+  with `kimi provider list`, which takes no prompt and exposes no quota. Help documents `-p` as
+  model prompt mode, and the CLI documents `/usage` in the interactive UI. The Windows draft's
+  account GET with the saved token received HTTP 401. Moonshot API-key balance does not answer the
+  Kimi Code subscription question.
+  [Kimi command reference](https://github.com/MoonshotAI/kimi-code/blob/914549ff404ade6c8ff5d55ad23c8d9c4fbf3e58/docs/en/reference/kimi-command.md)
 
 Claude and Antigravity report `source: "cli_usage"`, `stale` when a known reset has elapsed,
 `freshness_unknown` when quota windows are present without a verified observation time, and
 `no_windows` when the CLI supplies none that can be read. Their reports are unroutable.
+Kimi reports `source: "kimi_server_usage"` with the same three statuses, and its reports are
+unroutable too.
 Copilot reports `source: "github_account_get"`. It marks a past reset or a snapshot older than
 60 seconds `stale`. The repeated Mac GET returned the same snapshot timestamp with a later
 HTTP date and no `Age` header. An `Age` header or a snapshot older than the HTTP date therefore
