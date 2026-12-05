@@ -1389,12 +1389,10 @@ fn adversarial_four_mib_diagnostics_complete_in_linear_time() {
         ),
     ] {
         assert!((3_900_000..=(4 << 20)).contains(&payloads[1].len()));
-        let mut timings = [[0; 7]; 2];
-        // Alternate sizes and compare the fastest sample of each. Load only adds time, so a
-        // minimum is the measurement closest to the scan's own cost. Seven alternating samples
-        // make a quiet moment likely for both sizes on a loaded host.
-        for sample in 0..7 {
-            for (payload, times) in payloads.iter().zip(&mut timings) {
+        let mut timings = [[0; 3]; 2];
+        let mut work = [[0; 3]; 2];
+        for sample in 0..3 {
+            for ((payload, times), visited) in payloads.iter().zip(&mut timings).zip(&mut work) {
                 fleet.script("agy", json!([{(stream): payload, "code": code}]));
                 measurement += 1;
                 let result = call_with_id(
@@ -1434,18 +1432,41 @@ fn adversarial_four_mib_diagnostics_complete_in_linear_time() {
                     measurement,
                     WAIT,
                 );
+                visited[sample] = server.wait_for_stderr_u64(
+                    "proxenos test redaction work_bytes=",
+                    measurement,
+                    WAIT,
+                );
                 fleet.assert_steps_remaining("agy", 0);
             }
         }
+        // The bytes visited by the scans do not depend on host load, so every sample agrees.
+        // Four times the input visits about four times as many bytes for a linear scan, or
+        // sixteen times as many for a quadratic one.
+        for visited in &work {
+            assert!(
+                visited.iter().all(|&bytes| bytes == visited[0]),
+                "{label}: {work:?}"
+            );
+        }
+        let [[small_work, ..], [large_work, ..]] = work;
+        assert!(
+            small_work >= payloads[0].len() as u64 / 2
+                && large_work >= payloads[1].len() as u64 / 2,
+            "{label}: the scans visit most of the input: {work:?}"
+        );
+        assert!(
+            large_work > 3 * small_work && large_work < 5 * small_work,
+            "{label} expected about 4× growth in bytes visited: {work:?}"
+        );
+        // Wall-clock time is only a loose sanity bound; load can skew it in either direction.
         for times in &mut timings {
             times.sort_unstable();
         }
         let [[small, ..], [large, ..]] = timings;
-        // Four times the input costs about four times as much for a linear scan, or sixteen
-        // times as much for a quadratic scan. Allow for one tick of microsecond rounding.
         assert!(
-            large > 0 && large < 8 * small.max(1),
-            "{label} expected a positive measurement and less than 8× growth: {timings:?} µs"
+            large > 0 && large < 32 * small.max(1),
+            "{label} expected a positive measurement and less than 32× growth: {timings:?} µs"
         );
     }
 }

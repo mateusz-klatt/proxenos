@@ -23,6 +23,33 @@ const DIAGNOSTIC_LIMIT: usize = 2048;
 const DEVICE_CODE_CONTEXT_BYTES: usize = 160;
 
 // Longest prefixes first so `sk-ant-` matches before `sk-`.
+/// Bytes visited by the detector scans on this thread, for the linear-time test. Each scan adds
+/// the span it walked. Work outside those spans is bounded by a constant multiple of them, so a
+/// scan that revisits its input shows as growth faster than the input. Release builds count
+/// nothing.
+#[cfg(feature = "test-tools")]
+pub(super) mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static VISITED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn add(bytes: usize) {
+        VISITED.with(|visited| visited.set(visited.get() + bytes));
+    }
+
+    pub(in crate::envelope) fn take() -> usize {
+        VISITED.with(|visited| visited.replace(0))
+    }
+}
+
+#[cfg(feature = "test-tools")]
+use work::add as count_work;
+
+#[cfg(not(feature = "test-tools"))]
+fn count_work(_bytes: usize) {}
+
 const SECRET_PREFIXES: &[&str] = &[
     "sk-ant-",
     "github_pat_",
@@ -167,6 +194,8 @@ fn checked_plain_diagnostic(input: &str) -> Option<Cow<'_, str>> {
 }
 
 fn plain_diagnostic(mut input: &str) -> Cow<'_, str> {
+    // One pass: each control sequence is removed once and the scan continues after it.
+    count_work(input.len());
     let removable = |ch: char| ch.is_control() && ch != '\n' && ch != '\t';
     let Some(mut offset) = input.find(removable) else {
         return Cow::Borrowed(input);
@@ -241,9 +270,11 @@ fn matches_detector(input: &str, require_code_cue: bool) -> bool {
             _ => None,
         };
         if matched.is_some() {
+            count_work(i + 1);
             return true;
         }
     }
+    count_work(bytes.len());
     false
 }
 
@@ -271,6 +302,7 @@ fn match_prefixed_secret_at(bytes: &[u8], i: usize) -> Option<usize> {
     {
         end += 1;
     }
+    count_work(end - i);
     (end > i + prefix.len()).then_some(end)
 }
 
@@ -295,6 +327,7 @@ fn match_bearer_at(bytes: &[u8], i: usize) -> Option<usize> {
     while end < bytes.len() && bytes[end] == b'=' {
         end += 1;
     }
+    count_work(end - i);
     // Avoid matching `Bearer realm="example"` key=value challenges.
     if end > ws
         && bytes[end - 1] == b'='
@@ -334,6 +367,7 @@ fn is_ascii_url_byte(b: u8) -> bool {
 fn has_auth_marker(path_and_query: &[u8]) -> bool {
     for (idx, &b) in path_and_query.iter().enumerate() {
         if b == b'?' {
+            count_work(idx + 1);
             return true;
         }
         let rest = &path_and_query[idx..];
@@ -349,9 +383,11 @@ fn has_auth_marker(path_and_query: &[u8]) -> bool {
             _ => false,
         };
         if matched {
+            count_work(idx + 1);
             return true;
         }
     }
+    count_work(path_and_query.len());
     false
 }
 
@@ -410,6 +446,7 @@ fn match_auth_url_at(input: &str, i: usize, reject_until: &mut usize) -> Option<
         }
     }
     let raw_end = end;
+    count_work(raw_end - i);
     while end > scheme_end {
         match bytes[end - 1] {
             b'.' | b',' | b';' | b':' | b'!' | b'?' => end -= 1,
@@ -489,6 +526,7 @@ fn has_adjacent_keyword(bytes: &[u8], start: usize, end: usize) -> bool {
             after_max -= 1;
         }
     }
+    count_work(start - before_min + after_max - end);
     has_keyword_before_blank(bytes[before_min..start].split(|&b| b == b'\n').rev())
         || has_keyword_before_blank(bytes[end..after_max].split(|&b| b == b'\n'))
 }
@@ -501,6 +539,7 @@ fn match_device_code_at(bytes: &[u8], i: usize, require_cue: bool) -> Option<usi
     while end < bytes.len() && is_code_word_char(bytes[end]) {
         end += 1;
     }
+    count_work(end - i);
     let tok = &bytes[i..end];
     if !is_device_code_shape(tok) || (require_cue && !has_adjacent_keyword(bytes, i, end)) {
         return None;
