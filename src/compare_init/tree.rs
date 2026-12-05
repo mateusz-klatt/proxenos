@@ -17,6 +17,13 @@ pub(super) struct TreeSample {
     pub(super) rss_bytes: u64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) private_exceeded_rss: bool,
+    /// Linked processes left out because they could not be opened to confirm they belong.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub(super) unreadable: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// Sums per-process memory samples while recording measured totals without clamping.
@@ -64,6 +71,11 @@ impl TreeAccumulator {
         Ok(())
     }
 
+    /// Records a linked process that was left out because it refused to be opened.
+    pub(super) fn skip_unreadable(&mut self) {
+        self.sample.unreadable += 1;
+    }
+
     /// Returns the accumulated totals and records whether the sum exceeded RSS.
     pub(super) fn finish(mut self) -> TreeSample {
         self.sample.private_exceeded_rss |=
@@ -93,6 +105,7 @@ pub(super) fn ranked_tree(
         private_bytes,
         rss_bytes,
         private_exceeded_rss: private_within_rss && private_bytes > rss_bytes,
+        unreadable: ranked(samples.iter().map(|sample| sample.unreadable), index),
     }
 }
 
@@ -180,6 +193,34 @@ mod tests {
     }
 
     #[test]
+    fn counts_unreadable_links_apart_from_the_measured_totals() {
+        let mut tree = TreeAccumulator::new(false);
+        tree.add(ProcessMemory {
+            private_bytes: 4 * 1024,
+            rss_bytes: 6 * 1024,
+        })
+        .unwrap();
+        tree.skip_unreadable();
+        tree.skip_unreadable();
+        let sample = tree.finish();
+        assert_eq!(sample.processes, 1);
+        assert_eq!(sample.private_bytes, 4 * 1024);
+        assert_eq!(sample.rss_bytes, 6 * 1024);
+        assert_eq!(sample.unreadable, 2);
+        assert_eq!(
+            serde_json::to_value(sample).unwrap(),
+            json!({"processes": 1, "private_bytes": 4 * 1024, "rss_bytes": 6 * 1024, "unreadable": 2})
+        );
+
+        let samples = [0, 3, 1].map(|unreadable| TreeSample {
+            unreadable,
+            ..sample
+        });
+        assert_eq!(ranked_tree(&samples, 1, false).unreadable, 1);
+        assert_eq!(ranked_tree(&samples, 2, false).unreadable, 3);
+    }
+
+    #[test]
     fn fails_on_counter_overflow_with_counter_specific_diagnostic() {
         let mut rss_overflow = TreeAccumulator::new(true);
         rss_overflow
@@ -224,18 +265,21 @@ mod tests {
                 private_bytes: 10,
                 rss_bytes: 20,
                 private_exceeded_rss: false,
+                unreadable: 0,
             },
             TreeSample {
                 processes: 2,
                 private_bytes: 30,
                 rss_bytes: 30,
                 private_exceeded_rss: false,
+                unreadable: 0,
             },
             TreeSample {
                 processes: 2,
                 private_bytes: 20,
                 rss_bytes: 40,
                 private_exceeded_rss: false,
+                unreadable: 0,
             },
         ];
         let median_ok = ranked_tree(&ok, 1, true);
@@ -250,18 +294,21 @@ mod tests {
                 private_bytes: 50,
                 rss_bytes: 40,
                 private_exceeded_rss: true,
+                unreadable: 0,
             },
             TreeSample {
                 processes: 1,
                 private_bytes: 60,
                 rss_bytes: 45,
                 private_exceeded_rss: true,
+                unreadable: 0,
             },
             TreeSample {
                 processes: 1,
                 private_bytes: 30,
                 rss_bytes: 70,
                 private_exceeded_rss: false,
+                unreadable: 0,
             },
         ];
         let median_linux = ranked_tree(&anomalous, 1, true);

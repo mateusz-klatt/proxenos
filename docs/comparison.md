@@ -145,9 +145,16 @@ Windows private bytes count private committed memory, so compare private-memory 
 All totals include the root server and the live descendants visible during the sample. Summed
 RSS or working set can count a shared page more than once. Sampling can miss transient or
 detached processes and does not measure a peak or system-wide memory cost. The sampler skips
-descendants observed to exit during sampling. An unreadable root or live descendant fails the
-sample. On Windows, comparing creation times requires opening the process. An access denial
-can refer to an elevated descendant, so it fails the sample. The harness sends no `tools/call`.
+descendants observed to exit during sampling. An unreadable root fails the sample. On Linux, an
+unreadable live descendant also fails it. On Windows, Toolhelp records no creation time and keeps
+a parent PID after that parent exits, so a link must be checked by opening the process and
+comparing creation times. A PID reused by the tree can therefore link in an unrelated protected
+process, such as a virtual machine's memory process, that refuses to open. A descendant that
+refuses with `ERROR_ACCESS_DENIED` cannot be told apart from such a process. It is left out of
+the totals, its own links are not followed, and the tree sample counts it in `unreadable`, a JSON
+field present only when the count is not zero. The totals then undercount any real descendant
+that refused, and ranked summaries rank `unreadable` like the other counters. Any other error
+opening a descendant still fails the sample. The harness sends no `tools/call`.
 A server can still launch its own startup checks, and tool counts depend on the installed CLIs
 and what the target chooses to expose. Cleanup of detached descendants depends on the target.
 
