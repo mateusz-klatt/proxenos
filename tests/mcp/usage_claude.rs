@@ -339,7 +339,7 @@ fn an_unusable_test_clock_falls_back_to_the_system_clock() {
     for clock in ["not a number", "9223372036854775807"] {
         assert_eq!(
             resets_at_clock(clock, &[&label]),
-            [minute.clone()],
+            std::slice::from_ref(&minute),
             "{clock}"
         );
     }
