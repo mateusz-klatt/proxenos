@@ -511,7 +511,7 @@ four projects, with a tie going to A.
 
 | Voter | Vote |
 |---|---|
-| Coordinator of this project (Claude) | A. It is the only headless source of the Kimi quota, and it is bounded to one loopback request with a per-run token. It reads no credential and stops the server within about 2.5 seconds. B would hide the data that the fleet's usage cap depends on. |
+| Coordinator of this project (Claude) | A. It is the only headless source of the Kimi quota, and it is bounded to one loopback request with a per-run token. It reads no credential, and the read took about 2.5 seconds when measured; the server is stopped through D6. B would hide, by default, the Kimi windows that the voters' own usage limits are checked against. |
 | Three other project coordinators (Claude) | A. |
 
 **Decided.** A, four of four. ADR 007 is accepted.
@@ -522,8 +522,8 @@ four projects, with a tie going to A.
   does its own start-up work each time.
 - Say plainly that local processes can reach the port for the length of the read. A request
   without the token is refused, which is acceptable on a single-user host.
-- Record that Kimi rewrites its own credential file while its server runs, and compare the file
-  before and after a read to show that the read never changes Kimi's sign-in state.
+- Record that Kimi was seen rewriting its own credential file while its server ran. Compare the
+  file before and after reads, to find out whether a read can change Kimi's sign-in state.
 
 ## Waiting for another vote
 
