@@ -10,7 +10,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::envelope::{Failure, FailureKind, FinalizedEnvelope};
+use crate::envelope::{Failure, FailureKind, FailureReason, FinalizedEnvelope};
 use crate::mcp::{Activity, ToolOutcome, ToolSpec};
 
 pub const MAX_CONCURRENT: usize = 3;
@@ -71,6 +71,7 @@ struct Tombstone {
     provider: &'static str,
     terminal_state: &'static str,
     failure_kind: Option<FailureKind>,
+    failure_reason: Option<FailureReason>,
     finished_at_ms: u64,
     thread_id: Option<Box<str>>,
     reason: EvictionReason,
@@ -544,6 +545,7 @@ impl State {
                     provider: evicted.provider,
                     terminal_state: evicted.result.state.as_str(),
                     failure_kind: evicted.result.failure_kind,
+                    failure_reason: evicted.result.failure_reason,
                     finished_at_ms: evicted.finished_at_ms,
                     thread_id: thread_id.map(Box::from),
                     reason,

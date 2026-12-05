@@ -798,6 +798,7 @@ fn expired_result_keeps_its_thread_id_and_counts_as_done() {
                     "provider": "antigravity",
                     "terminal_state": "finished",
                     "failure_kind": null,
+                    "failure_reason": null,
                     "finished_at_ms": TEST_EPOCH_MS + 123,
                     "thread_id": "session",
                     "reason": "age"
@@ -872,6 +873,7 @@ fn expired_failure_keeps_the_primary_kind_until_the_tombstone_ages_out() {
         json!({
             "handle": handle, "state": "expired", "tombstone": {
                 "provider": "antigravity", "terminal_state": "failed", "failure_kind": "quota",
+                "failure_reason": null,
                 "finished_at_ms": TEST_EPOCH_MS, "thread_id": null, "reason": "age"
             }
         })
@@ -890,6 +892,67 @@ fn expired_failure_keeps_the_primary_kind_until_the_tombstone_ages_out() {
             "schema_version": 1, "handle": handle, "state": "expired", "cancel_requested": false
         })
     );
+}
+
+#[test]
+fn expired_codex_failures_keep_a_reason_code_and_no_provider_text() {
+    let fleet = Fleet::new(&["codex"]);
+    let started = json!({"type":"thread.started","thread_id":CODEX_THREAD}).to_string();
+    let flagged =
+        "This request has been flagged for possible cybersecurity risk. Ref secret-token.";
+    let refused = json!({"type":"turn.failed","error":{"message":"This request has been flagged for possible cybersecurity risk."}});
+    let failed = json!({"type":"turn.failed","error":{"message":flagged}});
+    let error = json!({"type":"error","message":"This request has been flagged for possible cybersecurity risk."});
+    fleet.script(
+        "codex",
+        json!([
+            {"stdout":format!("{started}\n{refused}"),"code":1},
+            {"stdout":format!("{started}\n{failed}"),"code":1},
+            {"stdout":format!("{started}\n{error}"),"code":1},
+            {"stdout":started,"stderr":"You've hit your usage limit.","code":1}
+        ]),
+    );
+    let mut server = retention_server(&fleet, false);
+    let mut handles = Vec::new();
+    for index in 0..4 {
+        let (body, is_error) = raw_call(
+            &mut server,
+            2 * index + 1,
+            "codex",
+            json!({"prompt": "background work", "wait": false}),
+        );
+        assert!(!is_error, "{body}");
+        let handle = body["handle"].as_str().unwrap().to_owned();
+        await_background(&mut server, 2 * index + 2, &[&handle]);
+        handles.push(handle);
+    }
+    advance_retention(&mut server, 10, BODY_TTL_MS, BODY_TTL_MS);
+    let requested: Vec<&str> = handles.iter().map(String::as_str).collect();
+    let expired = await_background(&mut server, 11, &requested);
+    let tombstones: Vec<_> = expired["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            let tombstone = &item["tombstone"];
+            (
+                tombstone["failure_kind"].as_str().unwrap(),
+                tombstone["failure_reason"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tombstones,
+        [
+            ("refusal", "cyber_policy"),
+            ("unknown", "turn_failed"),
+            ("unknown", "error_without_turn_end"),
+            ("quota", "stderr"),
+        ],
+        "{expired}"
+    );
+    assert!(!expired.to_string().contains("flagged"), "{expired}");
+    assert!(!expired.to_string().contains("secret-token"), "{expired}");
 }
 
 #[test]
@@ -1118,6 +1181,7 @@ fn a_background_panic_carrying_sign_in_material_is_withheld() {
         json!({
             "handle": handle, "state": "expired", "tombstone": {
                 "provider": "test", "terminal_state": "failed", "failure_kind": "unknown",
+                "failure_reason": null,
                 "finished_at_ms": TEST_EPOCH_MS, "thread_id": null, "reason": "age"
             }
         })

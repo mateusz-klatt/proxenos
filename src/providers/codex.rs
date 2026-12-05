@@ -9,7 +9,7 @@ use super::{
     CommandLine, CompletionEvidence, Failure, Provider, Report, Stdout, Turn, is_canonical_uuid,
     jsonl_events,
 };
-use crate::envelope::FailureKind;
+use crate::envelope::{FailureKind, FailureReason};
 use crate::supervise::Finished;
 
 pub(crate) const SPEC: Provider = Provider {
@@ -177,6 +177,44 @@ fn is_valid_reset_timestamp(value: &str) -> bool {
     }
 }
 
+/// A refusal read from text needs one of the whole messages found in the Codex CLI 0.174.0
+/// binary, so a phrase quoted inside some other error body never counts.
+///
+/// Limit: the 0.174.0 JSONL stream drops the structured cause of a failed turn and keeps only
+/// its text. A policy refusal worded differently from these messages therefore reports
+/// `unknown` with reason `turn_failed`. It is missed, never reported as a false refusal.
+fn policy_flag(lower: &str) -> Option<FailureReason> {
+    let text = lower.trim().trim_end_matches('.');
+    let incomplete = [
+        "stream disconnected before completion: ",
+        "stream error: ",
+        "",
+    ]
+    .iter()
+    .filter_map(|prefix| text.strip_prefix(prefix))
+    .any(|rest| rest == "incomplete response returned, reason: content_filter");
+    match text {
+        "this request has been flagged for possible cybersecurity risk" => {
+            Some(FailureReason::CyberPolicy)
+        }
+        "this request has been flagged for possible biological risk"
+        | "this content was flagged for possible biological risk" => Some(FailureReason::BioPolicy),
+        _ => incomplete.then_some(FailureReason::ContentFilter),
+    }
+}
+
+/// Codex's generic note that a turn produced no answer, which names no cause of its own.
+fn is_missing_answer(message: &str) -> bool {
+    matches!(
+        message
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+            .as_str(),
+        "turn ended without a final message" | "codex completed the turn without a final message"
+    )
+}
+
 // The backend sometimes serializes its error object into the event's message.
 // Only CLI diagnostic channels reach this classifier, never agent text or tool results.
 fn diagnostic(raw: &str) -> Failure {
@@ -185,18 +223,25 @@ fn diagnostic(raw: &str) -> Failure {
     let message = error["message"].as_str().unwrap_or(raw);
     let lower = message.to_ascii_lowercase();
     let code = error["code"].as_str().or_else(|| error["type"].as_str());
-    let kind = match code {
-        Some("insufficient_quota" | "usage_limit_reached") => FailureKind::Quota,
-        Some("invalid_api_key" | "authentication_error") => FailureKind::Authentication,
-        Some("content_filter" | "content_policy_violation") => FailureKind::Refusal,
-        _ if backend["status"] == 401 || lower.contains("401 unauthorized") => {
-            FailureKind::Authentication
+    let (kind, reason) = match code {
+        Some("insufficient_quota" | "usage_limit_reached") => (FailureKind::Quota, None),
+        Some("invalid_api_key" | "authentication_error") => (FailureKind::Authentication, None),
+        Some("content_filter" | "content_policy_violation") => {
+            (FailureKind::Refusal, Some(FailureReason::ContentFilter))
         }
-        _ if lower.contains("you've hit your usage limit") => FailureKind::Quota,
-        _ if lower.contains("flagged for possible cybersecurity risk") => FailureKind::Refusal,
-        _ => FailureKind::Unknown,
+        Some("cyber_policy") => (FailureKind::Refusal, Some(FailureReason::CyberPolicy)),
+        Some("bio_policy") => (FailureKind::Refusal, Some(FailureReason::BioPolicy)),
+        _ if backend["status"] == 401 || lower.contains("401 unauthorized") => {
+            (FailureKind::Authentication, None)
+        }
+        _ if lower.contains("you've hit your usage limit") => (FailureKind::Quota, None),
+        _ => match policy_flag(&lower) {
+            Some(reason) => (FailureKind::Refusal, Some(reason)),
+            None => (FailureKind::Unknown, None),
+        },
     };
     let mut failure = Failure::new(kind, message);
+    failure.reason = reason;
     if kind == FailureKind::Quota {
         // Drop invalid `error.resets_at` strings unconditionally rather than keeping them as
         // text-derived resets, so a bare token there cannot survive even in an untainted report.
@@ -264,9 +309,12 @@ fn parse(
                     .as_str()
                     .and_then(nonempty)
                     .map(diagnostic);
-                let failure = match (terminal, last_error.take()) {
+                // A specific cause in the event ending the turn wins over an earlier `error`
+                // event, which explains the turn only when the end names no cause of its own.
+                let mut failure = match (terminal, last_error.take()) {
                     (Some(summary), Some(detail))
                         if summary.kind == FailureKind::Unknown
+                            && is_missing_answer(&summary.message)
                             && detail.kind != FailureKind::Unknown =>
                     {
                         detail
@@ -275,19 +323,11 @@ fn parse(
                         Failure::new(FailureKind::Unknown, "Codex reported an unsuccessful turn.")
                     }),
                 };
+                failure.reason.get_or_insert(FailureReason::TurnFailed);
                 // An unsuccessful turn can mention a missing answer while reporting another
                 // cause. Only an explicit missing-answer diagnostic permits a follow-up.
-                report.retry_missing_final = failure.kind == FailureKind::Unknown
-                    && matches!(
-                        failure
-                            .message
-                            .trim()
-                            .trim_end_matches('.')
-                            .to_ascii_lowercase()
-                            .as_str(),
-                        "turn ended without a final message"
-                            | "codex completed the turn without a final message"
-                    );
+                report.retry_missing_final =
+                    failure.kind == FailureKind::Unknown && is_missing_answer(&failure.message);
                 report.failure = Some(failure);
             }
             _ => {}
@@ -313,11 +353,27 @@ fn parse(
             }
         }
     } else if report.failure.is_none() {
+        // Without `turn.failed` the CLI never said why the turn ended, so a refusal stays an
+        // explicit verdict: an earlier `error` event keeps its text as an unknown failure, and
+        // stderr can still name a quota or sign-in problem but never a refusal.
         let stderr = String::from_utf8_lossy(run.stderr.head());
-        report.failure = last_error.or_else(|| {
-            let parsed = diagnostic(&stderr);
-            (parsed.kind != FailureKind::Unknown).then_some(parsed)
-        });
+        report.failure = last_error
+            .map(|mut failure| {
+                if failure.kind == FailureKind::Refusal {
+                    failure.kind = FailureKind::Unknown;
+                }
+                failure.reason = Some(FailureReason::ErrorWithoutTurnEnd);
+                failure
+            })
+            .or_else(|| {
+                let mut parsed = diagnostic(&stderr);
+                parsed.reason = Some(FailureReason::Stderr);
+                matches!(
+                    parsed.kind,
+                    FailureKind::Quota | FailureKind::Authentication
+                )
+                .then_some(parsed)
+            });
     }
     report
 }
