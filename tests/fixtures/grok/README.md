@@ -7,7 +7,7 @@ Behavioural tests use the compiled Proxenos stub to replay captured streams and 
 `captured-usage-version-macos-2026-11-30.stdout.txt` preserves stdout from
 `grok --version` on macOS x86_64 (`grok 2.0.5 ... [unified]`). The doctor and
 discovery tests check the earlier `grok 1.0.92 (b06756fd6256)` format and refuse the
-unmeasured `grok 2.0.5 ... [unified]` line. The exact measured 2.0.7 and 2.0.9
+unmeasured `grok 2.0.5 ... [unified]` line. The exact measured 2.0.7, 2.0.9 and 2.0.13
 builds below are accepted for delegation. A different 2.0.7 build ID remains unmeasured.
 [Issue #100](https://github.com/mateusz-klatt/proxenos/issues/100)
 
@@ -64,6 +64,51 @@ unchanged. The stub substitutes the start UUID in memory and replays the reply a
 | `existing-id.stderr.txt` | `91d4bbb6abe37e0ebb3d0a8efa03ecf212b506e22f4ea77ff4b1ce5031f6f50a` |
 | `unknown-session.stdout.json` | `1608a604aad132fc2e6530f9b5e2607fa6a26ad0fa32c3fdb30a2eb5e350cf16` |
 | `unknown-session.stderr.txt` | `353a0fbed0ffe8c55dfaae07328f4120ca23f7acfb5ee2a336967173a9b999bd` |
+
+## Local model start and resume on Unified 2.0.13
+
+On 2026-12-05, Grok Build Unified `2.0.13 (c886b8920efa, public 1.0.104)` ran as a native
+x86_64 ELF on WSL with the same harness, flags and isolation as 2.0.9: a fresh signed-out
+profile and a local deterministic Chat Completions endpoint in a network namespace with only
+loopback. Both turns returned the selected UUID, `end_turn`, one turn, and 10 input and 2
+output tokens, and the reply request carried the previous prompt and answer. Duplicate and
+unknown UUIDs returned structured errors at exit 1 and made no completion requests. The
+JSON keys of every stream and both error texts, apart from UUIDs, match 2.0.9.
+
+The version, start and reply stderr streams were empty. The nonempty streams below are
+unchanged. The stub substitutes the start UUID in memory and replays the reply and errors.
+The hosted turns and the usage read below were measured separately on a signed-in profile.
+
+| Filename after `captured-unified-2.0.13-` | SHA-256 |
+| --- | --- |
+| `version.stdout.txt` | `eca09f7b31099b666fb6aee5ee5e4e20a3e45d9a7b1584a503799bc1549f9aa3` |
+| `start.stdout.json` | `e796c45339e7504c737b7180c4a4cbdfa228dba5e248a7c8e1092f0908d57288` |
+| `reply.stdout.json` | `82a08c80c4e250ea6cc456c10f32e7c04ce982e05d79c274766b2deed78e1ddc` |
+| `existing-id.stdout.json` | `9b2f565d557ec088848f0c54a06e32cd6bce42b43e16cef7832eff2b13e5f5ff` |
+| `existing-id.stderr.txt` | `265d45491040fe337929fc279f38aa33f09975b779c3cf30b7d0507a033efd6f` |
+| `unknown-session.stdout.json` | `f33981ee61921f0ce0bf05ec75996c322e213c144bab868c82834b477a691a30` |
+| `unknown-session.stderr.txt` | `d4c6661009aa51cf7483ab247a3caada70c9088d90b9095687a3d08851421fdd` |
+
+## Hosted turns and usage on Unified 2.0.13
+
+Later on 2026-12-05, on the owner's signed-in profile on WSL, 2.0.13 ran one cheap hosted
+start and reply with the same flags and `--model grok-4.7-low-fast`, from an empty working
+directory with standard input closed. `grok-4.7-build-fast` is not offered to this account
+any more: the CLI refused it before the turn with the list of available models. Both turns
+exited 0 with the selected UUID, `end_turn`, one turn, the answer `OK` and usage for the
+single model `grok-4.7`. Hosted output adds a `thought` field, which Proxenos ignores. In the
+two turn captures the working directory path was replaced with `<workspace>`, and nothing
+else changed. Both stderr streams were empty.
+
+`grok usage --json` on the same profile exited 0 with an empty stderr. Its stdout is kept
+unchanged. Proxenos 1.0.x still reports Unified usage as unmeasured; reading this shape is
+tracked in [#104](https://github.com/mateusz-klatt/proxenos/issues/104).
+
+| Fixture | SHA-256 |
+| --- | --- |
+| `captured-unified-2.0.13-hosted-start.stdout.json` | `ab26e7f7e20e6bdbddde764357f66485295d451320caf8baac3b7691c3c3727e` |
+| `captured-unified-2.0.13-hosted-reply.stdout.json` | `5cc15b012ef5f3881520bc8a349b1170ad709ee1579cb6b28870ee72ad84c115` |
+| `captured-unified-2.0.13-usage.stdout.json` | `e896640cb3d585c6b934afa13c913835763e69451719eb9bbe31867dc62c117e` |
 
 ## Subscription usage on macOS
 

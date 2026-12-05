@@ -443,6 +443,7 @@ fn usage_gates_measured_unified_grok_before_running_account_commands() {
     for version in [
         super::grok::UNIFIED_VERSION,
         super::grok::UNIFIED_209_VERSION,
+        super::grok::UNIFIED_2013_VERSION,
     ] {
         let fleet = Fleet::new(&["grok"]);
         stub_version(&fleet, "grok", version);

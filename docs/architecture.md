@@ -718,6 +718,13 @@ prompt to the endpoint. Both UUID error cases still returned structured errors a
 Proxenos applies the same command and result checks to this exact build.
 [Unified 2.0.9 captures](../tests/fixtures/grok/README.md#local-model-start-and-resume-on-unified-209)
 
+On 2026-12-05, Unified 2.0.13 build `c886b8920efa` completed the same start, reply and UUID
+error cases against a local endpoint on WSL x86_64, with the same JSON keys and error texts as
+2.0.9. Proxenos applies the same checks to this exact build. A signed-in hosted start and
+reply on `grok-4.7-low-fast` also completed with the same result fields plus a `thought`
+field that Proxenos ignores. Reading its `grok usage --json` output is tracked in #104.
+[Unified 2.0.13 captures](../tests/fixtures/grok/README.md#local-model-start-and-resume-on-unified-2013)
+
 Windows launcher resolution still follows D7. The Unified wrapper behavior on Windows remains
 unmeasured.
 
@@ -923,7 +930,7 @@ ignored for identity. The six provider recognisers match case-sensitive shapes a
 | Kimi | Three dot-separated decimal components (captured `2.8.1`) with optional prerelease and build suffixes (unmeasured) |
 | Claude Code | Three dot-separated decimal components with ` (Claude Code)` suffix (captured `2.1.333 (Claude Code)`; prerelease/build suffixes unmeasured) |
 | GitHub Copilot CLI | `GitHub Copilot CLI ` followed by a digit (captured `GitHub Copilot CLI 1.0.117.`) |
-| Grok | `grok ` followed by a digit without `[unified]` (such as `1.0.92`), or the measured `grok 2.0.7 (11c359439e88, public 1.0.98) [unified]` and `grok 2.0.9 (a43f92cc35ed, public 1.0.100) [unified]` lines |
+| Grok | `grok ` followed by a digit without `[unified]` (such as `1.0.92`), or the measured `grok 2.0.7 (11c359439e88, public 1.0.98) [unified]`, `grok 2.0.9 (a43f92cc35ed, public 1.0.100) [unified]` and `grok 2.0.13 (c886b8920efa, public 1.0.104) [unified]` lines |
 
 A match for another provider's distinctive signature takes priority over an ambiguous bare
 version. Grok version lines with a standalone `[unified]` token require one of the exact measured lines above.

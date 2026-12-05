@@ -40,6 +40,7 @@ pub(crate) enum VersionMismatch {
 pub(crate) const GROK_UNIFIED_VERSIONS: &[&str] = &[
     "grok 2.0.7 (11c359439e88, public 1.0.98) [unified]",
     "grok 2.0.9 (a43f92cc35ed, public 1.0.100) [unified]",
+    "grok 2.0.13 (c886b8920efa, public 1.0.104) [unified]",
 ];
 
 fn is_unified_grok(line: &str) -> bool {
