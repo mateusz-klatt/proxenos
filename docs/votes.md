@@ -497,6 +497,33 @@ The rest of the roster, the await limit and the other provisional choices above 
 **Recorded as** the revisions of D2, D5, D8, D9, D17 and D19, and of sections 3, 4 and 5. The
 revision of D8 is ADR 002.
 
+## Vote 7: the Kimi usage read (2026-12-05)
+
+**Question.** Whether to keep [ADR 007](adr/007-the-kimi-usage-read-makes-one-loopback-request.md)
+as shipped in 1.1.0, with these options:
+
+- (A) accept it as shipped;
+- (B) accept it behind an opt-in setting, off by default;
+- (C) reject it and return to `no_headless_quota_command`.
+
+The owner preferred A and left the decision to a simple majority of the coordinating agents of
+four projects, with a tie going to A.
+
+| Voter | Vote |
+|---|---|
+| Coordinator of this project (Claude) | A. It is the only headless source of the Kimi quota, and it is bounded to one loopback request with a per-run token. It reads no credential and stops the server within about 2.5 seconds. B would hide the data that the fleet's usage cap depends on. |
+| Two other project coordinators (Claude) | A. |
+| One project coordinator | Had not voted when the majority was reached. |
+
+**Decided.** A, three of four. ADR 007 is accepted.
+
+**Raised by voters and not blocking** ([#186](https://github.com/mateusz-klatt/proxenos/issues/186), [#187](https://github.com/mateusz-klatt/proxenos/issues/187)).
+
+- Cache or rate-limit the Kimi read rather than starting the server on every `usage` call. Kimi
+  does its own start-up work each time.
+- Say plainly that local processes can reach the port for the length of the read. A request
+  without the token is refused, which is acceptable on a single-user host.
+
 ## Waiting for another vote
 
 Of the families that can be reached, none is waiting.
