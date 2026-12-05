@@ -78,7 +78,7 @@ pub(super) fn report(bytes: &[u8]) -> Result<Value, &'static str> {
         return Err("unexpected_turn");
     }
 
-    let now = DateTime::<Utc>::from(SystemTime::now());
+    let now = now();
     let mut windows = Vec::new();
     let mut expired = false;
     let mut lines = response.result.lines();
@@ -137,6 +137,54 @@ pub(super) fn report(bytes: &[u8]) -> Result<Value, &'static str> {
     }))
 }
 
+fn now() -> DateTime<Utc> {
+    // Tests pin the clock so a capture's reset stays inside its window in any year.
+    #[cfg(feature = "test-tools")]
+    if let Some(now) = std::env::var("PROXENOS_TEST_NOW_UNIX")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+    {
+        return now;
+    }
+    DateTime::<Utc>::from(SystemTime::now())
+}
+
+/// `Dec 4` or `Dec 11`: a capitalised three-letter month, one space and a day without a
+/// leading zero.
+fn is_month_day(day: &str) -> bool {
+    let Some((month, number)) = day.split_once(' ') else {
+        return false;
+    };
+    let mut letters = month.chars();
+    month.len() == 3
+        && letters.next().is_some_and(|c| c.is_ascii_uppercase())
+        && letters.all(|c| c.is_ascii_lowercase())
+        && is_unpadded(number, 31)
+}
+
+/// `7am`, `12pm` or `6:59am`: an hour from 1 to 12 without a leading zero, optionally two
+/// minute digits, then `am` or `pm`.
+fn is_clock(time: &str) -> bool {
+    let Some(clock) = time.strip_suffix("am").or_else(|| time.strip_suffix("pm")) else {
+        return false;
+    };
+    let (hour, minute) = clock.split_once(':').unwrap_or((clock, "00"));
+    is_unpadded(hour, 12)
+        && minute.len() == 2
+        && minute.bytes().all(|b| b.is_ascii_digit())
+        && minute < "60"
+}
+
+fn is_unpadded(number: &str, max: u32) -> bool {
+    !number.starts_with('0')
+        && (1..=2).contains(&number.len())
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && number
+            .parse::<u32>()
+            .is_ok_and(|value| (1..=max).contains(&value))
+}
+
 fn reset_at(label: &str, now: DateTime<Utc>, duration_seconds: u64) -> Option<i64> {
     let label = label.strip_suffix(" (UTC)")?;
     // The CLI formats the reset for en-US whatever the user's locale is. The macOS capture
@@ -149,9 +197,17 @@ fn reset_at(label: &str, now: DateTime<Utc>, duration_seconds: u64) -> Option<i6
     // Without a year in the label, infer it only within one window of now, including across
     // New Year. A named year is the only candidate and passes the same bound.
     let (day, years) = match date.split_once(", ") {
-        Some((day, year)) => (day, [year.parse::<i32>().ok()?; 3]),
+        Some((day, year)) if year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()) => {
+            (day, [year.parse::<i32>().ok()?; 3])
+        }
+        Some(_) => return None,
         None => (date, [-1, 0, 1].map(|offset| now.year() + offset)),
     };
+    // Chrono accepts more than the CLI prints, such as a missing space or a one-digit minute,
+    // so the label must have the printed shape before it is parsed.
+    if !is_month_day(day) || !is_clock(time) {
+        return None;
+    }
     // The minute is the smallest unit the CLI displays.
     let clock = if time.contains(':') {
         time.to_owned()

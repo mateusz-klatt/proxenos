@@ -4,13 +4,17 @@ use std::time::SystemTime;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 
+#[cfg(feature = "test-tools")]
+use crate::common::Server;
 use crate::provider_support::Fleet;
 
 use super::{measured_usage_fleet, stub_version, usage};
 
 const MACOS_UTC: &str = include_str!("../fixtures/claude/usage-macos-utc.stdout.json");
 const MACOS_LOCAL: &str = include_str!("../fixtures/claude/usage-macos.stdout.json");
+#[cfg(feature = "test-tools")]
 const LINUX_UTC: &str = include_str!("../fixtures/claude/usage-linux-utc-2026-12-04.stdout.json");
+#[cfg(feature = "test-tools")]
 const LINUX_VERSION: &str =
     include_str!("../fixtures/claude/captured-usage-version-linux-2026-12-04.stdout.txt");
 const WINDOWS_LOCAL_ONLY: &str =
@@ -135,43 +139,49 @@ fn claude_usage_preserves_bounded_resets_and_flags_expired_or_unknown_windows() 
     assert!(!unknown.to_string().contains("private"));
 }
 
+#[cfg(feature = "test-tools")]
 #[test]
 fn claude_usage_reads_the_linux_capture_that_joins_the_date_with_a_comma() {
-    let fleet = Fleet::new(&["claude"]);
-    stub_version(&fleet, "claude", LINUX_VERSION);
-    fleet.script("claude", json!([{"stdout": LINUX_UTC}]));
-    let mut server = fleet.server("codex");
-    let report = usage(&mut server, json!({"providers":["claude"]}));
-    // Both captured lines end "resets Dec 11, 7am (UTC)". The label has no year, so the reader
-    // reports that instant only while it lies within one weekly window of the clock.
+    // Both captured lines end "resets Dec 11, 7am (UTC)" without a year. The server's clock is
+    // pinned so the capture is judged against the week it was taken in, in any year.
     let reset = DateTime::parse_from_rfc3339("2026-12-11T07:00:00Z")
         .unwrap()
         .timestamp();
-    let now = DateTime::<Utc>::from(SystemTime::now()).timestamp();
-    let known = reset.abs_diff(now) <= 7 * 24 * 60 * 60;
-    let expected = if known { json!(reset) } else { Value::Null };
-    let status = if known && reset <= now {
-        "stale"
-    } else {
-        "freshness_unknown"
-    };
-    assert_eq!(
-        report["claude"],
-        json!({
-            "status":status,
-            "source":"cli_usage",
-            "routable":false,
-            "windows":[
-                {"bucket":"all","period":"weekly","duration_minutes":10_080,
-                 "used_percent":2,"resets_at_unix_seconds":expected},
-                {"bucket":"fable","period":"weekly","duration_minutes":10_080,
-                 "used_percent":3,"resets_at_unix_seconds":expected}
-            ]
-        })
-    );
-    let records = fleet.records();
-    assert_eq!(records.len(), 2);
-    assert_eq!(records[1]["env"]["TZ"], "UTC");
+    for (clock, expected, status) in [
+        ("2026-12-10T07:00:00Z", json!(reset), "freshness_unknown"),
+        ("2026-12-11T08:00:00Z", json!(reset), "stale"),
+        // A week and a day later the label could name the next year's Dec 11 as well, and
+        // neither candidate lies within one window, so the reset stays unknown.
+        ("2026-12-19T08:00:00Z", Value::Null, "freshness_unknown"),
+    ] {
+        let fleet = Fleet::new(&["claude"]);
+        stub_version(&fleet, "claude", LINUX_VERSION);
+        fleet.script("claude", json!([{"stdout": LINUX_UTC}]));
+        let now = DateTime::parse_from_rfc3339(clock).unwrap().timestamp();
+        let mut command = fleet.command("codex");
+        command.env("PROXENOS_TEST_NOW_UNIX", now.to_string());
+        let mut server = Server::start_command(command);
+        server.initialize("2025-11-25");
+        let report = usage(&mut server, json!({"providers":["claude"]}));
+        assert_eq!(
+            report["claude"],
+            json!({
+                "status":status,
+                "source":"cli_usage",
+                "routable":false,
+                "windows":[
+                    {"bucket":"all","period":"weekly","duration_minutes":10_080,
+                     "used_percent":2,"resets_at_unix_seconds":expected},
+                    {"bucket":"fable","period":"weekly","duration_minutes":10_080,
+                     "used_percent":3,"resets_at_unix_seconds":expected}
+                ]
+            }),
+            "{clock}"
+        );
+        let records = fleet.records();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1]["env"]["TZ"], "UTC");
+    }
 }
 
 #[test]
@@ -212,6 +222,24 @@ fn claude_usage_reads_each_reset_label_shape_and_reports_the_rest_as_unknown() {
         (next.format("%b %-d, %-I").to_string(), None),
         (next.format("%b %-d, pm").to_string(), None),
         (next.format("%b %-d, \u{e9}m").to_string(), None),
+        // Chrono would accept some of these, but the CLI never prints them.
+        ("Dec11, 7:05am".to_owned(), None),
+        ("Dec 04, 7:05am".to_owned(), None),
+        ("Dec 4, 07:05am".to_owned(), None),
+        ("Dec 4, 0:05am".to_owned(), None),
+        ("Dec 4, 13:05pm".to_owned(), None),
+        ("Dec 4, 7:05".to_owned(), None),
+        ("Dec 4, 7:5am".to_owned(), None),
+        ("Dec 4, 7:60am".to_owned(), None),
+        ("Dec 4, 7:x5am".to_owned(), None),
+        ("Dec 4, 7:am".to_owned(), None),
+        ("dec 4, 7:05am".to_owned(), None),
+        ("DEC 4, 7:05am".to_owned(), None),
+        ("December 4, 7:05am".to_owned(), None),
+        ("Dec 32, 7:05am".to_owned(), None),
+        ("Dec 100, 7:05am".to_owned(), None),
+        ("Dec 4, 26, 7:05am".to_owned(), None),
+        ("Dec 4, 20x6, 7:05am".to_owned(), None),
     ];
     let steps: Vec<Value> = shapes
         .iter()
