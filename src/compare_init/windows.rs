@@ -5,7 +5,8 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, HandleOrInvalid, HandleOrNull, OwnedHandle};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -67,10 +68,20 @@ struct ProcessSample {
     rss_bytes: u64,
 }
 
+/// What reading one linked process found.
+enum Visit {
+    /// A live process in the tree, with its counters.
+    Live(ProcessSample),
+    /// Exited, or older than its supposed parent: not part of the tree.
+    Gone,
+    /// Refused to be opened, so it could not be dated to confirm it belongs.
+    Unreadable,
+}
+
 fn sum_tree(
     root: u32,
     entries: Vec<(u32, u32)>,
-    read: fn(u32, u64, bool) -> io::Result<Option<ProcessSample>>,
+    read: fn(u32, u64, bool) -> io::Result<Visit>,
 ) -> io::Result<TreeSample> {
     let mut children = HashMap::<_, Vec<_>>::new();
     let mut root_present = false;
@@ -93,14 +104,19 @@ fn sum_tree(
     while let Some((pid, parent_created)) = pending.pop() {
         let process = read(pid, parent_created, pid == root)
             .map_err(|error| io::Error::new(error.kind(), format!("PID {pid}: {error}")))?;
-        if let Some(process) = process {
-            tree.add(ProcessMemory {
-                private_bytes: process.private_bytes,
-                rss_bytes: process.rss_bytes,
-            })?;
-            if let Some(children) = children.remove(&pid) {
-                pending.extend(children.into_iter().map(|child| (child, process.created)));
+        match process {
+            Visit::Live(process) => {
+                tree.add(ProcessMemory {
+                    private_bytes: process.private_bytes,
+                    rss_bytes: process.rss_bytes,
+                })?;
+                if let Some(children) = children.remove(&pid) {
+                    pending.extend(children.into_iter().map(|child| (child, process.created)));
+                }
             }
+            Visit::Gone => {}
+            // Without a creation time its own links cannot be checked either.
+            Visit::Unreadable => tree.skip_unreadable(),
         }
     }
     Ok(tree.finish())
@@ -118,11 +134,7 @@ fn open_process(pid: u32) -> io::Result<OwnedHandle> {
     OwnedHandle::try_from(process).map_err(|_| io::Error::last_os_error())
 }
 
-fn sample_process(
-    pid: u32,
-    parent_created: u64,
-    is_root: bool,
-) -> io::Result<Option<ProcessSample>> {
+fn sample_process(pid: u32, parent_created: u64, is_root: bool) -> io::Result<Visit> {
     sample_process_handle(open_process(pid), parent_created, is_root)
 }
 
@@ -130,30 +142,34 @@ fn sample_process_handle(
     process: io::Result<OwnedHandle>,
     parent_created: u64,
     is_root: bool,
-) -> io::Result<Option<ProcessSample>> {
-    // Toolhelp has no creation time. An access error could hide an elevated
-    // descendant, so only an invalid PID can be omitted at this point.
-    let process = match process {
-        Err(error) if !is_root && error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
-            return Ok(None);
-        }
-        result => result?,
-    };
+) -> io::Result<Visit> {
+    // Toolhelp has no creation time, so a process must be opened before its
+    // parent link can be checked. A stale link left by PID reuse can point at
+    // a protected process that refuses to open. That is indistinguishable from
+    // a descendant we may not open, so it is counted as unreadable, not summed.
+    let refused = |code| matches!(&process, Err(error) if !is_root && error.raw_os_error() == Some(code as i32));
+    if refused(ERROR_INVALID_PARAMETER) {
+        return Ok(Visit::Gone);
+    }
+    if refused(ERROR_ACCESS_DENIED) {
+        return Ok(Visit::Unreadable);
+    }
+    let process = process?;
     let created = creation_time(&process)?;
     // Toolhelp keeps the original parent's PID after it exits. A child older
     // than its supposed parent belongs to a previous owner of that PID.
     if created < parent_created {
-        return Ok(None);
+        return Ok(Visit::Gone);
     }
     if !running(&process)? {
         return if is_root {
             Err(io::Error::new(io::ErrorKind::NotFound, "process exited"))
         } else {
-            Ok(None)
+            Ok(Visit::Gone)
         };
     }
     let (private_bytes, rss_bytes) = memory(&process)?;
-    Ok(Some(ProcessSample {
+    Ok(Visit::Live(ProcessSample {
         created,
         private_bytes,
         rss_bytes,
@@ -214,44 +230,61 @@ mod tests {
     use std::os::windows::io::AsHandle;
     use std::process::{self, Command, Stdio};
 
-    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
-
     use super::*;
 
     #[test]
     fn queries_native_process_memory_and_rejects_an_older_child() {
         let pid = process::id();
-        let process = sample_process(pid, 0, true).unwrap().unwrap();
-        assert!(process.private_bytes > 0);
-        assert!(process.rss_bytes > 0);
-        assert!(sample_process(pid, u64::MAX, false).unwrap().is_none());
+        assert!(matches!(
+            sample_process(pid, 0, true).unwrap(),
+            Visit::Live(ProcessSample { private_bytes, rss_bytes, .. })
+                if private_bytes > 0 && rss_bytes > 0
+        ));
+        assert!(matches!(
+            sample_process(pid, u64::MAX, false).unwrap(),
+            Visit::Gone
+        ));
     }
 
     #[test]
     fn counts_grandchildren_without_following_reused_parent_links() {
+        // 4 is gone and 7 refuses to open, so neither 5 nor 8 is followed.
         let tree = sum_tree(
             1,
-            vec![(1, 2), (2, 1), (3, 2), (4, 1), (5, 4), (6, 9)],
+            vec![
+                (1, 2),
+                (2, 1),
+                (3, 2),
+                (4, 1),
+                (5, 4),
+                (6, 9),
+                (7, 1),
+                (8, 7),
+            ],
             |pid, parent_created, is_root| {
-                assert_ne!(pid, 5);
-                assert_ne!(pid, 6);
+                assert!(![5, 6, 8].contains(&pid), "followed PID {pid}");
                 let created = u64::from(pid);
-                assert_eq!(parent_created, [0, 0, 1, 2, 1][pid as usize]);
+                assert_eq!(parent_created, [0, 0, 1, 2, 1, 0, 0, 1][pid as usize]);
                 assert_eq!(is_root, pid == 1);
-                Ok((pid != 4).then_some(ProcessSample {
-                    created,
-                    private_bytes: created * 1024,
-                    rss_bytes: created * 2048,
-                }))
+                Ok(match pid {
+                    4 => Visit::Gone,
+                    7 => Visit::Unreadable,
+                    _ => Visit::Live(ProcessSample {
+                        created,
+                        private_bytes: created * 1024,
+                        rss_bytes: created * 2048,
+                    }),
+                })
             },
         )
         .unwrap();
         assert_eq!(tree.processes, 3);
         assert_eq!(tree.private_bytes, 6 * 1024);
         assert_eq!(tree.rss_bytes, 6 * 2048);
+        assert_eq!(tree.unreadable, 1);
 
         let overflow = sum_tree(1, vec![(1, 0), (2, 1)], |pid, _, _| {
-            Ok(Some(ProcessSample {
+            Ok(Visit::Live(ProcessSample {
                 created: u64::from(pid),
                 private_bytes: 1 << 63,
                 rss_bytes: 1,
@@ -281,9 +314,30 @@ mod tests {
         assert!(tree.private_bytes > 0);
         assert!(tree.rss_bytes > 0);
 
-        let denied = io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
-        let failure = sample_process_handle(Err(denied), 0, false).err().unwrap();
+        assert_eq!(tree.unreadable, 0);
+    }
+
+    #[test]
+    fn counts_a_refusing_descendant_as_unreadable_but_fails_for_the_root() {
+        let denied = || io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+        assert!(matches!(
+            sample_process_handle(Err(denied()), 0, false).unwrap(),
+            Visit::Unreadable
+        ));
+        let failure = sample_process_handle(Err(denied()), 0, true).err().unwrap();
         assert_eq!(failure.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+
+        // Only the raw code counts: a permission error without it still fails.
+        let kind_only = io::Error::from(io::ErrorKind::PermissionDenied);
+        let failure = sample_process_handle(Err(kind_only), 0, false)
+            .err()
+            .unwrap();
+        assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(failure.raw_os_error(), None);
+
+        let other = io::Error::from_raw_os_error(ERROR_NO_MORE_FILES as i32);
+        let failure = sample_process_handle(Err(other), 0, false).err().unwrap();
+        assert_eq!(failure.raw_os_error(), Some(ERROR_NO_MORE_FILES as i32));
     }
 
     #[test]
@@ -336,10 +390,9 @@ mod tests {
             .unwrap();
         assert_eq!(failure.kind(), io::ErrorKind::NotFound);
         assert_eq!(failure.to_string(), "process exited");
-        assert!(
-            sample_process_handle(Ok(handle), 0, false)
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            sample_process_handle(Ok(handle), 0, false).unwrap(),
+            Visit::Gone
+        ));
     }
 }
