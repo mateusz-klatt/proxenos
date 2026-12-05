@@ -1,8 +1,9 @@
 # 007: The Kimi usage read makes one loopback request
 
-Status: proposed on 2026-12-04 together with the change that implements it
-([#164](https://github.com/mateusz-klatt/proxenos/issues/164)). No vote under
-[ADR 001](001-decisions-by-the-families-that-can-answer.md) was held. The owner decides.
+Status: accepted on 2026-12-05. It was proposed on 2026-12-04 together with the change that
+implements it ([#164](https://github.com/mateusz-klatt/proxenos/issues/164)) and shipped in 1.1.0.
+The owner preferred acceptance as shipped and left the decision to a vote of the coordinating
+agents; [vote 7](../votes.md#vote-7-the-kimi-usage-read-2026-12-05) records it.
 
 ## Problem
 
