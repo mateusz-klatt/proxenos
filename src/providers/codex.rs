@@ -313,11 +313,25 @@ fn parse(
             }
         }
     } else if report.failure.is_none() {
+        // Without `turn.failed` the CLI never said why the turn ended, so a refusal stays an
+        // explicit verdict: an earlier `error` event keeps its text as an unknown failure, and
+        // stderr can still name a quota or sign-in problem but never a refusal.
         let stderr = String::from_utf8_lossy(run.stderr.head());
-        report.failure = last_error.or_else(|| {
-            let parsed = diagnostic(&stderr);
-            (parsed.kind != FailureKind::Unknown).then_some(parsed)
-        });
+        report.failure = last_error
+            .map(|mut failure| {
+                if failure.kind == FailureKind::Refusal {
+                    failure.kind = FailureKind::Unknown;
+                }
+                failure
+            })
+            .or_else(|| {
+                let parsed = diagnostic(&stderr);
+                matches!(
+                    parsed.kind,
+                    FailureKind::Quota | FailureKind::Authentication
+                )
+                .then_some(parsed)
+            });
     }
     report
 }

@@ -21,8 +21,10 @@ const MAX_RETAINED_RESULTS: usize = 16;
 const MAX_RETAINED_BYTES: usize = 1 << 20;
 const RETENTION_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_TOMBSTONES: usize = 4096;
-const MAX_TOMBSTONE_THREAD_BYTES: usize = 256 << 10;
+const MAX_TOMBSTONE_TEXT_BYTES: usize = 256 << 10;
 const TOMBSTONE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// A tombstone keeps at most this many bytes of the top-level failure message (#178).
+const TOMBSTONE_MESSAGE_BYTES: usize = 200;
 const HANDLE_PREFIX_LEN: usize = 12;
 #[cfg(feature = "test-tools")]
 const TEST_EPOCH_MS: u64 = 1_800_000_000_000;
@@ -43,7 +45,7 @@ struct State {
     retained_bytes: usize,
     tombstones: HashMap<u32, Tombstone>,
     tombstone_order: VecDeque<Retention>,
-    tombstone_thread_bytes: usize,
+    tombstone_text_bytes: usize,
     clock: RetentionClock,
 }
 
@@ -71,6 +73,7 @@ struct Tombstone {
     provider: &'static str,
     terminal_state: &'static str,
     failure_kind: Option<FailureKind>,
+    failure_message: Option<Box<str>>,
     finished_at_ms: u64,
     thread_id: Option<Box<str>>,
     reason: EvictionReason,
@@ -86,7 +89,7 @@ enum EvictionReason {
 struct Limits {
     last_sequence: u32,
     tombstones: usize,
-    tombstone_thread_bytes: usize,
+    tombstone_text_bytes: usize,
 }
 
 impl Limits {
@@ -96,13 +99,13 @@ impl Limits {
             return Self {
                 last_sequence: 4,
                 tombstones: 2,
-                tombstone_thread_bytes: 32,
+                tombstone_text_bytes: 32,
             };
         }
         Self {
             last_sequence: u32::MAX,
             tombstones: MAX_TOMBSTONES,
-            tombstone_thread_bytes: MAX_TOMBSTONE_THREAD_BYTES,
+            tombstone_text_bytes: MAX_TOMBSTONE_TEXT_BYTES,
         }
     }
 }
@@ -536,36 +539,50 @@ impl State {
             let evicted = self.finished_order.pop_front().unwrap();
             self.retained_bytes -= evicted.retention.bytes;
             let thread_id = evicted.result.value["reported"]["thread_id"].as_str();
-            let thread_bytes = thread_id.map_or(0, str::len);
-            self.tombstone_thread_bytes += thread_bytes;
+            let failure_message = evicted.result.value["failure"]["message"]
+                .as_str()
+                .map(|message| Box::from(prefix(message, TOMBSTONE_MESSAGE_BYTES)));
+            let text_bytes =
+                thread_id.map_or(0, str::len) + failure_message.as_deref().map_or(0, str::len);
+            self.tombstone_text_bytes += text_bytes;
             self.tombstones.insert(
                 evicted.retention.sequence,
                 Tombstone {
                     provider: evicted.provider,
                     terminal_state: evicted.result.state.as_str(),
                     failure_kind: evicted.result.failure_kind,
+                    failure_message,
                     finished_at_ms: evicted.finished_at_ms,
                     thread_id: thread_id.map(Box::from),
                     reason,
                 },
             );
             self.tombstone_order.push_back(Retention {
-                bytes: thread_bytes,
+                bytes: text_bytes,
                 ..evicted.retention
             });
         }
         while let Some(oldest) = self.tombstone_order.front() {
             let expired = now.saturating_sub(oldest.finished_at) >= TOMBSTONE_TTL;
             let too_many = self.tombstone_order.len() > limits.tombstones;
-            let too_large = self.tombstone_thread_bytes > limits.tombstone_thread_bytes;
+            let too_large = self.tombstone_text_bytes > limits.tombstone_text_bytes;
             if !(expired || too_many || too_large) {
                 break;
             }
             let evicted = self.tombstone_order.pop_front().unwrap();
-            self.tombstone_thread_bytes -= evicted.bytes;
+            self.tombstone_text_bytes -= evicted.bytes;
             self.tombstones.remove(&evicted.sequence);
         }
     }
+}
+
+/// The longest prefix of `text` within `limit` bytes that ends on a character boundary.
+fn prefix(text: &str, limit: usize) -> &str {
+    let end = (0..=limit.min(text.len()))
+        .rev()
+        .find(|&index| text.is_char_boundary(index))
+        .unwrap_or_default();
+    &text[..end]
 }
 
 pub fn tool_specs() -> Vec<ToolSpec> {

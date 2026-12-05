@@ -774,6 +774,7 @@ fn expired_result_keeps_its_thread_id_and_counts_as_done() {
                     "provider": "antigravity",
                     "terminal_state": "finished",
                     "failure_kind": null,
+                    "failure_message": null,
                     "finished_at_ms": TEST_EPOCH_MS + 123,
                     "thread_id": "session",
                     "reason": "age"
@@ -848,6 +849,7 @@ fn expired_failure_keeps_the_primary_kind_until_the_tombstone_ages_out() {
         json!({
             "handle": handle, "state": "expired", "tombstone": {
                 "provider": "antigravity", "terminal_state": "failed", "failure_kind": "quota",
+                "failure_message": "Quota exhausted",
                 "finished_at_ms": TEST_EPOCH_MS, "thread_id": null, "reason": "age"
             }
         })
@@ -866,6 +868,31 @@ fn expired_failure_keeps_the_primary_kind_until_the_tombstone_ages_out() {
             "schema_version": 1, "handle": handle, "state": "expired", "cancel_requested": false
         })
     );
+}
+
+#[test]
+fn expired_failure_keeps_a_short_prefix_of_its_message() {
+    let fleet = Fleet::new(&["agy"]);
+    let error = format!("Quota exhausted: {}", "\u{e9}".repeat(150));
+    let quota = json!({"status": "ERROR", "error": error});
+    fleet.script("agy", json!([{"stdout": quota.to_string(), "code": 1}]));
+    let mut server = retention_server(&fleet, false);
+
+    let handle = start_background(&mut server, 1);
+    let failed = await_background(&mut server, 2, &[&handle]);
+    let message = failed["results"][0]["result"]["failure"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(message.len() > 200, "{failed}");
+    advance_retention(&mut server, 3, BODY_TTL_MS, BODY_TTL_MS);
+    let expired = await_background(&mut server, 4, &[&handle]);
+    let tombstone = &expired["results"][0]["tombstone"];
+    assert_eq!(tombstone["failure_kind"], "quota", "{expired}");
+    let kept = tombstone["failure_message"].as_str().unwrap();
+    // `Quota exhausted: ` is 17 bytes, so byte 200 falls inside a two-byte character.
+    assert_eq!(kept.len(), 199, "{expired}");
+    assert!(message.starts_with(kept), "{expired}");
 }
 
 #[test]
@@ -1094,6 +1121,7 @@ fn a_background_panic_carrying_sign_in_material_is_withheld() {
         json!({
             "handle": handle, "state": "expired", "tombstone": {
                 "provider": "test", "terminal_state": "failed", "failure_kind": "unknown",
+                "failure_message": WITHHELD_OBSERVED_FAILURE_MESSAGE,
                 "finished_at_ms": TEST_EPOCH_MS, "thread_id": null, "reason": "age"
             }
         })

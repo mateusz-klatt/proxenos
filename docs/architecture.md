@@ -157,7 +157,9 @@ in `error.data`, while other protocol-level errors carry no D2 summary.
 
 When `await` reports `expired`, the `result` field is absent. If the tombstone is still retained,
 `tombstone.failure_kind` is the kind from the original top-level `failure`, or `null` if the
-delegation succeeded. `tombstone.thread_id` is copied from the original `reported.thread_id`.
+delegation succeeded. `tombstone.failure_message` keeps the first 200 bytes of that failure's
+message, cut at a character boundary, or `null` if the delegation succeeded.
+`tombstone.thread_id` is copied from the original `reported.thread_id`.
 
 | Priority | Condition | Top-level `failure` | `source` |
 |---|---|---|---|
@@ -634,6 +636,11 @@ credential for a local custom provider, `codex exec --json` emitted a thread ID 
 UUID in an empty profile, `codex exec resume --json` exited 1 with an empty stdout and a
 diagnostic on stderr. The [Codex fixtures](../tests/fixtures/codex/README.md) record the
 arguments and raw streams. Native Codex start and resume captures are recorded above.
+
+Codex reports a `refusal` only when a `turn.failed` event ends the turn and it, or the `error`
+event before it, carries a content-filter code or the backend's cybersecurity flag. When the CLI
+exits without `turn.failed`, a flagged `error` event keeps its text as an `unknown` failure, and
+standard error can name a quota or sign-in failure but never a refusal (#178).
 
 Measured for Kimi (`kimi 2.8.0` on Linux x86_64, 2026-11-26):
 
@@ -1904,12 +1911,12 @@ Full background results are kept in process memory for up to 30 minutes from com
 results and 1 MiB of serialized result JSON. The newest result can exceed the byte limit on its
 own. On completion and on lookup, the server evicts the oldest eligible results first. When a
 result is evicted, `await` reports `expired` with a tombstone containing `provider`,
-`terminal_state`, `failure_kind`, `finished_at_ms`, `thread_id`, and `reason`. `finished_at_ms` is
+`terminal_state`, `failure_kind`, `failure_message`, `finished_at_ms`, `thread_id`, and `reason`. `finished_at_ms` is
 the completion time in milliseconds since the Unix epoch. `reason` is `age` if the result had
 reached 30 minutes when evicted, and `capacity` otherwise.
 
 Tombstones are kept for up to 24 hours from completion, with a limit of 4,096 tombstones and
-256 KiB of combined UTF-8 thread ID bytes. After the tombstone is evicted, the issuing process
+256 KiB of combined UTF-8 bytes of thread IDs and failure messages. After the tombstone is evicted, the issuing process
 still returns `expired` with `tombstone: null`. A caller can use an available `thread_id` to try
 the provider's reply tool or look for the result in the provider's session store. Recovery depends
 on what that provider saved.

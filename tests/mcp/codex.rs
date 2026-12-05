@@ -488,6 +488,54 @@ fn codex_classifies_diagnostics_without_treating_a_status_or_a_model_answer_as_q
 }
 
 #[test]
+fn codex_counts_a_refusal_only_from_a_failed_turn() {
+    let fleet = Fleet::new(&["codex"]);
+    let started = json!({"type":"thread.started","thread_id":THREAD}).to_string();
+    let flagged = "Request flagged for possible cybersecurity risk";
+    let error = json!({"type":"error","message":flagged});
+    let quota = json!({"type":"error","message":"You've hit your usage limit."});
+    fleet.script(
+        "codex",
+        json!([
+            {"stdout":format!("{started}\n{quota}"),"code":1},
+            {"stdout":format!("{started}\n{error}"),"code":1},
+            {"stdout":started,"stderr":format!("{flagged}\n"),"code":1},
+            {"stdout":format!("{started}\n{error}\n{}", failed("Turn ended without a final message.")),"code":1}
+        ]),
+    );
+    let mut server = fleet.server("claude");
+    let limited = call(&mut server, "codex", json!({"prompt":"check"}));
+    assert_reported_failure(
+        &limited,
+        Some(("abnormal_exit", "exit code 1")),
+        "quota",
+        "usage limit",
+    );
+    let unterminated = call(&mut server, "codex", json!({"prompt":"check"}));
+    assert_reported_failure(
+        &unterminated,
+        Some(("abnormal_exit", "exit code 1")),
+        "unknown",
+        "cybersecurity risk",
+    );
+    let stderr = call(&mut server, "codex", json!({"prompt":"check"}));
+    assert_eq!(
+        stderr["observed"]["failure"]["kind"], "abnormal_exit",
+        "{stderr}"
+    );
+    assert!(stderr["reported"]["failure"].is_null(), "{stderr}");
+    assert_eq!(stderr["failure"]["kind"], "abnormal_exit", "{stderr}");
+    let terminated = call(&mut server, "codex", json!({"prompt":"check"}));
+    assert_reported_failure(
+        &terminated,
+        Some(("abnormal_exit", "exit code 1")),
+        "refusal",
+        "cybersecurity risk",
+    );
+    fleet.assert_steps_remaining("codex", 0);
+}
+
+#[test]
 fn codex_requests_a_missing_final_answer_once_in_the_original_thread() {
     let fleet = Fleet::new(&["codex"]);
     fleet.script(
