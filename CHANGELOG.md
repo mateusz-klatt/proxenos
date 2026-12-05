@@ -1,5 +1,10 @@
 # Changelog
 
+## [v1.0.1](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.0.1) (2026-12-05)
+
+- Fixed: `usage` read no reset time from Claude Code 2.1.336 on Linux, which joins date and time with a comma (`resets Dec 11, 7am (UTC)`), so a Claude report could never become `stale`. The reset label is now read field by field, and a label the CLI does not print still yields no reset ([#165](https://github.com/mateusz-klatt/proxenos/issues/165), [#166](https://github.com/mateusz-klatt/proxenos/pull/166)).
+- Accepts the measured Grok Unified 2.0.13 build (`c886b8920efa`). Start, reply and session errors were verified on WSL x86_64 against a local endpoint, and hosted turns on a signed-in profile ([#106](https://github.com/mateusz-klatt/proxenos/issues/106), [#172](https://github.com/mateusz-klatt/proxenos/pull/172)).
+
 ## [v1.0.0](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.0.0) (2026-12-03)
 
 - First stable release. The [compatibility policy](README.md#compatibility) covers documented CLI commands, MCP tools and versioned results. The [agent guide](docs/agent-guide.md#migrate-an-existing-client) gives start and reply examples for migrating from claude-delegator.
