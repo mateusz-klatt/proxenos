@@ -1,5 +1,12 @@
 # Changelog
 
+## [v1.1.1](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.1.1) (2026-12-05)
+
+- Fixed: on Windows, a footprint sample no longer fails with "Access denied" when a linked process (often a reused PID) refuses to open. It is counted as `unreadable` and skipped ([#127](https://github.com/mateusz-klatt/proxenos/issues/127), [#183](https://github.com/mateusz-klatt/proxenos/pull/183)).
+- Fixed: Codex reports `refusal` only from a failed turn that carries a policy code or an exact measured message. Tombstones of expired results keep a `failure_reason` code from a closed set and no provider text. A policy refusal worded differently from the measured messages reports `unknown` ([#178](https://github.com/mateusz-klatt/proxenos/issues/178), [#184](https://github.com/mateusz-klatt/proxenos/pull/184)).
+- Changed: [ADR 007](docs/adr/007-the-kimi-usage-read-makes-one-loopback-request.md) (the Kimi usage read) is accepted ([#188](https://github.com/mateusz-klatt/proxenos/pull/188)).
+- Tests: load-sensitive bounds are steadier ([#181](https://github.com/mateusz-klatt/proxenos/pull/181)).
+
 ## [v1.1.0](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.1.0) (2026-12-05)
 
 - Added: `usage` reads Kimi Code subscription windows (five-hour, weekly and monthly) from Kimi's local server, for Kimi Code 2.9.0 and later ([#164](https://github.com/mateusz-klatt/proxenos/issues/164), [#167](https://github.com/mateusz-klatt/proxenos/pull/167)). For the length of the read, `kimi web` listens on a loopback port that its own token protects. Proxenos sends one request there and then stops the server. The response must match the framing of the captured answers. The design is [ADR 007](docs/adr/007-the-kimi-usage-read-makes-one-loopback-request.md), still proposed and awaiting the owner's decision.
