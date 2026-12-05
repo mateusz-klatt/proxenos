@@ -82,26 +82,29 @@ fn start_background(server: &mut Server, id: i64) -> String {
 }
 
 /// Awaits until every handle is terminal. One `await` may return at its wait limit while a stub
-/// turn is still running on a loaded host, so it is repeated within `WAIT` before asserting.
+/// turn is still running on a loaded host, so it is repeated. One deadline of `WAIT` covers every
+/// request and response, so a turn that never finishes fails within `WAIT`.
 fn await_background(server: &mut Server, id: i64, handles: &[&str]) -> Value {
     let deadline = Instant::now() + WAIT;
     let mut attempt = 0;
-    let body = loop {
-        let (body, is_error) = raw_call(
-            server,
-            id + 100_000 * attempt,
-            "await",
-            json!({"handles": handles}),
-        );
-        assert!(!is_error, "{body}");
-        if body["timed_out"] != true || Instant::now() >= deadline {
-            break body;
+    loop {
+        let request = id + 100_000 * attempt;
+        server.start_call(request, "await", json!({"handles": handles}));
+        let response = server
+            .response_within(request, deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|diagnostic| {
+                panic!("await did not finish within {WAIT:?}: {diagnostic}")
+            });
+        let body: Value = serde_json::from_str(text(&response)).unwrap();
+        assert_ne!(response["result"]["isError"], true, "{body}");
+        if body["timed_out"] != true {
+            assert_eq!(body["satisfied"], true, "{body}");
+            assert_eq!(body["timed_out"], false, "{body}");
+            return body;
         }
+        assert_eq!(body["satisfied"], false, "{body}");
         attempt += 1;
-    };
-    assert_eq!(body["satisfied"], true, "{body}");
-    assert_eq!(body["timed_out"], false, "{body}");
-    body
+    }
 }
 
 #[test]

@@ -226,7 +226,12 @@ pub fn assert_reported_failure(
 }
 
 pub fn call(server: &mut Server, name: &str, args: Value) -> Value {
-    let answer = server.call(7, name, args);
+    call_with_id(server, 7, name, args)
+}
+
+/// Like [`call`], with a chosen request ID, for tests that send many calls on one server.
+pub fn call_with_id(server: &mut Server, id: i64, name: &str, args: Value) -> Value {
+    let answer = server.call(id, name, args);
     let raw = text(&answer);
     let envelope: Value = serde_json::from_str(raw)
         .unwrap_or_else(|error| panic!("invalid JSON envelope ({error}): {answer}"));
