@@ -83,18 +83,24 @@ fn start_background(server: &mut Server, id: i64) -> String {
 
 /// Awaits until every handle is terminal. One `await` may return at its wait limit while a stub
 /// turn is still running on a loaded host, so it is repeated. One deadline of `WAIT` covers every
-/// request and response, so a turn that never finishes fails within `WAIT`.
+/// request write and response read; no retry starts and no answer counts once it has passed.
 fn await_background(server: &mut Server, id: i64, handles: &[&str]) -> Value {
     let deadline = Instant::now() + WAIT;
     let mut attempt = 0;
     loop {
         let request = id + 100_000 * attempt;
-        server.start_call(request, "await", json!({"handles": handles}));
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "await did not finish within {WAIT:?}");
+        server.start_call_within(request, "await", json!({"handles": handles}), left);
         let response = server
             .response_within(request, deadline.saturating_duration_since(Instant::now()))
             .unwrap_or_else(|diagnostic| {
                 panic!("await did not finish within {WAIT:?}: {diagnostic}")
             });
+        assert!(
+            Instant::now() < deadline,
+            "await answered after {WAIT:?}: {response}"
+        );
         let body: Value = serde_json::from_str(text(&response)).unwrap();
         assert_ne!(response["result"]["isError"], true, "{body}");
         if body["timed_out"] != true {
