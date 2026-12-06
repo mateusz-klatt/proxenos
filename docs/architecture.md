@@ -619,13 +619,21 @@ exited 3. Its JSON result carried `status: "ERROR"`, a conversation ID, an empty
 `finished_reason: "print_timeout"`. Stderr included `DEADLINE_EXCEEDED` and `reason: "print_timeout"`.
 See the [Antigravity fixtures](../tests/fixtures/antigravity/README.md) for the raw captures.
 
-When an Antigravity turn fails with `authentication` and the CLI's own `--log-file` holds the
-`composite_token_storage.go` line `Using file-based token storage because SSH session detected`,
-the fixed D2 diagnostic gains one fixed sentence. The sentence says that agy uses a file token
-store, separate from the keychain, in an SSH session, so a sign-in made elsewhere may not apply.
-agy 1.5.25 wrote that line on macOS when `SSH_*` variables were set, measured on 2026-12-06 with
-`agy --log-file <path> models`, which needs no model call. Proxenos reads no token file, and it
-cannot tell whether the file store is empty or merely expired (#116).
+When an Antigravity turn fails with `authentication` and the CLI's own `--log-file` holds a
+glog record from `composite_token_storage.go` (level, date, time, PID and `file.go:line`, then
+`] `) whose message is exactly `Using file-based token storage because SSH session detected`, the
+fixed D2 diagnostic gains one fixed sentence: agy detected an SSH session and keeps its sign-in
+in a file store separate from the OS keyring, so a sign-in made outside SSH may not apply. The
+sentence is static text; no log, token file or provider output is copied into it. agy 1.5.25
+wrote that record on macOS when `SSH_*` variables were set, measured on 2026-12-06 with
+`agy --log-file <path> models`, which needs no model call. Linux, Windows and `--print` turns
+were not measured.
+
+What this cannot do: Proxenos reads no token file, so it cannot tell whether the file store is
+empty, expired or held by another account (#116). The log file is read only when `agy` exits on
+its own, and only its first 4 MiB; a turn stopped by a deadline, a cancel or the memory limit, or
+a record past that cap, gets the plain diagnostic. An agy version that words or places the
+record differently gets the plain diagnostic too.
 
 For a failed Antigravity turn, a classified top-level JSON `error` takes precedence. Standard
 error can establish an authentication failure when that field is absent, blank or unclassified
