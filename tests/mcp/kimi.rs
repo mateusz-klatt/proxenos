@@ -332,7 +332,8 @@ fn kimi_start_and_reply_replay_captured_fixtures_and_enforce_argv_rules() {
 
     let start_prompt = argument(&records[0], "-p").unwrap();
     assert!(
-        start_prompt.contains("Answer the request."),
+        start_prompt
+            .contains("Answer the request. Do not change files or run commands that change state."),
         "{start_prompt}"
     );
     assert!(start_prompt.contains("Keep it brief."), "{start_prompt}");

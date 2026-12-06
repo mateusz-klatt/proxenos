@@ -1859,13 +1859,15 @@ guidance channel (D5).
 
 The `advisory` sentence is "Answer the request. Do not change files or run commands that change
 state." It says what the mode asks of the work, not who receives the answer. The earlier sentence,
-"Advise the caller and leave the workspace as you found it.", read to Grok like a task step. On
-2026-12-06, Grok Unified 2.0.13 on Windows answered "Reply OK" from this repository, whose
-`CLAUDE.md` it loads, under each sentence once. Under the old one it first set out to check what
-an Iris notice meant, then answered after 23.5 s with 16,010 input, 71,424 cached input and
-1,047 output tokens. Under the new one it answered `OK` after 8 s with 115 input, 19,968 cached
-input and 33 output tokens. That is one run per sentence on one provider. The `implementation`
-sentence is unchanged.
+"Advise the caller and leave the workspace as you found it.", read to Grok like a task step in one
+run. On 2026-12-06, Grok Unified 2.0.13 on Windows was given the prompt `Reply OK` once under each
+sentence, with this repository as its working directory. Under the old sentence it first said it
+would check what an Iris notice meant and then answered `OK`, after 23.5 s with 16,010 input,
+71,424 cached input and 1,047 output tokens. Under the new sentence it answered `OK` after 8 s with
+115 input, 19,968 cached input and 33 output tokens. The cached input differed, so the token counts
+are not a same-context comparison. The run does not show which instruction files Grok loaded. It
+was one smoke prompt per sentence on one provider, not a review task, and Codex was not
+re-measured. The `implementation` sentence is unchanged.
 
 The first three roles are the code reviewer (`code_reviewer`), the debugger (`debugger`) and the
 claim verifier (`claim_verifier`), as the owner accepted for v0.2 on 2026-11-25. The rest of the
