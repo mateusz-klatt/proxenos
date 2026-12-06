@@ -839,8 +839,8 @@ Across the six providers, `reported.model`, `reported.usage`, and `reported.sess
   usage reads and doctor's handshake race the spawn against their deadline
   ([ADR 008](adr/008-the-deadline-starts-after-spawn-returns.md)). If the operating system does
   not return from spawn, a waiting call stays pending past its deadline. A launch queued behind
-  the lock starts late if the stall clears before its deadline, and is skipped by the check
-  before spawn if it does not. A usage read still returns on its own deadline. Other calls keep
+  the lock starts late if the stall clears before its deadline and before any cancellation. If
+  the stall clears after either, the check before spawn skips it. A usage read still returns on its own deadline. Other calls keep
   their timers.
   After the fork, Rust's `Command::spawn` waits for the exec handshake before returning a child
   handle. If the handshake is still stalled when D4's ten-second shutdown limit expires,
