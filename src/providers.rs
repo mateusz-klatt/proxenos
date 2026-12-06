@@ -57,6 +57,8 @@ pub struct Provider {
     pub host_lock: Option<&'static str>,
     pub interrupted_start_notes: Option<&'static InterruptedSessionNotes>,
     pub interrupted_reply_notes: Option<&'static InterruptedSessionNotes>,
+    /// The complete stdout line this CLI writes last, after which it must exit (ADR 009).
+    pub terminal_line: Option<fn(&[u8]) -> bool>,
     completion_evidence: CompletionEvidence,
     pub prepare: fn(&mut Turn) -> Result<(), String>,
     pub argv: fn(&Turn, &Path) -> CommandLine,
@@ -112,6 +114,7 @@ macro_rules! full_access_print {
             host_lock: None,
             interrupted_start_notes: None,
             interrupted_reply_notes: None,
+            terminal_line: None,
             completion_evidence: $crate::providers::CompletionEvidence::$evidence,
             prepare: $prepare,
             argv: $argv,

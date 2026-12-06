@@ -468,6 +468,14 @@ impl Registry {
                     ));
                 }
                 Ending::Exited => (),
+                // The provider's own evidence says the turn completed (ADR 009).
+                Ending::AfterTerminalLine if result.report.accept_nonzero_exit => (),
+                Ending::AfterTerminalLine => {
+                    break Err(Failure::new(
+                        FailureKind::AbnormalExit,
+                        "The provider was still running after its result line, so Proxenos stopped it.",
+                    ));
+                }
             }
             if !retry
                 && result.report.retry_missing_final
@@ -1047,6 +1055,7 @@ async fn launch(
         capture: CaptureMode::HeadAndTail,
         temporary_files: vec![scratch.for_child()],
         host_lock,
+        terminal_line: p.terminal_line,
     };
     let mut done = supervise::run(launch, cancel, activity.clone()).await?;
     let read = if done.spawned

@@ -510,6 +510,7 @@ mod test_tools {
             ),
             temporary_files,
             host_lock: None,
+            terminal_line: None,
         };
         let on_cancel = arguments.get("on_cancel").and_then(Value::as_str);
         if on_cancel == Some("start") {

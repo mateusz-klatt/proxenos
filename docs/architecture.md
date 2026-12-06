@@ -887,6 +887,12 @@ Across the six providers, `reported.model`, `reported.usage`, and `reported.sess
   a descendant gets up to two more seconds to finish writing. Proxenos then closes its readers
   and kills the remaining group or job members. The result keeps the child's exit status and
   the time of the last read from either stream, including bytes beyond the capture limit.
+  A provider can declare the complete stdout line its CLI writes last. Only Copilot does, with
+  its `result` object. Once that line is read, the leader has ten seconds to exit, after which
+  Proxenos stops the group or job as on a deadline. The turn is finished only if Copilot's own
+  evidence shows a completed answer and a successful result; otherwise the stop is an abnormal
+  exit. A leader still doing useful work after its result line is stopped all the same
+  ([ADR 009](adr/009-a-copilot-turn-ends-a-bounded-time-after-its-result-line.md)).
 
   For provider turns, each stream is contiguous through 4 MiB. Above that limit, a ring buffer
   keeps the last 3 MiB alongside the first 1 MiB. The result records the elision for each stream

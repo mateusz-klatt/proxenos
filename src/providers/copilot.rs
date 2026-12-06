@@ -12,7 +12,9 @@ use super::{
 use crate::envelope::FailureKind;
 use crate::supervise::{Ending, Finished};
 
-pub(super) const SPEC: Provider = super::full_access_print! {
+pub(super) const SPEC: Provider = Provider {
+    terminal_line: Some(is_terminal_line),
+    ..super::full_access_print! {
     name: "copilot",
     version: VersionFormat {
         product: "GitHub Copilot CLI",
@@ -24,7 +26,13 @@ pub(super) const SPEC: Provider = super::full_access_print! {
     full_access: "Copilot runs with --allow-all. CLI deny rules and organization policy still apply. No read-only configuration has been verified across its tools.",
     completion_evidence: Tail,
     handlers: (prepare, argv, parse),
+    }
 };
+
+/// Copilot ends its stream with a `result` object for the session.
+fn is_terminal_line(line: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(line).is_ok_and(|event| event["type"] == "result")
+}
 
 fn prepare(turn: &mut Turn) -> Result<(), String> {
     turn.require_session_uuid("Copilot")
@@ -159,9 +167,10 @@ fn session_failure(data: &Value) -> (Failure, Option<String>) {
     (Failure::new(kind, message), Some(text.to_owned()))
 }
 
-/// Whether a run that ended this way can be a late exit: only when the process exited by itself.
+/// Whether a run that ended this way can be a late exit: when the process exited by itself, or
+/// was stopped after the grace that its result line started (ADR 009).
 fn ending_allows_late_exit(ending: &Ending) -> bool {
-    matches!(ending, Ending::Exited)
+    matches!(ending, Ending::Exited | Ending::AfterTerminalLine)
 }
 
 fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&str>) -> Report {
@@ -198,20 +207,23 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
         confirmed.map_or((None, false), |id| final_session_errors(&events, id));
     let cli = cli_failure(run.stderr.head(), expected);
     // A late exit: Copilot's own result says the turn succeeded, but the process then exited by
-    // itself with an ordinary non-zero status. A stop by Proxenos is never one, even when the
-    // stopped process reports such a status. The answer is checked below like any other.
-    let late_exit = run
-        .code
-        .filter(|code| (1..=128).contains(code))
-        .filter(|_| {
-            ending_allows_late_exit(&run.ending)
-                && !run.accounting.memory_limit_exceeded
-                && status == Some(0)
-                && confirmed.is_some()
-                && session_error.is_none()
-                && !unattributed
-                && cli.is_none()
-        });
+    // itself with an ordinary non-zero status, or was stopped after the grace that its result
+    // line started (ADR 009). Any other stop by Proxenos is never one, even when the stopped
+    // process reports such a status. The answer is checked below like any other.
+    let late_exit = if matches!(run.ending, Ending::AfterTerminalLine) {
+        Some(None)
+    } else {
+        run.code.filter(|code| (1..=128).contains(code)).map(Some)
+    }
+    .filter(|_| {
+        ending_allows_late_exit(&run.ending)
+            && !run.accounting.memory_limit_exceeded
+            && status == Some(0)
+            && confirmed.is_some()
+            && session_error.is_none()
+            && !unattributed
+            && cli.is_none()
+    });
     if (run.code != Some(0) && late_exit.is_none()) || status != Some(0) {
         report.failure = cli.or_else(|| match session_error {
             Some(data) => {
@@ -307,8 +319,12 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
             .map(|_| json!({"premium_requests":premium}));
         if let Some(code) = late_exit {
             report.accept_nonzero_exit = true;
-            let mut diagnostic =
-                format!("Copilot exited with status {code} after it reported a completed turn.");
+            let mut diagnostic = match code {
+                Some(code) => {
+                    format!("Copilot exited with status {code} after it reported a completed turn.")
+                }
+                None => "Copilot was still running after its result line reported a completed turn, so Proxenos stopped it.".to_owned(),
+            };
             let stderr = String::from_utf8_lossy(run.stderr.head());
             if !stderr.trim().is_empty() {
                 diagnostic.push('\n');
