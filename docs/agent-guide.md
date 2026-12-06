@@ -41,13 +41,17 @@ For a long turn or a client with a short MCP wait limit, set `wait: false`. A su
 admission returns a `handle` after preflight.
 
 A server runs at most three delegations at once, foreground and background together. A fourth
-start or reply gets `busy` at once. It is not queued, so collect or cancel finished work first.
-An Antigravity turn waiting for the host lock holds its slot while it waits.
+start or reply gets `busy` at once and is not queued. A slot frees when its delegation ends,
+whether or not its result has been collected, so cancel running work you no longer need or wait
+for it to end. An Antigravity turn waiting for the host lock holds its slot while it waits.
 
-`memory_limit_bytes` is optional, and no limit applies without it. On Linux and macOS Proxenos
-samples the process group and stops it after a sample above the limit, so a short peak between
-samples can pass. On Windows the job refuses an allocation above the limit, and the CLI may fail
-or carry on. Treat it as a guard against runaway growth, not as a hard ceiling.
+`memory_limit_bytes` is optional, and no limit applies without it.
+- On Linux and macOS, Proxenos samples the process group every 50 ms and stops it after a sample
+  above the limit. This is not a hard ceiling. A peak between samples, a short-lived child, a
+  descendant that left the group, or memory past the sampled member cap can go unseen.
+- On Windows, the job refuses an allocation above the limit, and the CLI may fail or carry on. The
+  notification is best effort, so a missed one can surface as `abnormal_exit` instead of
+  `memory_limit`.
 [Resource accounting](architecture.md#d18-what-a-delegation-used-is-accounted-and-may-be-limited)
 
 Call `await` with `handles` on the same connection. It waits up to 20 seconds. Repeat when the
@@ -73,18 +77,22 @@ on the delegate and its Iris session. [Iris progress](architecture.md#d16-progre
 ## Check subscription usage
 
 Call `usage` with `providers`, for example `{"providers": ["codex", "copilot"]}`. Each provider gets
-its own report with a `status`. Every provider except Codex also names its `source`. A status
+its own report with a `status`. A successful report from any provider except Codex also names
+its `source`. A status
 describes the evidence for the reading, such as `stale` after a reset or `freshness_unknown`
 without an observation time. It does not predict whether the next delegation will be accepted.
-Only a recent Copilot reading is marked `routable: true`. Codex reports carry no `routable` field,
-and every other provider reports `routable: false`. Treat those readings as advice.
+Only a Copilot report with status `available` is marked `routable: true`. That needs a future
+reset and a fresh, uncached snapshot. Codex reports carry no `routable` field, and every other
+report sets `routable: false`. Treat those readings as advice.
 
-Some reads start part of the provider's CLI:
+Every read runs a provider CLI command under a ten-second deadline, except a reused Kimi report.
+Codex starts its app server, and Copilot runs GitHub CLI. Some reads start more:
 - Claude and Antigravity rely on the CLI answering `/usage` locally. A CLI that changed this, or
   misreports its version, can spend a turn.
 - The Grok read may start the MCP servers configured for Grok.
 - The Kimi read starts Kimi's local server for one loopback request, and local processes can reach
-  its port during that time.
+  its port during that time. A successful Kimi report is reused for up to 60 seconds, or until a reset it names passes
+  (`reused: true`), and a reused report starts nothing.
 
 A failed read returns `status: "unavailable"` with a `reason`, and other providers in the same call
 are unaffected. [Usage readers](architecture.md#d9-usage-reads-subscription-metadata)
@@ -95,10 +103,10 @@ Check the result's top-level `failure`. A `null` value indicates success. Look a
 for whether Proxenos observed the failure or classified a provider report, and at `observed` and
 `reported` for supporting details. An MCP protocol error can arrive outside this result object.
 
-Read `not_claimed` with every result. It lists what Proxenos does not establish for that turn: for
+Read `not_claimed` with every delegation result. It lists what Proxenos does not establish for that turn: for
 example, that the provider followed its mode or role, or that a review established a verdict.
-`observed.access_mechanism` names the CLI's own permission flags. It does not describe what the
-provider's MCP servers or tools could do.
+`observed.access_mechanism` names the CLI's own permission flags, and is `null` when the CLI was
+never started. It does not describe what the provider's MCP servers or tools could do.
 
 | `failure.kind` | What it means |
 | --- | --- |
