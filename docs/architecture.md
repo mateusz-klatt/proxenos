@@ -761,7 +761,9 @@ stopped by Proxenos when the grace after its result line ends (D6,
 [ADR 009](adr/009-a-copilot-turn-ends-a-bounded-time-after-its-result-line.md)). A stop for a
 deadline, a cancellation or the memory limit is never a late exit. The turn then
 finishes with its answer and `failure: null`. The exit status stays in `observed.attempts`, the
-diagnostic says that Copilot exited after the turn and includes any stderr, and `not_claimed`
+diagnostic says that Copilot exited after the turn and includes any stderr. When stderr exceeded
+the capture limit, the diagnostic says so and leaves the excerpt out, because a truncated capture
+can cut a secret where no detector matches it; the sentence itself stays. `not_claimed`
 says that whether Copilot did any work after the turn is not known. In production runs the
 Copilot process was seen to exit 1 after the requested work, commits included, had been done. No
 native stdout of those runs was kept, so whether their terminal `result` reported `exitCode: 0`,
