@@ -698,6 +698,8 @@ fn an_ssh_file_token_store_line_in_agys_log_explains_a_sign_in_failure() {
         record.replace(".go:149]", ".go:x]"),
         // A header with a malformed clock.
         record.replace("10:57:27", "10-57-27"),
+        // An indented copy of the record.
+        format!("  {record}"),
         // A different message from the right source.
         record.replace("SSH session detected", "SSH session detected, or not"),
     ];
@@ -725,6 +727,11 @@ fn an_ssh_file_token_store_line_in_agys_log_explains_a_sign_in_failure() {
         "{hinted}"
     );
     assert_eq!(hinted["failure"]["source"], "reported", "{hinted}");
+    assert_eq!(
+        hinted["failure"]["message"], AUTHENTICATION_FAILURE_MESSAGE,
+        "{hinted}"
+    );
+    assert_eq!(hinted["observed"]["redacted"], true, "{hinted}");
     assert_eq!(
         hinted["reported"]["failure"]["message"], AUTHENTICATION_FAILURE_MESSAGE,
         "{hinted}"

@@ -224,14 +224,23 @@ fn is_file_token_store_record(line: &str) -> bool {
     let Some((header, message)) = line.split_once("] ") else {
         return false;
     };
-    let fields: Vec<&str> = header.split_ascii_whitespace().collect();
-    let [level_date, time, pid, source] = fields[..] else {
+    // agy starts its records at the line's first byte; an indented copy is a quote.
+    if message != FILE_TOKEN_STORE || header.trim_ascii() != header {
+        return false;
+    }
+    let mut fields = header.split_ascii_whitespace();
+    let (Some(level_date), Some(time), Some(pid), Some(source), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
         return false;
     };
     let date = level_date.strip_prefix(['I', 'W', 'E', 'F']).unwrap_or("");
     let (clock, micros) = time.split_once('.').unwrap_or_default();
-    message == FILE_TOKEN_STORE
-        && date.len() == 4
+    date.len() == 4
         && digits(date)
         && clock.len() == 8
         && clock.split(':').all(|part| part.len() == 2 && digits(part))
