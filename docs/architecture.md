@@ -201,9 +201,11 @@ their 2 KiB truncation. The detector also applies to `observed.failure.message`,
     required). Both checks run before the 2 KiB excerpt. Discovery marks prechecked probe
     excerpts `diagnostic_scanned` so cut identifiers are never rescanned at finalization; or
   - `from_truncated_capture` is `true` — set by delegation whenever `stdout` or `stderr` was cut at
-    the 4 MiB capture limit (`total > captured`) and the turn failed (`finished.code != Some(0)`,
-    `!report.completed`, or `report.failure.is_some()`) — or a failed version-probe stream was
-    truncated at the capture limit.
+    the 4 MiB capture limit (`total > captured`) and the turn failed (`finished.code != Some(0)`
+    without `report.accept_nonzero_exit`, `!report.completed`, or `report.failure.is_some()`) — or
+    a failed version-probe stream was truncated at the capture limit. A turn whose adapter
+    accepted a non-zero exit is not covered by this flag, so that adapter must leave a truncated
+    stream out of `reported.diagnostic`; the Copilot late exit does.
   Detector rules:
   - `http://` and `https://` URLs (including non-whitespace non-ASCII characters in the URL body,
     terminating at any Unicode whitespace) whose path or query contains `auth`, `login`, `oauth`,
