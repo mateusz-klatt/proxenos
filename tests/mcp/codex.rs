@@ -876,8 +876,9 @@ fn codex_leaves_its_stdin_notice_out_of_a_diagnostic() {
 
     // CRLF line ends, and a notice on a last line without a newline, are recognized too.
     let crlf = call(&mut server, "codex", json!({"prompt":"Reply with OK."}));
+    // The CRLF notice is dropped; D2's plain-text pass then removes the remaining CR.
     assert_eq!(
-        crlf["reported"]["diagnostic"], "transport dropped\r\n",
+        crlf["reported"]["diagnostic"], "transport dropped\n",
         "{crlf}"
     );
     let unterminated = call(&mut server, "codex", json!({"prompt":"Reply with OK."}));
