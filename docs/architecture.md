@@ -1169,15 +1169,18 @@ check with 2.9.0, the release it was measured on, and starts no server for an ol
   shapes. Each label ends with the zone the CLI used, in parentheses. Claude Code 2.1.337 on
   Windows ignored `TZ=UTC` on 2026-12-06 and named the host's IANA zone
   (`Dec 11, 8am (Europe/Budapest)`), while the same release on Linux printed `(UTC)`. That
-  Windows output was measured but not kept as a capture. The reader resolves the named zone
-  with the `chrono-tz` crate, a pure-Rust copy of the IANA time zone database compiled into the
-  binary. A zone name the database does not know leaves the reset null. A local time that a
-  daylight-saving change repeats is read as its earlier instant, and a local time the change
-  skips is null. The zone rules are those of the `chrono-tz` release Proxenos was built with,
-  so a zone whose rules changed after that release can be read with the old offset. For a
-  reset label with no year, it infers a year only if the resulting instant is within one
-  window of the current time, with minute precision. A named year must pass the same bound. A
-  reset beyond this bound, or a label in another shape, is reported as null.
+  Windows output was measured but not kept as a capture. The reader resolves the named zone with
+  the `jiff` crate and its bundled copy of the IANA time zone database (`jiff-tzdb`), compiled
+  into the binary on every platform, so it never reads the host's zone files. The earlier
+  `chrono-tz` was flagged unmaintained (RUSTSEC-2026-0555). A zone name the database does not know
+  leaves the reset null, and so do `Etc/Unknown` and `Factory`, which name no place and would
+  otherwise read as UTC. A local time that a daylight-saving change repeats is read as its earlier
+  instant, and a local time the change skips is null. The zone rules are those of the `jiff-tzdb`
+  release that `Cargo.lock` pins for the build, so a zone whose rules changed after that release
+  can be read with the old offset. For a reset label with no year, it infers a year only if the
+  resulting instant is within one window of the current time, with minute precision. A named year
+  must pass the same bound. A reset beyond this bound, or a label in another shape, is reported as
+  null.
   The earlier Windows capture reported session cost alone, which yields `no_windows`.
   The output gives no snapshot age, plan tier, or model prices.
   Proxenos discards the local activity breakdown and keeps the read inside the CLI, so it
