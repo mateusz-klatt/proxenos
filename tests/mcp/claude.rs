@@ -358,7 +358,7 @@ fn claude_starts_and_resumes_with_captured_fixtures_settings_effort_and_caveats(
             assert_eq!(
                 system,
                 format!(
-                    "Advise the caller and leave the workspace as you found it.\n\n{role}\n\n{instructions}"
+                    "Answer the request. Do not change files or run commands that change state.\n\n{role}\n\n{instructions}"
                 )
             );
             assert_eq!(args[args.len() - 2], "--");

@@ -482,7 +482,10 @@ impl Provider {
             }
         }
         let mut guidance = match settings.mode.as_str() {
-            "advisory" => "Advise the caller and leave the workspace as you found it.".to_owned(),
+            "advisory" => {
+                "Answer the request. Do not change files or run commands that change state."
+                    .to_owned()
+            }
             _ => "Carry out the requested changes and describe what you verified.".into(),
         };
         let role_text = settings.expert.as_deref().and_then(roles::text);

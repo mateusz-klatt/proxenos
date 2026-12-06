@@ -194,7 +194,7 @@ fn codex_starts_and_resumes_with_the_same_settings_and_exact_prompt() {
             assert_eq!(
                 guidance,
                 format!(
-                    "Advise the caller and leave the workspace as you found it.\n\n{role}\n\n{instructions}"
+                    "Answer the request. Do not change files or run commands that change state.\n\n{role}\n\n{instructions}"
                 )
             );
         } else {
