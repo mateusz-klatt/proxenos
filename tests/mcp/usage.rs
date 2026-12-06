@@ -1374,7 +1374,7 @@ fn usage_refuses_unified_grok_output_outside_the_measured_shape() {
         .iter()
         .map(|stdout| json!({"stdout": stdout}))
         .collect();
-    // An unknown plan name is left out, and the window is still read.
+    // An unknown plan name is reported as "other", and the window is still read.
     steps.push(json!({"stdout": changed("plan", json!("Enterprise"))}));
     // A failed read reports no window.
     steps.push(json!({"stderr": "Error: Not signed in.", "code": 1}));
@@ -1387,10 +1387,35 @@ fn usage_refuses_unified_grok_output_outside_the_measured_shape() {
     }
     let unknown_plan = usage(&mut server, json!({"providers":["grok"]}));
     let mut expected = unified_grok_report(&capture.to_string());
-    expected["plan"] = Value::Null;
+    expected["plan"] = json!("other");
     assert_eq!(unknown_plan["grok"], expected);
     let failed = usage(&mut server, json!({"providers":["grok"]}));
     assert_eq!(failed["grok"]["status"], "unavailable", "{failed}");
     assert_eq!(failed["grok"]["reason"], "unavailable", "{failed}");
     fleet.assert_steps_remaining("grok", 0);
+}
+
+#[test]
+fn usage_marks_a_unified_grok_window_stale_only_after_its_reset() {
+    let capture: Value = serde_json::from_str(include_str!(
+        "../fixtures/grok/captured-unified-2.0.13-usage-2026-12-06.stdout.json"
+    ))
+    .unwrap();
+    let with_reset = |reset: &str| {
+        let mut changed = capture.clone();
+        changed["resetsAt"] = json!(reset);
+        changed.to_string()
+    };
+    let past = with_reset("2001-01-01T00:00:00Z");
+    let future = with_reset("2999-01-01T00:00:00Z");
+    let fleet = Fleet::new(&["grok"]);
+    stub_version(&fleet, "grok", super::grok::UNIFIED_2013_VERSION);
+    fleet.script("grok", json!([{"stdout": past}, {"stdout": future}]));
+    let mut server = fleet.server("kimi");
+    let stale = usage(&mut server, json!({"providers":["grok"]}));
+    assert_eq!(stale["grok"]["status"], "stale", "{stale}");
+    assert_eq!(stale["grok"], unified_grok_report(&past));
+    let open = usage(&mut server, json!({"providers":["grok"]}));
+    assert_eq!(open["grok"]["status"], "freshness_unknown", "{open}");
+    assert_eq!(open["grok"], unified_grok_report(&future));
 }

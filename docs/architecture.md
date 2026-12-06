@@ -774,7 +774,7 @@ On 2026-12-05, Unified 2.0.13 build `c886b8920efa` completed the same start, rep
 error cases against a local endpoint on WSL x86_64, with the same JSON keys and error texts as
 2.0.9. Proxenos applies the same checks to this exact build. A signed-in hosted start and
 reply on `grok-4.7-low-fast` also completed with the same result fields plus a `thought`
-field that Proxenos ignores. Reading its `grok usage --json` output is tracked in #104.
+field that Proxenos ignores. `usage` reads its `grok usage --json` output (D9).
 [Unified 2.0.13 captures](../tests/fixtures/grok/README.md#local-model-start-and-resume-on-unified-2013)
 
 Windows launcher resolution still follows D7. The Unified wrapper behavior on Windows remains
@@ -1182,7 +1182,7 @@ check with 2.9.0, the release it was measured on, and starts no server for an ol
   weekly `credits` window with `source: "grok_usage_json"` and `routable: false`. Another
   status or period, a partial failure, a percentage outside 0 to 100 or an unreadable reset
   time returns `invalid_report`, and a failed command returns `unavailable`. A plan name other
-  than the measured `Super` is reported as null. The output has no observation timestamp, so the
+  than the measured `Super` is reported as `other`. The output has no observation timestamp, so the
   window is `freshness_unknown` until its reset passes and `stale` after. The other measured
   Unified builds return `unavailable` with reason `unmeasured_unified_usage` without launching
   an account command ([issue #104](https://github.com/mateusz-klatt/proxenos/issues/104)).
