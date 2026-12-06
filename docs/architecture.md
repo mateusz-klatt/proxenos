@@ -200,9 +200,11 @@ their 2 KiB truncation. The detector also applies to `observed.failure.message`,
     required). Both checks run before the 2 KiB excerpt. Discovery marks prechecked probe
     excerpts `diagnostic_scanned` so cut identifiers are never rescanned at finalization; or
   - `from_truncated_capture` is `true` — set by delegation whenever `stdout` or `stderr` was cut at
-    the 4 MiB capture limit (`total > captured`) and the turn failed (`finished.code != Some(0)`,
-    `!report.completed`, or `report.failure.is_some()`) — or a failed version-probe stream was
-    truncated at the capture limit.
+    the 4 MiB capture limit (`total > captured`) and the turn failed (`finished.code != Some(0)`
+    without `report.accept_nonzero_exit`, `!report.completed`, or `report.failure.is_some()`) — or
+    a failed version-probe stream was truncated at the capture limit. A turn whose adapter
+    accepted a non-zero exit is not covered by this flag, so that adapter must leave a truncated
+    stream out of `reported.diagnostic`; the Copilot late exit does.
   Detector rules:
   - `http://` and `https://` URLs (including non-whitespace non-ASCII characters in the URL body,
     terminating at any Unicode whitespace) whose path or query contains `auth`, `login`, `oauth`,
@@ -736,7 +738,9 @@ no turn, and an error without text never clears an earlier one. Stderr must matc
 error. The process must then exit by itself, not be stopped by Proxenos for a deadline,
 cancellation or memory limit, with an ordinary non-zero status from 1 to 128. The turn then
 finishes with its answer and `failure: null`. The exit status stays in `observed.attempts`, the
-diagnostic says that Copilot exited after the turn and includes any stderr, and `not_claimed`
+diagnostic says that Copilot exited after the turn and includes any stderr. When stderr exceeded
+the capture limit, the diagnostic says so and leaves the excerpt out, because a truncated capture
+can cut a secret where no detector matches it; the sentence itself stays. `not_claimed`
 says that whether Copilot did any work after the turn is not known. In production runs the
 Copilot process was seen to exit 1 after the requested work, commits included, had been done. No
 native stdout of those runs was kept, so whether their terminal `result` reported `exitCode: 0`,

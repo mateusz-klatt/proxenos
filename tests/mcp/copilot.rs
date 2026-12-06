@@ -1044,3 +1044,37 @@ fn a_memory_limit_stop_after_a_reported_success_is_never_a_late_exit() {
         "{over}"
     );
 }
+
+#[test]
+fn a_late_exit_with_oversized_stderr_keeps_its_sentence_and_leaves_the_excerpt_out() {
+    let fleet = Fleet::new(&["copilot"]);
+    let stderr = "shutdown noise\n".repeat((4 << 20) / 15 + 64);
+    fleet.script(
+        "copilot",
+        json!([{"code":1,"stdout":completed_turn(&[], 0),"stderr":stderr}]),
+    );
+    let mut server = fleet.server("codex");
+    let kept = call(&mut server, "copilot", json!({"prompt":"check"}));
+    assert!(kept["failure"].is_null(), "{kept}");
+    assert_eq!(kept["observed"]["state"], "finished", "{kept}");
+    assert_eq!(kept["reported"]["content"], "Done.", "{kept}");
+    assert_eq!(
+        kept["reported"]["diagnostic"],
+        "Copilot exited with status 1 after it reported a completed turn. Its standard error exceeded the capture limit and is not shown.",
+        "{kept}"
+    );
+    assert_eq!(kept["observed"]["redacted"], false, "{kept}");
+    assert!(
+        kept["observed"]["attempts"][0]["stderr_bytes"]
+            .as_u64()
+            .unwrap()
+            > 4 << 20,
+        "{kept}"
+    );
+    assert!(
+        kept["not_claimed"]
+            .to_string()
+            .contains("Whether it did any work after that turn"),
+        "{kept}"
+    );
+}
