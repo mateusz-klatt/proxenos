@@ -25,7 +25,7 @@ pub(crate) use grok::SPEC as GROK;
 pub(crate) use kimi::SPEC as KIMI;
 pub(crate) use version::{
     GROK_UNIFIED_VERSIONS, VersionFormat, VersionMismatch, VersionSignature,
-    identify as identify_version,
+    grok_unified_from_baseline, identify as identify_version,
 };
 
 pub const ALL: &[Provider] = &[

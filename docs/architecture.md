@@ -1032,11 +1032,15 @@ ignored for identity. The six provider recognisers match case-sensitive shapes a
 | Kimi | Three dot-separated decimal components (captured `2.8.1`) with optional prerelease and build suffixes (unmeasured) |
 | Claude Code | Three dot-separated decimal components with ` (Claude Code)` suffix (captured `2.1.333 (Claude Code)`; prerelease/build suffixes unmeasured) |
 | GitHub Copilot CLI | `GitHub Copilot CLI ` followed by a digit (captured `GitHub Copilot CLI 1.0.117.`) |
-| Grok | `grok ` followed by a digit without `[unified]` (such as `1.0.92`), or the measured `grok 2.0.7 (11c359439e88, public 1.0.98) [unified]`, `grok 2.0.9 (a43f92cc35ed, public 1.0.100) [unified]` and `grok 2.0.13 (c886b8920efa, public 1.0.104) [unified]` lines |
+| Grok | `grok ` followed by a digit without `[unified]` (such as `1.0.92`), the measured `grok 2.0.7 (11c359439e88, public 1.0.98) [unified]` and `grok 2.0.9 (a43f92cc35ed, public 1.0.100) [unified]` lines, or a `[unified]` line whose `X.Y.Z` release is 2.0.13 or later (measured `grok 2.0.13 (c886b8920efa, public 1.0.104) [unified]`; ADR 010) |
 
 A match for another provider's distinctive signature takes priority over an ambiguous bare
-version. Grok version lines with a standalone `[unified]` token require one of the exact measured lines above.
-Other recognised Unified build lines fail as unmeasured CLI generations (issue #106).
+version. Grok version lines with a standalone `[unified]` token require one of the two exact
+measured lines above, or a plain `X.Y.Z` release of 2.0.13 or later, compared as numbers
+([ADR 010](adr/010-grok-unified-releases-from-the-last-measured-one.md)). A later release is read by
+the rules measured on 2.0.13. A later release that keeps that output shape but changes its meaning
+is not detected. Other recognised Unified build lines, including earlier releases and
+prereleases, fail as unmeasured CLI generations (issue #106).
 A missing, unmeasured-generation, or mismatched version fails with kind `launch`. The failure names
 the expected CLI and identifies the other product when a foreign signature matches (or `#106` for
 the unified CLI generation), with an excerpt subject to D2 redaction. Delegation does not remember
@@ -1221,7 +1225,7 @@ check with 2.9.0, the release it was measured on, and starts no server for an ol
   has elapsed. Both set `source: "grok_acp_billing"` and `routable: false`. ACP errors
   -32000 and -32601 return `unavailable` with reasons `authentication` and
   `method_not_found` and fixed diagnostics. `usage` checks the Grok build with `--version`.
-  On Unified 2.0.13 build `c886b8920efa` it runs `grok usage --json` from an empty temporary
+  On Unified 2.0.13 and later releases (ADR 010) it runs `grok usage --json` from an empty temporary
   directory with standard input closed, under D6 and the usage deadline. On WSL on 2026-12-05
   and 2026-12-06 that command exited 0 in about 3.4 seconds with an empty stderr, without a
   model turn. It printed one JSON object with status `ok`, the plan name, a `weekly` period, the
@@ -1231,8 +1235,10 @@ check with 2.9.0, the release it was measured on, and starts no server for an ol
   status or period, a partial failure, a percentage outside 0 to 100 or an unreadable reset
   time returns `invalid_report`, and a failed command returns `unavailable`. A plan name other
   than the measured `Super` is reported as `other`. The output has no observation timestamp, so the
-  window is `freshness_unknown` until its reset passes and `stale` after. The other measured
-  Unified builds return `unavailable` with reason `unmeasured_unified_usage` without launching
+  window is `freshness_unknown` until its reset passes and `stale` after. Only 2.0.13 build
+  `c886b8920efa` was measured. Later releases are read with the same parser, so a changed shape
+  returns `invalid_report`, but a changed meaning would not be noticed. The other measured
+  Unified builds, 2.0.7 and 2.0.9, return `unavailable` with reason `unmeasured_unified_usage` without launching
   an account command ([issue #104](https://github.com/mateusz-klatt/proxenos/issues/104)).
   [Grok CLI reference](https://docs.x.ai/build/cli/reference)
 - Kimi Code 2.9.0 on Linux printed one ready line for `kimi web --json --port 0`, run from an
