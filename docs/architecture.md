@@ -1994,7 +1994,9 @@ starting at the low end because a longer wait can run past the limit that a clie
 with for one call (the shortest default that a client's documentation gives is 60 seconds).
 
 Full background results are kept in process memory for up to 30 minutes from completion, up to 16
-results and 1 MiB of serialized result JSON. The newest result can exceed the byte limit on its
+results and 1 MiB of serialized result JSON. The `await` tool description states these limits, and
+a `wait: false` handoff returns `result_retention_ms` (1,800,000), the time from completion within
+which to collect the result. Capacity can shorten it (#176). The newest result can exceed the byte limit on its
 own. On completion and on lookup, the server evicts the oldest eligible results first. When a
 result is evicted, `await` reports `expired` with a tombstone containing `provider`,
 `terminal_state`, `failure_kind`, `failure_reason`, `finished_at_ms`, `thread_id`, and `reason`. `finished_at_ms` is
@@ -2028,8 +2030,8 @@ call reports a timeout without launching the provider. A blocking preflight work
 later under the server's shutdown budget. Once preflight has finished, a delegation that
 completes within the foreground wait returns its full envelope directly. It never uses the
 background result cache. At the limit, a live delegation takes a background handle
-(`schema_version`, `handle`, `state: "running"`, `provider`, `wait_limit_ms`, and `reason`) and
-continues under its original `timeout_ms` deadline. A rejected handoff cancels and drains
+(`schema_version`, `handle`, `state: "running"`, `provider`, `wait_limit_ms`,
+`result_retention_ms`, and `reason`) and continues under its original `timeout_ms` deadline. A rejected handoff cancels and drains
 the delegation before reporting the failure.
 
 The request's cancellation and foreground panic handling apply until handoff. The client can

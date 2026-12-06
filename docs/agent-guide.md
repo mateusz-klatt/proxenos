@@ -45,7 +45,8 @@ delegation is still `running`, and collect the returned result when it finishes.
 delegation, call `cancel` with `handle`. Cancelling a wait only stops the current `await` call.
 
 Collect results promptly. The server retains completed bodies for up to 30 minutes subject to
-capacity. An `expired` result may include a `tombstone` with the terminal state and thread ID.
+capacity. The handoff's `result_retention_ms` gives that 30-minute bound; capacity can still
+shorten it. An `expired` result may include a `tombstone` with the terminal state and thread ID.
 After reconnecting to a new server process, old handles are `unknown`.
 
 Use `reported.thread_id` with the same provider's `-reply` tool. A handle is for collecting the
