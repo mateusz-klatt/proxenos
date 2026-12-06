@@ -420,7 +420,6 @@ impl Registry {
                 result.report.from_truncated_capture = true;
             }
             if (finished.code != Some(0) || !result.report.completed)
-                && !finished.stderr.head().is_empty()
                 && result.report.diagnostic.is_none()
                 && !result
                     .report
@@ -428,8 +427,8 @@ impl Registry {
                     .as_ref()
                     .is_some_and(|failure| failure.kind == FailureKind::Authentication)
             {
-                result.report.diagnostic =
-                    Some(String::from_utf8_lossy(finished.stderr.head()).into_owned());
+                let stderr = without_notices(finished.stderr.head(), p.stderr_notices);
+                result.report.diagnostic = Some(stderr).filter(|stderr| !stderr.is_empty());
             }
             match finished.ending {
                 #[cfg(unix)]
@@ -1081,6 +1080,14 @@ async fn launch(
         deadline: remaining,
         cli_timeout_ms: command.cli_timeout_ms,
     })
+}
+
+/// Stderr without the whole lines that the provider prints whatever the outcome.
+fn without_notices(head: &[u8], notices: &[&str]) -> String {
+    String::from_utf8_lossy(head)
+        .split_inclusive('\n')
+        .filter(|line| !notices.contains(&line.trim_end_matches(['\r', '\n'])))
+        .collect()
 }
 
 pub(crate) fn env_remove() -> Vec<OsString> {
