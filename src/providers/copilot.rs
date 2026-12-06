@@ -329,13 +329,15 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
             };
             // A truncated capture can cut a secret where no detector matches it, so its excerpt
             // is left out instead of having it withhold the sentence above.
-            let stderr = String::from_utf8_lossy(run.stderr.head());
             if run.stderr.truncated() {
                 diagnostic
                     .push_str(" Its standard error exceeded the capture limit and is not shown.");
-            } else if !stderr.trim().is_empty() {
-                diagnostic.push('\n');
-                diagnostic.push_str(&stderr);
+            } else {
+                let stderr = String::from_utf8_lossy(run.stderr.head());
+                if !stderr.trim().is_empty() {
+                    diagnostic.push('\n');
+                    diagnostic.push_str(&stderr);
+                }
             }
             report.diagnostic = Some(diagnostic);
         }
