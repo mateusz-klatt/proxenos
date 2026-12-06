@@ -377,7 +377,7 @@ impl Envelope {
         self.observed["redacted"] = json!(self.redacted);
         if self.report.accept_nonzero_exit && self.observed_failure.is_none() {
             self.not_claimed.push(
-                "The provider exited with a non-zero status after it reported a completed turn. Whether it did any work after that turn, such as hooks, cleanup or saving its session, is not known.",
+                "The provider exited with a non-zero status, or was stopped while still running, after it reported a completed turn. Whether it did any work after that turn, such as hooks, cleanup or saving its session, is not known.",
             );
         }
         self.not_claimed.extend_from_slice(self.access_not_claimed);

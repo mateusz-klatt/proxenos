@@ -1105,6 +1105,12 @@ fn a_copilot_that_lingers_after_a_successful_result_is_stopped_and_keeps_its_tur
         diagnostic.starts_with("Copilot was still running after its result line"),
         "{result}"
     );
+    assert!(
+        result["not_claimed"]
+            .to_string()
+            .contains("or was stopped while still running, after it reported a completed turn"),
+        "{result}"
+    );
     // The group or job was stopped: the leader and its descendant are gone.
     let attempt = &result["observed"]["attempts"][0];
     #[cfg(unix)]

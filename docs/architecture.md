@@ -888,7 +888,8 @@ Across the six providers, `reported.model`, `reported.usage`, and `reported.sess
   and kills the remaining group or job members. The result keeps the child's exit status and
   the time of the last read from either stream, including bytes beyond the capture limit.
   A provider can declare the complete stdout line its CLI writes last. Only Copilot does, with
-  its `result` object. Once that line is read, the leader has ten seconds to exit, after which
+  the `result` object of its main session; a subagent's or a tool's nested result does not
+  count. Once that line is read, the leader has ten seconds to exit, after which
   Proxenos stops the group or job as on a deadline. The turn is finished only if Copilot's own
   evidence shows a completed answer and a successful result; otherwise the stop is an abnormal
   exit. A leader still doing useful work after its result line is stopped all the same
@@ -1870,7 +1871,8 @@ startup, and Windows SmartScreen.
   component sends the signal was not determined. It was measured on 2026-11-25 at
   14 to 21 failing runs in 30 to 50, with the stub unsigned or signed ad hoc, and was not
   reproduced outside `cargo test`. Proxenos does send SIGKILL in three cases: when it stops a child
-  after a deadline or a cancellation, which ends as `timed_out` or `cancelled`; when it clears a
+  after a deadline, a cancellation or the grace after a terminal line, which ends as
+  `timed_out`, `cancelled` or `after_terminal_line`; when it clears a
   group whose leader has already exited; and when a supervision is abandoned, which returns no
   result at all. None of these applies to the failures: the stub died 3 to 561 ms after spawn, as
   `exited` with signal 9, well before any deadline. Adding the terminal to System Settings →
