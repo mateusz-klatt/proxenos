@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt};
-#[cfg(feature = "test-tools")]
 use tokio::sync::Notify;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -23,6 +22,12 @@ use crate::platform;
 
 /// How long a descendant may hold the pipes after the child exits or its group is stopped.
 const DRAIN: Duration = Duration::from_secs(2);
+/// How long a leader may keep running after the terminal line its provider declares (ADR 009).
+pub const TERMINAL_EXIT_GRACE: Duration = Duration::from_secs(10);
+/// A provider's test for its CLI's last stdout line, given the line without its newline.
+pub type TerminalLine = fn(&[u8]) -> bool;
+/// Longer lines are not checked against a provider's terminal-line test.
+const TERMINAL_LINE_LIMIT: usize = 64 << 10;
 pub const CAPTURE_LIMIT: usize = 4 << 20;
 const CAPTURE_HEAD: usize = CAPTURE_LIMIT / 4;
 
@@ -54,6 +59,9 @@ pub struct Launch {
     pub temporary_files: Vec<cleanup::TemporaryFile>,
     /// Optional per-host provider lock held by the launch worker and reaper through confirmed exit.
     pub host_lock: Option<HostLockHold>,
+    /// The provider's test for the complete stdout line its CLI writes last (ADR 009). Once
+    /// that line is read, the leader has [`TERMINAL_EXIT_GRACE`] to exit before it is stopped.
+    pub terminal_line: Option<TerminalLine>,
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +75,8 @@ pub enum Ending {
     Exited,
     TimedOut,
     Cancelled,
+    /// Stopped because the leader still ran when the grace after its terminal line ended.
+    AfterTerminalLine,
     #[cfg(unix)]
     MemoryLimit,
 }
@@ -91,6 +101,7 @@ impl Ending {
             Self::Cancelled => "cancelled",
             #[cfg(unix)]
             Self::MemoryLimit => "memory_limit",
+            Self::AfterTerminalLine => "after_terminal_line",
         }
     }
 }
@@ -191,12 +202,14 @@ impl Captured {
         mut pipe: impl AsyncRead + Unpin,
         capture: CaptureMode,
         started: Instant,
+        terminal: Option<(TerminalLine, &Notify)>,
         #[cfg(feature = "test-tools")] ready: Option<&Notify>,
     ) -> io::Result<()> {
         let (head_len, limit) = match capture {
             CaptureMode::Head(limit) => (limit, limit),
             CaptureMode::HeadAndTail => (CAPTURE_HEAD, CAPTURE_LIMIT),
         };
+        let mut lines = terminal.map(|(test, seen)| (LineWatch::new(test), seen));
         let mut chunk = [0; 8192];
         loop {
             let count = pipe.read(&mut chunk).await?;
@@ -206,11 +219,74 @@ impl Captured {
             }
             self.last_output = Some(started.elapsed());
             self.append(&chunk[..count], head_len, limit);
+            if let Some((watch, seen)) = &mut lines
+                && watch.feed(&chunk[..count])
+            {
+                seen.notify_one();
+            }
             #[cfg(feature = "test-tools")]
             if let Some(ready) = ready {
                 ready.notify_one();
             }
         }
+    }
+}
+
+fn terminal_exit_grace() -> Duration {
+    #[cfg(feature = "test-tools")]
+    if let Some(ms) = std::env::var("PROXENOS_TEST_TERMINAL_EXIT_GRACE_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    TERMINAL_EXIT_GRACE
+}
+
+/// Finds the first complete stdout line that passes a provider's terminal-line test.
+struct LineWatch {
+    test: TerminalLine,
+    line: Vec<u8>,
+    overlong: bool,
+    seen: bool,
+}
+
+impl LineWatch {
+    fn new(test: TerminalLine) -> Self {
+        Self {
+            test,
+            line: Vec::new(),
+            overlong: false,
+            seen: false,
+        }
+    }
+
+    /// Whether this data completes the first terminal line.
+    fn feed(&mut self, data: &[u8]) -> bool {
+        if self.seen {
+            return false;
+        }
+        for piece in data.split_inclusive(|&byte| byte == b'\n') {
+            let (body, ended) = match piece.strip_suffix(b"\n") {
+                Some(body) => (body, true),
+                None => (piece, false),
+            };
+            self.overlong |= self.line.len() + body.len() > TERMINAL_LINE_LIMIT;
+            if self.overlong {
+                self.line.clear();
+            } else {
+                self.line.extend_from_slice(body);
+            }
+            if ended {
+                self.seen = !self.overlong && (self.test)(&self.line);
+                self.line.clear();
+                self.overlong = false;
+                if self.seen {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -400,6 +476,7 @@ async fn run_inner(
     );
     #[cfg(feature = "test-tools")]
     let deadline_ready = Notify::new();
+    let terminal_seen = Notify::new();
     let ((ending, watch_error), read_error) = {
         let read = async {
             let (out, err) = tokio::join!(
@@ -407,6 +484,7 @@ async fn run_inner(
                     out,
                     launch.capture,
                     started,
+                    launch.terminal_line.map(|test| (test, &terminal_seen)),
                     #[cfg(feature = "test-tools")]
                     expire_after_stdout.then_some(&deadline_ready),
                 ),
@@ -414,6 +492,7 @@ async fn run_inner(
                     err,
                     launch.capture,
                     started,
+                    None,
                     #[cfg(feature = "test-tools")]
                     None,
                 )
@@ -427,6 +506,14 @@ async fn run_inner(
                 return;
             }
             tokio::time::sleep_until(launch.deadline.into()).await;
+        };
+        // Without a declared terminal line, this never ends the wait.
+        let after_terminal = async {
+            if launch.terminal_line.is_none() {
+                std::future::pending::<()>().await;
+            }
+            terminal_seen.notified().await;
+            tokio::time::sleep(terminal_exit_grace()).await;
         };
         let watch = async {
             let outcome = {
@@ -459,6 +546,7 @@ async fn run_inner(
                     },
                     () = cancel.cancelled() => Ok(Ending::Cancelled),
                     () = expires => Ok(Ending::TimedOut),
+                    () = after_terminal => Ok(Ending::AfterTerminalLine),
                 }
             };
             if let Ok(ending) = outcome
@@ -541,4 +629,35 @@ async fn run_inner(
         test_deadline: deadline,
         accounting,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LineWatch, TERMINAL_LINE_LIMIT};
+
+    fn is_end(line: &[u8]) -> bool {
+        line == b"end"
+    }
+
+    #[test]
+    fn a_terminal_line_is_found_across_reads_and_only_once() {
+        let mut watch = LineWatch::new(is_end);
+        assert!(!watch.feed(b"first\nen"));
+        assert!(watch.feed(b"d\nmore"));
+        assert!(!watch.feed(b"\nend\n"));
+    }
+
+    #[test]
+    fn a_line_must_be_complete_and_short_enough_to_check() {
+        let mut watch = LineWatch::new(is_end);
+        // Without its newline, the line is not complete.
+        assert!(!watch.feed(b"end"));
+        assert!(!watch.feed(b"x\n"));
+        // A line over the limit is skipped, even if it ends like the terminal line.
+        let long = vec![b'x'; TERMINAL_LINE_LIMIT + 1];
+        assert!(!watch.feed(&long));
+        assert!(!watch.feed(b"end\n"));
+        // The next line is checked again.
+        assert!(watch.feed(b"end\n"));
+    }
 }

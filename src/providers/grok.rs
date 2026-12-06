@@ -42,6 +42,7 @@ pub(crate) const SPEC: Provider = Provider {
         ),
         not_claimed: INTERRUPTED_TURN_HISTORY,
     }),
+    terminal_line: None,
     ..super::full_access_print! {
         name: "grok",
         version: VersionFormat {

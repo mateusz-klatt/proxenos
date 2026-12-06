@@ -733,8 +733,10 @@ main-session events count toward it. A `session.start` or `result` ends the turn
 last line of intact stdout must be the main session's `result`, confirming the session UUID with
 `exitCode: 0`. The final turn must have no main-session error with text, including one that names
 no turn, and an error without text never clears an earlier one. Stderr must match no recognized
-error. The process must then exit by itself, not be stopped by Proxenos for a deadline,
-cancellation or memory limit, with an ordinary non-zero status from 1 to 128. The turn then
+error. The process must then exit by itself with an ordinary non-zero status from 1 to 128, or be
+stopped by Proxenos when the grace after its result line ends (D6,
+[ADR 009](adr/009-a-copilot-turn-ends-a-bounded-time-after-its-result-line.md)). A stop for a
+deadline, a cancellation or the memory limit is never a late exit. The turn then
 finishes with its answer and `failure: null`. The exit status stays in `observed.attempts`, the
 diagnostic says that Copilot exited after the turn and includes any stderr, and `not_claimed`
 says that whether Copilot did any work after the turn is not known. In production runs the
@@ -887,6 +889,13 @@ Across the six providers, `reported.model`, `reported.usage`, and `reported.sess
   a descendant gets up to two more seconds to finish writing. Proxenos then closes its readers
   and kills the remaining group or job members. The result keeps the child's exit status and
   the time of the last read from either stream, including bytes beyond the capture limit.
+  A provider can declare the complete stdout line its CLI writes last. Only Copilot does, with
+  the `result` object of its main session; a subagent's or a tool's nested result does not
+  count. Once that line is read, the leader has ten seconds to exit, after which
+  Proxenos stops the group or job as on a deadline. The turn is finished only if Copilot's own
+  evidence shows a completed answer and a successful result; otherwise the stop is an abnormal
+  exit. A leader still doing useful work after its result line is stopped all the same
+  ([ADR 009](adr/009-a-copilot-turn-ends-a-bounded-time-after-its-result-line.md)).
 
   For provider turns, each stream is contiguous through 4 MiB. Above that limit, a ring buffer
   keeps the last 3 MiB alongside the first 1 MiB. The result records the elision for each stream
@@ -1873,7 +1882,8 @@ startup, and Windows SmartScreen.
   component sends the signal was not determined. It was measured on 2026-11-25 at
   14 to 21 failing runs in 30 to 50, with the stub unsigned or signed ad hoc, and was not
   reproduced outside `cargo test`. Proxenos does send SIGKILL in three cases: when it stops a child
-  after a deadline or a cancellation, which ends as `timed_out` or `cancelled`; when it clears a
+  after a deadline, a cancellation or the grace after a terminal line, which ends as
+  `timed_out`, `cancelled` or `after_terminal_line`; when it clears a
   group whose leader has already exited; and when a supervision is abandoned, which returns no
   result at all. None of these applies to the failures: the stub died 3 to 561 ms after spawn, as
   `exited` with signal 9, well before any deadline. Adding the terminal to System Settings →

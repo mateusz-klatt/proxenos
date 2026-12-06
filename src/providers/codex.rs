@@ -48,6 +48,7 @@ pub(crate) const SPEC: Provider = Provider {
     completion_evidence: CompletionEvidence::Tail,
     interrupted_start_notes: None,
     interrupted_reply_notes: None,
+    terminal_line: None,
     prepare,
     argv,
     parse,

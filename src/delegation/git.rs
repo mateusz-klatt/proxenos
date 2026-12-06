@@ -158,6 +158,7 @@ pub(super) async fn snapshot(
             capture: CaptureMode::Head(LIMIT),
             temporary_files: Vec::new(),
             host_lock: None,
+            terminal_line: None,
         }
     };
     let query = launch(

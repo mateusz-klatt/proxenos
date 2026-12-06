@@ -653,3 +653,48 @@ mod platform {
         assert_eq!(result["code"], 31);
     }
 }
+
+/// A server whose grace after a terminal line is short (ADR 009).
+fn server_with_short_terminal_grace() -> Server {
+    let mut command = Server::command(&["mcp", "--client", "claude"]);
+    command.env("PROXENOS_TEST_TERMINAL_EXIT_GRACE_MS", "500");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    server
+}
+
+#[test]
+fn a_child_that_lingers_after_its_terminal_line_is_stopped_with_its_group() {
+    let directory = Directory::new();
+    let grandchild = directory.0.join("grandchild");
+    let mut args = launch(json!([
+        "out:first",
+        "out:proxenos test terminal line",
+        format!("quiet-grandchild:{}", grandchild.display()),
+        "sleep:60000"
+    ]));
+    args["terminal_line"] = json!(true);
+    let mut server = server_with_short_terminal_grace();
+    server.start_call(1, "test_run", args);
+    let file = lock_file(&grandchild);
+    let result = finished(&server.response(1));
+    assert_eq!(result["ending"], "after_terminal_line", "{result}");
+    assert!(result["elapsed_ms"].as_u64().unwrap() < 30_000, "{result}");
+    assert_eq!(result["stdout"], "first\nproxenos test terminal line\n");
+    #[cfg(unix)]
+    assert_eq!(result["signal"], libc::SIGTERM);
+    #[cfg(windows)]
+    assert_eq!(result["code"], 1);
+    // The descendant was stopped with the leader, by its group or job.
+    wait_for("the descendant survived the stop", || is_free(&file));
+}
+
+#[test]
+fn a_child_that_exits_after_its_terminal_line_keeps_its_status() {
+    let mut args = launch(json!(["out:proxenos test terminal line", "exit:3"]));
+    args["terminal_line"] = json!(true);
+    let mut server = server_with_short_terminal_grace();
+    let result = finished(&server.call(1, "test_run", args));
+    assert_eq!(result["ending"], "exited", "{result}");
+    assert_eq!(result["code"], 3);
+}

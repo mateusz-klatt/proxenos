@@ -370,6 +370,7 @@ async fn probe(
         capture: CaptureMode::Head(CAPTURE_LIMIT),
         temporary_files: Vec::new(),
         host_lock: None,
+        terminal_line: None,
     };
     let outcome = supervise::run(launch, cancel, activity).await;
     probe_result(

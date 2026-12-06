@@ -1044,3 +1044,184 @@ fn a_memory_limit_stop_after_a_reported_success_is_never_a_late_exit() {
         "{over}"
     );
 }
+
+/// A server whose grace after a terminal line is short, so the tests below stay quick.
+fn server_with_short_grace(fleet: &Fleet, client: &str) -> crate::common::Server {
+    let mut command = fleet.command(client);
+    command.env("PROXENOS_TEST_TERMINAL_EXIT_GRACE_MS", "300");
+    let mut server = crate::common::Server::start_command(command);
+    server.initialize("2025-11-25");
+    server
+}
+
+fn assert_released(lock: &std::path::Path) {
+    let witness = std::fs::File::options().write(true).open(lock).unwrap();
+    let until = std::time::Instant::now() + crate::common::WAIT;
+    while witness.try_lock().is_err() {
+        assert!(
+            std::time::Instant::now() < until,
+            "{} stayed locked",
+            lock.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Copilot writes its result line and stays alive, with a descendant that holds the pipes, as
+/// it did while MCP servers it had started were still running (#133).
+fn lingering_step(fleet: &Fleet, stdout: &str) -> (Value, [std::path::PathBuf; 2]) {
+    let leader = fleet.root.join("leader.lock");
+    let descendant = fleet.root.join("descendant.lock");
+    let step = json!({
+        "stdout": stdout,
+        "hold_file": leader,
+        "pipe_holding_descendant": descendant,
+        "sleep_ms": 60_000
+    });
+    (step, [leader, descendant])
+}
+
+#[test]
+fn a_copilot_that_lingers_after_a_successful_result_is_stopped_and_keeps_its_turn() {
+    let fleet = Fleet::new(&["copilot"]);
+    let (step, locks) = lingering_step(&fleet, START);
+    fleet.script("copilot", json!([step]));
+    let mut server = server_with_short_grace(&fleet, "codex");
+    let started = std::time::Instant::now();
+    let result = call(&mut server, "copilot", json!({"prompt":"check"}));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "the call waited for the stub's minute"
+    );
+    assert_eq!(result["observed"]["state"], "finished", "{result}");
+    assert!(result["failure"].is_null(), "{result}");
+    assert_eq!(result["reported"]["thread_id"], SESSION);
+    assert_eq!(
+        result["reported"]["content"],
+        "Deterministic fixture answer."
+    );
+    let diagnostic = result["reported"]["diagnostic"].as_str().unwrap();
+    assert!(
+        diagnostic.starts_with("Copilot was still running after its result line"),
+        "{result}"
+    );
+    assert!(
+        result["not_claimed"]
+            .to_string()
+            .contains("or was stopped while still running, after it reported a completed turn"),
+        "{result}"
+    );
+    // The group or job was stopped: the leader and its descendant are gone.
+    let attempt = &result["observed"]["attempts"][0];
+    #[cfg(unix)]
+    assert!(attempt["signal"].is_number(), "{result}");
+    #[cfg(windows)]
+    assert_ne!(attempt["exit_code"], 0, "{result}");
+    for lock in &locks {
+        assert_released(lock);
+    }
+    assert!(server.finish().0.success());
+}
+
+#[test]
+fn a_copilot_that_lingers_after_a_failed_result_is_stopped_as_an_abnormal_exit() {
+    let fleet = Fleet::new(&["copilot"]);
+    let failed = START.replace("\"exitCode\":0", "\"exitCode\":1");
+    let (step, locks) = lingering_step(&fleet, &failed);
+    fleet.script("copilot", json!([step]));
+    let mut server = server_with_short_grace(&fleet, "codex");
+    let result = call(&mut server, "copilot", json!({"prompt":"check"}));
+    // Copilot's own failure stays in `reported`; the stop is the observed failure.
+    assert_eq!(result["observed"]["state"], "failed", "{result}");
+    assert_eq!(
+        result["observed"]["failure"],
+        json!({"kind":"abnormal_exit","message":"The provider was still running after its result line, so Proxenos stopped it."})
+    );
+    assert_eq!(
+        result["reported"]["failure"],
+        json!({"kind":"unknown","message":"Copilot reported exit code 1."})
+    );
+    for lock in &locks {
+        assert_released(lock);
+    }
+    assert!(server.finish().0.success());
+}
+
+#[test]
+fn a_provider_without_a_terminal_line_still_runs_to_its_deadline() {
+    // Codex declares no terminal line, so a result-shaped line does not start the grace.
+    let fleet = Fleet::new(&["codex"]);
+    fleet.script(
+        "codex",
+        json!([{"stdout": "{\"type\":\"result\",\"exitCode\":0}\n", "sleep_ms": 60_000}]),
+    );
+    let mut server = server_with_short_grace(&fleet, "claude");
+    let started = std::time::Instant::now();
+    let result = call(
+        &mut server,
+        "codex",
+        json!({"prompt":"check", "timeout_ms": 2_000}),
+    );
+    assert!(started.elapsed() >= std::time::Duration::from_millis(2_000));
+    assert_observed_failure(&result, "timeout", "deadline");
+    assert!(server.finish().0.success());
+}
+
+#[test]
+fn a_cancelled_copilot_after_its_result_line_is_not_a_late_exit() {
+    // The default grace outlasts the test, so only the cancellation can end the run.
+    let fleet = Fleet::new(&["copilot"]);
+    let ready = fleet.root.join("result.ready");
+    fleet.script(
+        "copilot",
+        json!([{"stdout": completed_turn(&[], 0), "ready": ready, "sleep_ms": 60_000}]),
+    );
+    let mut server = fleet.server("codex");
+    let started = server.call(7, "copilot", json!({"prompt":"check", "wait": false}));
+    let handle = serde_json::from_str::<Value>(crate::common::text(&started)).unwrap()["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let until = std::time::Instant::now() + crate::common::WAIT;
+    while !ready.exists() {
+        assert!(std::time::Instant::now() < until, "the stub did not start");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let cancel = server.call(8, "cancel", json!({"handle": handle}));
+    let cancel: Value = serde_json::from_str(crate::common::text(&cancel)).unwrap();
+    assert_eq!(cancel["cancel_requested"], true, "{cancel}");
+    let awaited = server.call(9, "await", json!({"handles": [handle]}));
+    let item = &serde_json::from_str::<Value>(crate::common::text(&awaited)).unwrap()["results"][0];
+    assert_eq!(item["state"], "cancelled", "{item}");
+    assert_observed_failure(&item["result"], "cancellation", "");
+    assert!(item["result"]["reported"]["content"].is_null(), "{item}");
+}
+
+#[test]
+fn a_nested_result_does_not_start_the_grace() {
+    // A subagent's result arrives mid-turn, and the main turn goes on past the grace.
+    let fleet = Fleet::new(&["copilot"]);
+    let before = stream(&[
+        json!({"type":"assistant.turn_start","data":{"turnId":"current"}}),
+        json!({"type":"result","exitCode":0,"sessionId":SESSION,"parentToolCallId":"tool"}),
+    ]) + "\n";
+    let after = stream(&[
+        json!({"type":"assistant.message","data":{"turnId":"current","content":"Done.","toolRequests":[]}}),
+        json!({"type":"assistant.turn_end","data":{"turnId":"current"}}),
+        json!({"type":"result","exitCode":0,"sessionId":SESSION}),
+    ]);
+    fleet.script(
+        "copilot",
+        json!([{"stdout": before, "sleep_ms": 1_500, "after_sleep_stdout": after}]),
+    );
+    let mut server = server_with_short_grace(&fleet, "codex");
+    let result = call(&mut server, "copilot", json!({"prompt":"check"}));
+    assert_eq!(result["observed"]["state"], "finished", "{result}");
+    assert_eq!(
+        result["observed"]["attempts"][0]["exit_code"], 0,
+        "{result}"
+    );
+    assert_eq!(result["reported"]["content"], "Done.");
+    assert!(result["reported"]["diagnostic"].is_null(), "{result}");
+    assert!(server.finish().0.success());
+}
