@@ -20,6 +20,17 @@ const LIMIT: usize = 256 * 1024;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 
+fn git_timeout() -> Duration {
+    #[cfg(feature = "test-tools")]
+    if let Some(ms) = std::env::var("PROXENOS_TEST_GIT_TIMEOUT_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    GIT_TIMEOUT
+}
+
 pub(super) async fn find_git(
     cancel: &CancellationToken,
     call_deadline: Instant,
@@ -49,7 +60,7 @@ pub(super) async fn find_git(
     #[cfg(feature = "test-tools")]
     gated_lookup_event("waiting");
     let wait_started = Instant::now();
-    let deadline = call_deadline.min(wait_started + GIT_TIMEOUT);
+    let deadline = call_deadline.min(wait_started + git_timeout());
     tokio::select! {
         biased;
         () = cancel.cancelled() => {
@@ -117,7 +128,7 @@ pub(super) async fn snapshot(
 ) -> Option<Value> {
     let program = program?;
     let launch = |cwd: &Path, args: &[&str]| {
-        let limit = Instant::now() + GIT_TIMEOUT;
+        let limit = Instant::now() + git_timeout();
         Launch {
             program: program.to_path_buf(),
             args: args.iter().map(OsString::from).collect(),
@@ -240,7 +251,7 @@ pub(super) async fn snapshot(
         Some((view, relative))
     });
     let setup_started = Instant::now();
-    let setup_limit = setup_started + GIT_TIMEOUT;
+    let setup_limit = setup_started + git_timeout();
     let setup_deadline = deadline.map_or(setup_limit, |call| call.min(setup_limit));
     let (view, relative) = tokio::select! {
         biased;
