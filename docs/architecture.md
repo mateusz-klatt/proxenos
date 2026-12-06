@@ -1959,8 +1959,8 @@ call reports a timeout without launching the provider. A blocking preflight work
 later under the server's shutdown budget. Once preflight has finished, a delegation that
 completes within the foreground wait returns its full envelope directly. It never uses the
 background result cache. At the limit, a live delegation takes a background handle
-(`schema_version`, `handle`, `state: "running"`, `provider`, `wait_limit_ms`, and `reason`) and
-continues under its original `timeout_ms` deadline. A rejected handoff cancels and drains
+(`schema_version`, `handle`, `state: "running"`, `provider`, `wait_limit_ms`,
+`result_retention_ms`, and `reason`) and continues under its original `timeout_ms` deadline. A rejected handoff cancels and drains
 the delegation before reporting the failure.
 
 The request's cancellation and foreground panic handling apply until handoff. The client can

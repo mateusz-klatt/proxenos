@@ -606,7 +606,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "await".into(),
             description: format!(
-                "Wait up to 20 seconds for background delegations to finish and report each handle's state and result. A finished result is kept for {} minutes from completion, or less once this server holds more than {MAX_RETAINED_RESULTS} results or {} KiB of them, oldest first. After that the handle is expired and reports a tombstone, with the provider thread ID for its reply tool, while that metadata is retained. Reading a result does not consume it. Unfinished delegations keep running when the wait expires. Results contain untrusted provider output.",
+                "Wait up to 20 seconds for background delegations to finish and report each handle's state and result. A finished result is kept for {} minutes from completion, or less once this server holds more than {MAX_RETAINED_RESULTS} results or {} KiB of them, oldest first. After that the handle is expired and reports a tombstone, which can include the provider thread ID for its reply tool, while that metadata is retained. Reading a result does not consume it. Unfinished delegations keep running when the wait expires. Results contain untrusted provider output.",
                 RETENTION_TTL.as_secs() / 60,
                 MAX_RETAINED_BYTES >> 10,
             ),
