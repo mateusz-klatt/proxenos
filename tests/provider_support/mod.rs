@@ -247,7 +247,7 @@ pub fn call_within(server: &mut Server, name: &str, args: Value, limit: Duration
 }
 
 fn checked_envelope(answer: &Value) -> Value {
-    let raw = text(&answer);
+    let raw = text(answer);
     let envelope: Value = serde_json::from_str(raw)
         .unwrap_or_else(|error| panic!("invalid JSON envelope ({error}): {answer}"));
     assert_eq!(envelope["schema_version"], 1, "{envelope}");
