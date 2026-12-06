@@ -696,8 +696,21 @@ impl Registry {
             &what,
         )
         .await;
-        result.queued(queue_started.elapsed());
-        outcome
+        let queued = queue_started.elapsed();
+        result.queued(queued);
+        // A queued call that gives up says how long it waited and why it had to (#211).
+        outcome.map_err(|mut failure| {
+            if matches!(
+                failure.kind,
+                FailureKind::Timeout | FailureKind::Cancellation
+            ) {
+                failure.message.push_str(&format!(
+                    " It had waited {:.1} s. The Proxenos servers on this host that use the same state directory share this lock, whichever client each one serves.",
+                    queued.as_secs_f64()
+                ));
+            }
+            failure
+        })
     }
 }
 

@@ -1372,6 +1372,24 @@ fn queued_antigravity_call_times_out_within_its_deadline_without_starting_agy() 
         fg_timed["observed"]["queued_ms"].as_u64().unwrap() >= 50,
         "{fg_timed}"
     );
+    // The message says how long the call waited, matching queued_ms, and why it had to.
+    let message = fg_timed["observed"]["failure"]["message"].as_str().unwrap();
+    let waited: f64 = message
+        .split_once("It had waited ")
+        .and_then(|(_, rest)| rest.split_once(" s."))
+        .map(|(seconds, _)| seconds.parse().unwrap())
+        .unwrap_or_else(|| panic!("no wait in {message}"));
+    let queued = fg_timed["observed"]["queued_ms"].as_u64().unwrap() as f64 / 1000.0;
+    assert!(
+        (waited - queued).abs() <= 0.051,
+        "{waited} vs {queued}: {fg_timed}"
+    );
+    assert!(
+        message.ends_with(
+            "The Proxenos servers on this host that use the same state directory share this lock, whichever client each one serves."
+        ),
+        "{fg_timed}"
+    );
 
     let bg_started = server2.call(
         20,
@@ -1501,6 +1519,13 @@ fn queued_antigravity_delegation_can_be_cancelled_without_starting_agy() {
         assert!(r_cross["observed"]["passed"].is_null());
         assert!(
             r_cross["observed"]["queued_ms"].as_u64().is_some(),
+            "{r_cross}"
+        );
+        assert!(
+            r_cross["observed"]["failure"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(" was cancelled. It had waited "),
             "{r_cross}"
         );
     }

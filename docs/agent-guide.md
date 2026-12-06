@@ -45,6 +45,14 @@ start or reply gets `busy` at once and is not queued. A slot frees when its dele
 whether or not its result has been collected, so cancel running work you no longer need or wait
 for it to end. An Antigravity turn waiting for the host lock holds its slot while it waits.
 
+Antigravity turns wait for one another. The Proxenos servers on a host that use the same state
+directory share one lock, whichever client or session each serves, and a turn can take many
+minutes. A queued call spends its own `timeout_ms` waiting. If that runs out, it fails with
+`timeout` and a message that says how long it waited, without starting `agy`. `observed.queued_ms`
+reports the wait of each Antigravity call that reached the queue. Allow for the queue in
+`timeout_ms`, or choose another provider when the wait matters. The message does not say which
+call holds the lock.
+
 `memory_limit_bytes` is optional, and no limit applies without it.
 - On Linux and macOS, Proxenos samples the process group every 50 ms and stops it after a sample
   above the limit. This is not a hard ceiling. A peak between samples, a short-lived child, a
@@ -69,7 +77,9 @@ settings for seven days, subject to storage and provider support. The reply tool
 settings. Set `timeout_ms` separately for a reply. Start a new delegation to change `expert`, or
 to change the original guidance with Codex or Claude. For an interrupted turn, a thread ID can help
 you inspect or resume the session. A returned ID alone does not establish that the last turn was
-saved. [Background results](architecture.md#d17-a-delegation-can-run-in-the-background) · [Session settings](architecture.md#d19-a-session-remembers-how-it-was-started)
+saved. If a result expired before you collected it, its tombstone can still carry the thread ID;
+a reply on that thread can ask the provider to restate its answer, from whatever the provider
+kept of the session. [Background results](architecture.md#d17-a-delegation-can-run-in-the-background) · [Session settings](architecture.md#d19-a-session-remembers-how-it-was-started)
 
 If the delegate can reach Iris, send `coordination: {"caller_agent_name": "<your Iris agent>"}`
 to ask it for progress. Use messages as cues to collect the MCP result. Progress delivery depends
