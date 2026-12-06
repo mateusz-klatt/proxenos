@@ -309,8 +309,13 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
             report.accept_nonzero_exit = true;
             let mut diagnostic =
                 format!("Copilot exited with status {code} after it reported a completed turn.");
+            // A truncated capture can cut a secret where no detector matches it, so its excerpt
+            // is left out instead of having it withhold the sentence above.
             let stderr = String::from_utf8_lossy(run.stderr.head());
-            if !stderr.trim().is_empty() {
+            if run.stderr.truncated() {
+                diagnostic
+                    .push_str(" Its standard error exceeded the capture limit and is not shown.");
+            } else if !stderr.trim().is_empty() {
                 diagnostic.push('\n');
                 diagnostic.push_str(&stderr);
             }

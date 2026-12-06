@@ -413,7 +413,8 @@ impl Registry {
             } else if reply {
                 result.unconfirmed_session = None;
             }
-            let turn_failed = finished.code != Some(0)
+            // An accepted late exit kept its turn, and its diagnostic leaves out a truncated excerpt.
+            let turn_failed = (finished.code != Some(0) && !result.report.accept_nonzero_exit)
                 || !result.report.completed
                 || result.report.failure.is_some();
             if turn_failed && (finished.stdout.truncated() || finished.stderr.truncated()) {
