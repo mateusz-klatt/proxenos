@@ -733,8 +733,10 @@ main-session events count toward it. A `session.start` or `result` ends the turn
 last line of intact stdout must be the main session's `result`, confirming the session UUID with
 `exitCode: 0`. The final turn must have no main-session error with text, including one that names
 no turn, and an error without text never clears an earlier one. Stderr must match no recognized
-error. The process must then exit by itself, not be stopped by Proxenos for a deadline,
-cancellation or memory limit, with an ordinary non-zero status from 1 to 128. The turn then
+error. The process must then exit by itself with an ordinary non-zero status from 1 to 128, or be
+stopped by Proxenos when the grace after its result line ends (D6,
+[ADR 009](adr/009-a-copilot-turn-ends-a-bounded-time-after-its-result-line.md)). A stop for a
+deadline, a cancellation or the memory limit is never a late exit. The turn then
 finishes with its answer and `failure: null`. The exit status stays in `observed.attempts`, the
 diagnostic says that Copilot exited after the turn and includes any stderr, and `not_claimed`
 says that whether Copilot did any work after the turn is not known. In production runs the

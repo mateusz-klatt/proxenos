@@ -31,15 +31,17 @@ deadline and cancellation keep their meaning. Whichever comes first ends the wai
 A stop after the grace counts as a finished turn only when the evidence that a late exit needs
 ([#197](https://github.com/mateusz-klatt/proxenos/pull/197)) holds:
 - the final main turn completed with an answer;
-- the terminal `result` reports `exitCode: 0`;
-- the final turn has no error event;
+- the terminal `result` is the main session's and reports `exitCode: 0`;
+- the final turn has no main-session error, including one that names no turn;
 - stdout is intact;
-- stderr matches no recognized error.
+- stderr matches no recognized error;
+- the memory limit was not exceeded.
 
 Otherwise the stop is an observed `abnormal_exit`: Proxenos stopped a child that did not exit by
 itself, and a failure that Copilot reported stays in `reported`. When the turn is kept, the
-diagnostic says that Copilot was stopped after its result line. The attempt keeps the signal on
-Unix and the exit code that the job termination set on Windows.
+diagnostic says that Copilot was stopped after its result line. The attempt keeps what the stop
+produced: on Unix the signal, or an exit code without a signal when the CLI handles SIGTERM and
+exits by itself; on Windows the exit code that the job termination set.
 
 Providers that declare no terminal line keep today's behaviour, and a test checks that.
 
