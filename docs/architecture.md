@@ -73,8 +73,9 @@ What this cannot do: the list can name a CLI that has not been version-checked. 
 to that provider pays for the check and can still learn that it failed. A failed check is not
 remembered, so later calls run it again until one succeeds. A call's deadline and cancellation
 are checked after native spawn returns, so if the operating system does not return from spawn
-the call can stay pending past its deadline. [ADR 008](adr/008-the-deadline-starts-after-spawn-returns.md)
-accepts this limit.
+the call can stay pending past its deadline and past the probe's ten-second cap.
+[ADR 008](adr/008-the-deadline-starts-after-spawn-returns.md) accepts this limit for delegations,
+probes and git snapshots. Usage reads and doctor's handshake do not wait for spawn.
 
 When no stop reason has been recorded, supervision attributes a probe error to the effective
 launch deadline if `Instant::now() >= launch.deadline` when it observes the error. A pipe or reap
@@ -295,7 +296,9 @@ difference. `stdout_middle_elided` and `stderr_middle_elided` are true when the 
 is nonzero (D6). The request's timeout covers discovery, workspace inspection and both attempts
 of a retry.
 Version probes have a ten-second cap (D1) and git commands two seconds each. Their cleanup
-budgets also apply, so the response can arrive later. A cancelled MCP request has no response.
+budgets also apply, so the response can arrive later. Each of these limits starts after native
+spawn returns, so a stalled spawn lengthens it
+([ADR 008](adr/008-the-deadline-starts-after-spawn-returns.md)). A cancelled MCP request has no response.
 A connection whose input ends can still receive the cancellation result during the drain
 described in D4.
 
@@ -832,8 +835,9 @@ Across the six providers, `reported.model`, `reported.usage`, and `reported.sess
   blocking workers. Their pipe setup and native spawn are serialized. Cancellation and the
   deadline are checked under the lock immediately before the native spawn call, and the
   deadline wait starts only after native spawn returns. If the operating system does not return
-  from spawn, the call stays pending past its deadline, and the launches queued behind it
-  return late. Other calls keep their timers.
+  from spawn, a delegation stays pending past its deadline, and the launches queued behind it
+  (including usage reads, probes and git snapshots) start late. A usage read still returns on its
+  own deadline. Other calls keep their timers.
   After the fork, Rust's `Command::spawn` waits for the exec handshake before returning a child
   handle. If the handshake is still stalled when D4's ten-second shutdown limit expires,
   Proxenos exits without that handle. The orphan can run the CLI if exec later succeeds.
@@ -884,7 +888,9 @@ Across the six providers, `reported.model`, `reported.usage`, and `reported.sess
 
 What this cannot do: a call's deadline and cancellation are checked after native spawn returns.
 If the operating system does not return from spawn, the call can stay pending past its deadline.
-[ADR 008](adr/008-the-deadline-starts-after-spawn-returns.md) accepts this limit. On Unix, if
+[ADR 008](adr/008-the-deadline-starts-after-spawn-returns.md) accepts this limit and lists
+what a stalled delegation keeps held: its D17 slot, the D5 Antigravity host lock and, on Unix, the
+process-wide spawn lock. On Unix, if
 Proxenos itself is killed outright, its children survive, and a descendant that leaves the process group is not reached. Process-group
 enumeration is not atomic; requiring two consecutive confirmed-empty scans makes a miss unlikely
 but cannot rule out a descendant that forks and exits between them, in which case that
@@ -2200,6 +2206,9 @@ scope of Iris claims.
   any truncated failed capture) withhold text that may not contain secrets, `reported.content` (of
   turns without `reported.failure`, including `observed.content_file`) is not inspected, and files
   written on disk by provider CLIs remain unchanged.
+- A delegation's `timeout_ms` and `cancel` take effect only once native spawn has returned. If
+  the operating system stalls in spawn, the call, its D17 slot and any lock it holds stay taken
+  until spawn returns ([ADR 008](adr/008-the-deadline-starts-after-spawn-returns.md)).
 - The Antigravity per-host lock (`<state_dir>/antigravity.lock`, D5) serialises only `agy` turns
   (not cold `--version` discovery probes) across Proxenos processes sharing the same `<state_dir>`,
   with non-FIFO 25 ms polling across processes; it has no effect on `agy` processes that Proxenos

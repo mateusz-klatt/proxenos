@@ -1,48 +1,71 @@
-# 008: A call's deadline is checked after native spawn returns
+# 008: A delegation's deadline is checked after native spawn returns
 
-Status: accepted on 2026-12-06. It records a limit that has been on main since the first
-supervised launch, and replaces the plan for an interruptible spawn tracked in
+Status: accepted on 2026-12-06. It records a limit of the delegation path that has been on main
+since the first supervised launch, and closes
 [#76](https://github.com/mateusz-klatt/proxenos/issues/76).
 
-## Problem
+## Scope
 
-Supervision (D6) checks cancellation and the deadline immediately before the native spawn call,
-and starts the deadline wait only after spawn returns. If the operating system does not return
-from spawn, the call stays pending past its `timeout_ms`, and launches serialized behind it
-return late. This was reproduced once, in the review of #61, with an exec held by a Linux lease.
-It has not been seen in production.
+Proxenos has two ways to wait for a launch.
+
+- Some waits are raced against the deadline and cancellation. Usage reads (D9) that run a CLI
+  command use `supervise::run_with_interruptible_spawn`. The Codex app-server reader in
+  `usage::rpc` bounds its own spawn worker the same way. Doctor's MCP handshake (D10) races its
+  `platform::spawn` worker against one `timeout_at` deadline. An interrupted wait returns at once.
+  It cannot tell whether native process creation had already started.
+- `supervise::run` waits until native spawn returns. Delegation turns use it (D5, D6), and so do
+  the first-call version probe (D1), the git snapshot commands (D2) and tool discovery.
+
+This record is about the second group. On Linux, two tests reproduce the stall on every run: an
+executable held under an `F_SETLEASE` write lease blocks `execve`
+(`tests/mcp/supervisor/unix.rs`, `tests/usage_spawn.rs`). No stall outside such a test has been
+reported.
 
 ## Decision
 
-Keep the deadline wait after spawn returns, and say so wherever deadlines are described. The
-statements on the first-call version check and in D6 stay. They now point to this record instead
-of an open issue.
+The delegation path keeps waiting for native spawn to return. The statements in D1, D2, D6 and
+section 4 say so and point to this record.
 
-## Why the limit is kept
+## Why the delegation path keeps the limit
 
-An interruptible spawn would run the native call on a blocking thread and race it against the
-deadline and cancellation. The call could then return `timeout` while the spawn is still pending,
-and the child can appear later:
+Platform cleanup is not the obstacle. On Windows the kill-on-close job exists before the child
+is created, and cancellation and the deadline are checked again before its primary thread
+resumes. On Unix a child handle that arrives after its waiter left is dropped, its process group
+gets `SIGKILL`, and the reaper's `Activity` keeps the server alive until it is reaped. The usage
+path depends on this.
 
-- On Unix, Rust's `Command::spawn` returns only after the exec handshake. A late child needs its
-  process group signalled and reaped by an owner that outlives the call, including during D4's
-  shutdown.
-- On Windows, the child is created suspended and then assigned to the call's job. A late child
-  must still be placed in a job that kills it on close, or it runs unsupervised.
-- A bound on spawns stuck in the operating system would need its own admission rule (D17), and
-  would interact with the Antigravity host lock (D5) and with usage reads that launch CLIs.
+Delegation results promise more than a usage read, and an interrupted wait would break them:
 
-Each of these moves the cleanup guarantee from the call to a new owner, for a stall seen once in
-a constructed test. Doing that without making D6's cleanup weaker is larger than the problem.
+- D2 reports `spawned`, and an interrupted wait cannot know it. A result would have to say
+  "unknown" where clients now get a fact.
+- D2 takes `observed.git.after` after the child exits. A late child on Unix can run between its
+  `exec` and the `SIGKILL`, after the snapshot was taken.
+- D6 gives a stopped child `SIGTERM` and a grace period, and reports a signal refused with
+  `EPERM`. A dropped late handle on Unix gets `SIGKILL` at once and nothing is reported.
+
+Moving delegations to the interruptible path means designing those three results again, for a
+stall seen only under a constructed lease. That is a larger change than the limit.
 
 ## What this cannot do
 
-A call whose spawn does not return can exceed its deadline by the duration of the stall, and
-cancellation is not seen until spawn returns. Launches that share the serialized spawn section
-wait for it. D4's ten-second shutdown limit still bounds the server's own exit; an orphan left
-by a stalled exec can run the CLI if exec later succeeds.
+When native spawn does not return, a delegation stays pending past its `timeout_ms`, and a
+cancellation is not seen until spawn returns. Meanwhile:
+
+- its D17 background slot stays taken, past `timeout_ms` and past `cancel`;
+- an Antigravity turn keeps the D5 host lock, which other Proxenos processes on the host wait for;
+- on Unix, the `SPAWNING` mutex serializes pipe setup and native spawn for the whole process.
+  Usage reads, version probes and git snapshot commands queue behind the stalled spawn. A usage
+  read that times out while queued returns on time, but it leaves blocked threads behind until
+  the stall ends ([#75](https://github.com/mateusz-klatt/proxenos/issues/75));
+- the ten-second version probe cap (D1) and the two-second git command budget (D2) can be
+  overrun by the length of the stall.
+
+The orphan case is Unix-only. If the server exits while `exec` is stalled, for example when D4's
+ten-second shutdown limit expires, it exits without the handle, and the CLI can run if `exec`
+later succeeds. On Windows the child is created suspended in a job that closes with the server.
 
 ## Revisit
 
-Reopen this decision if a stalled spawn is observed outside a constructed test, with the
-platform, the CLI and the duration of the stall.
+Reopen this decision if a stalled spawn is reported outside a constructed test, with the
+platform, the CLI and the length of the stall. The interruptible path above is the starting
+point, together with the three delegation results it would have to redesign.
