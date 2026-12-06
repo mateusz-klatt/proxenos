@@ -696,8 +696,26 @@ impl Registry {
             &what,
         )
         .await;
-        result.queued(queue_started.elapsed());
-        outcome
+        let queued = queue_started.elapsed();
+        result.queued(queued);
+        // A queued call that gives up says how long it waited and why it had to (#211).
+        outcome.map_err(|mut failure| {
+            if matches!(
+                failure.kind,
+                FailureKind::Timeout | FailureKind::Cancellation
+            ) {
+                let shared = if crate::state::state_dir().is_some() {
+                    "The Proxenos servers on this host that use the same state directory share this lock, whichever client each one serves."
+                } else {
+                    "No durable state directory is configured, so only calls in this server share this lock."
+                };
+                failure.message.push_str(&format!(
+                    " It had waited {:.1} s. {shared}",
+                    queued.as_secs_f64()
+                ));
+            }
+            failure
+        })
     }
 }
 
