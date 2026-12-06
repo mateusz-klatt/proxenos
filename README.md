@@ -126,13 +126,13 @@ rather than running it before `tools/list`.
 ## Install a release
 
 Download the archive for your system and [checksums.txt][checksums] into the same directory.
-[Proxenos v1.1.1 release](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.1.1)
+[Proxenos v1.2.0 release](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.2.0)
 
 | System | x86-64 (amd64) | ARM64 |
 | --- | --- | --- |
-| Linux | [proxenos_1.1.1_linux_amd64.tar.gz][linux-amd64] | [proxenos_1.1.1_linux_arm64.tar.gz][linux-arm64] |
-| macOS | [proxenos_1.1.1_darwin_amd64.tar.gz][macos-amd64] (Intel) | [proxenos_1.1.1_darwin_arm64.tar.gz][macos-arm64] (Apple silicon) |
-| Windows | [proxenos_1.1.1_windows_amd64.zip][windows-amd64] | [proxenos_1.1.1_windows_arm64.zip][windows-arm64] |
+| Linux | [proxenos_1.2.0_linux_amd64.tar.gz][linux-amd64] | [proxenos_1.2.0_linux_arm64.tar.gz][linux-arm64] |
+| macOS | [proxenos_1.2.0_darwin_amd64.tar.gz][macos-amd64] (Intel) | [proxenos_1.2.0_darwin_arm64.tar.gz][macos-arm64] (Apple silicon) |
+| Windows | [proxenos_1.2.0_windows_amd64.zip][windows-amd64] | [proxenos_1.2.0_windows_arm64.zip][windows-arm64] |
 
 From the download directory, check the archive with GNU `sha256sum` (`gsha256sum` with
 Homebrew Coreutils on macOS, or `sha256sum` in Git Bash on Windows). Confirm that your archive
@@ -147,7 +147,7 @@ attestations. Substitute the name of the archive you downloaded.
 [GitHub CLI verification](https://cli.github.com/manual/gh_attestation_verify)
 
 ```sh
-gh attestation verify proxenos_1.1.1_linux_amd64.tar.gz --repo mateusz-klatt/proxenos
+gh attestation verify proxenos_1.2.0_linux_amd64.tar.gz --repo mateusz-klatt/proxenos
 ```
 
 To also verify the signature on `checksums.txt`, download [checksums.txt.sigstore.json][bundle]
@@ -171,16 +171,16 @@ directory on your `PATH`. If you change `PATH`, open a new terminal before check
 proxenos --version
 ```
 
-It should print `proxenos 1.1.1`. Then [connect a client](#connect-a-client).
+It should print `proxenos 1.2.0`. Then [connect a client](#connect-a-client).
 
-[checksums]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.1.1/checksums.txt
-[bundle]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.1.1/checksums.txt.sigstore.json
-[linux-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.1.1/proxenos_1.1.1_linux_amd64.tar.gz
-[linux-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.1.1/proxenos_1.1.1_linux_arm64.tar.gz
-[macos-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.1.1/proxenos_1.1.1_darwin_amd64.tar.gz
-[macos-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.1.1/proxenos_1.1.1_darwin_arm64.tar.gz
-[windows-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.1.1/proxenos_1.1.1_windows_amd64.zip
-[windows-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.1.1/proxenos_1.1.1_windows_arm64.zip
+[checksums]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.2.0/checksums.txt
+[bundle]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.2.0/checksums.txt.sigstore.json
+[linux-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.2.0/proxenos_1.2.0_linux_amd64.tar.gz
+[linux-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.2.0/proxenos_1.2.0_linux_arm64.tar.gz
+[macos-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.2.0/proxenos_1.2.0_darwin_amd64.tar.gz
+[macos-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.2.0/proxenos_1.2.0_darwin_arm64.tar.gz
+[windows-amd64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.2.0/proxenos_1.2.0_windows_amd64.zip
+[windows-arm64]: https://github.com/mateusz-klatt/proxenos/releases/download/v1.2.0/proxenos_1.2.0_windows_arm64.zip
 
 ## Install with Cargo
 
