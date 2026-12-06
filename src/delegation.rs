@@ -428,7 +428,9 @@ impl Registry {
                     .is_some_and(|failure| failure.kind == FailureKind::Authentication)
             {
                 let stderr = p.stderr_text(finished.stderr.head());
-                result.report.diagnostic = Some(stderr).filter(|stderr| !stderr.is_empty());
+                // A cut stream may hide other lines, so it keeps a diagnostic for D2 to withhold.
+                result.report.diagnostic =
+                    Some(stderr).filter(|stderr| !stderr.is_empty() || finished.stderr.truncated());
             }
             match finished.ending {
                 #[cfg(unix)]
