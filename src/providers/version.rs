@@ -48,12 +48,15 @@ const GROK_UNIFIED_BASELINE: [u32; 3] = [2, 0, 13];
 
 /// The `X.Y.Z` release of a Unified Grok version line, such as `grok 2.0.13 (…) [unified]`.
 fn grok_unified_release(line: &str) -> Option<[u32; 3]> {
-    let token = line
+    // A Unified line has a digit right after `grok `, so its first word always exists.
+    let rest = line
         .strip_prefix("grok ")
-        .filter(|_| is_unified_grok(line))?
+        .filter(|_| is_unified_grok(line))?;
+    let mut parts = rest
         .split_whitespace()
-        .next()?;
-    let mut parts = token.split('.');
+        .next()
+        .unwrap_or_default()
+        .split('.');
     let mut release = [0; 3];
     for part in &mut release {
         *part = parts.next()?.parse().ok()?;
