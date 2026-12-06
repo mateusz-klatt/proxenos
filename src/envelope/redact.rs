@@ -231,12 +231,12 @@ fn plain_diagnostic(mut input: &str) -> Cow<'_, str> {
 
 /// A CSI has optional parameter and intermediate bytes, then one final byte.
 pub(crate) fn after_csi(sequence: &str) -> Option<&str> {
-    let rest = sequence
-        .trim_start_matches(|ch| matches!(ch, '\x30'..='\x3f'))
-        .trim_start_matches(|ch| matches!(ch, '\x20'..='\x2f'));
-    // The trims stop on the first remaining character, which is also the final-byte candidate.
-    let probed = rest.chars().next().map_or(0, char::len_utf8);
-    count_work(sequence.len() - rest.len() + probed);
+    let intermediate = sequence.trim_start_matches(|ch| matches!(ch, '\x30'..='\x3f'));
+    let rest = intermediate.trim_start_matches(|ch| matches!(ch, '\x20'..='\x2f'));
+    // Each trim reads one more character to stop, and the final-byte check reads the first
+    // remaining character again.
+    let first = |text: &str| text.chars().next().map_or(0, char::len_utf8);
+    count_work(sequence.len() - rest.len() + first(intermediate) + 2 * first(rest));
     rest.strip_prefix(|ch| matches!(ch, '\x40'..='\x7e'))
 }
 
@@ -564,7 +564,7 @@ fn match_device_code_at(bytes: &[u8], i: usize, require_cue: bool) -> Option<usi
 
 #[cfg(all(test, feature = "test-tools"))]
 mod tests {
-    use super::{match_auth_url_at, plain_diagnostic, work};
+    use super::{after_csi, match_auth_url_at, plain_diagnostic, work};
 
     fn charged<T>(scan: impl FnOnce() -> T) -> (T, usize) {
         work::take();
@@ -601,6 +601,23 @@ mod tests {
         let (plain, bytes) = charged(|| plain_diagnostic("a\x1b[12"));
         // `a` and ESC, the parameters `12`, then the remaining `[12` searched again.
         assert_eq!((plain.as_ref(), bytes), ("a[12", 7));
+    }
+
+    #[test]
+    fn csi_charges_both_trim_stops_and_the_final_byte_check() {
+        // `12` and the stop at the space, the space and the stop at `m`, then `m` checked.
+        assert_eq!(charged(|| after_csi("12 mx")), (Some("x"), 6));
+        // The same reads end on a character that cannot be a final byte.
+        assert_eq!(charged(|| after_csi("12 \u{e9}x")), (None, 8));
+        // A sequence with only a final byte reads it at each of the three steps.
+        assert_eq!(charged(|| after_csi("m")), (Some(""), 3));
+    }
+
+    #[test]
+    fn input_without_controls_charges_one_search() {
+        let (plain, bytes) = charged(|| plain_diagnostic("plain text\n"));
+        assert_eq!((plain.as_ref(), bytes), ("plain text\n", 11));
+        assert!(matches!(plain, std::borrow::Cow::Borrowed(_)));
     }
 
     #[test]

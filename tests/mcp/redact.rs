@@ -1398,6 +1398,15 @@ fn adversarial_four_mib_diagnostics_complete_in_linear_time() {
             2,
             false,
         ),
+        (
+            // One CSI whose parameters grow with the input, ended by an intermediate byte and
+            // its final byte.
+            "one CSI with long parameters",
+            scales.map(|scale| format!("\x1b[{} mok", "1;".repeat(487_500 * scale))),
+            "stderr",
+            2,
+            false,
+        ),
     ] {
         assert!((3_900_000..=(4 << 20)).contains(&payloads[1].len()));
         let mut timings = [[0; 3]; 2];
@@ -1440,6 +1449,9 @@ fn adversarial_four_mib_diagnostics_complete_in_linear_time() {
                 } else if payload.starts_with(CONTROL_UNIT) {
                     let plain = CONTROL_PLAIN.repeat(2048 / CONTROL_PLAIN.len() + 1);
                     assert_eq!(result["reported"]["diagnostic"], plain[..2048], "{label}");
+                } else if payload.starts_with("\x1b[1;1;") {
+                    // The whole CSI is removed, however long its parameters.
+                    assert_eq!(result["reported"]["diagnostic"], "ok", "{label}");
                 }
                 times[sample] = server.wait_for_stderr_u64(
                     "proxenos test redaction elapsed_us=",
