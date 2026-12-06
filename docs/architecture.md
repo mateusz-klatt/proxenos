@@ -749,7 +749,7 @@ with `modelCalls` above 0. On 2026-11-30 a Grok Build release before Unified, on
 request for `grok-4.7` under the id `grok-4.7-build`. With no `--reasoning-effort` its session store
 recorded `reasoning_effort: "xhigh"`. The checked-in 2.0.13 hosted start, requested as
 `grok-4.7-low-fast`, reports `grok-4.7`
-([capture](../tests/fixtures/grok/README.md#local-model-start-and-resume-on-unified-2013)). On
+([capture](../tests/fixtures/grok/README.md#hosted-turns-and-usage-on-unified-2013)). On
 2026-12-06, `grok.exe` 2.0.13 run directly on Windows, outside Proxenos, reported `grok-4.7` both
 for `--model grok-4.7` and with no model, which `grok models` lists as the default. The effort that
 2.0.13 uses without `--reasoning-effort` was not measured, because its session files were not
