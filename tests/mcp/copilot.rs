@@ -1125,12 +1125,16 @@ fn a_copilot_that_lingers_after_a_failed_result_is_stopped_as_an_abnormal_exit()
     fleet.script("copilot", json!([step]));
     let mut server = server_with_short_grace(&fleet, "codex");
     let result = call(&mut server, "copilot", json!({"prompt":"check"}));
-    assert_observed_failure(
-        &result,
-        "abnormal_exit",
-        "still running after its result line",
+    // Copilot's own failure stays in `reported`; the stop is the observed failure.
+    assert_eq!(result["observed"]["state"], "failed", "{result}");
+    assert_eq!(
+        result["observed"]["failure"],
+        json!({"kind":"abnormal_exit","message":"The provider was still running after its result line, so Proxenos stopped it."})
     );
-    assert_eq!(result["reported"]["failure"]["kind"], "unknown", "{result}");
+    assert_eq!(
+        result["reported"]["failure"],
+        json!({"kind":"unknown","message":"Copilot reported exit code 1."})
+    );
     for lock in &locks {
         assert_released(lock);
     }
