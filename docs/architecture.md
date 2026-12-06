@@ -1163,7 +1163,10 @@ check with 2.9.0, the release it was measured on, and starts no server for an ol
   `extraUsage`, which was null in the capture. A signed-out profile answered with an error of
   status 401 inside a successful response, which yields `unavailable` with reason `authentication`
   and a fixed diagnostic. Any other error or HTTP status yields `unavailable`. The response has no
-  observation time, plan tier or model prices. Starting the server starts more of Kimi than the
+  observation time, plan tier or model prices. A window is judged stale against the wall clock,
+  but never earlier than the second the response arrived plus the time since then on the
+  monotonic clock, so a clock set back while the server stops cannot reopen a passed reset.
+  Starting the server starts more of Kimi than the
   read needs, and the port is open to local processes for the length of the read. ADR 007 lists
   both. Each Proxenos server process keeps its last successful Kimi report and returns it,
   with `reused: true`, to calls for up to 60 seconds unless a reset it names passes, instead of
