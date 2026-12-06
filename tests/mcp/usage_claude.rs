@@ -511,7 +511,7 @@ fn claude_usage_reads_reset_labels_in_the_zone_the_cli_names() {
         [at("2026-12-11T07:00:00Z")]
     );
     // Every zone the database knows reads the same instant. An unknown zone, or a label whose
-    // zone is not closed in parentheses, leaves the reset unknown.
+    // zone is not enclosed in parentheses, leaves the reset unknown.
     assert_eq!(
         zoned_resets(
             session,
@@ -523,6 +523,7 @@ fn claude_usage_reads_reset_labels_in_the_zone_the_cli_names() {
                 "Dec 6, 8am (Mars/Olympus)",
                 "Dec 6, 8am (Europe/Budapest",
                 "Dec 6, 8am Europe/Budapest",
+                "Dec 6, 8am Europe/Budapest)",
                 "Dec 6, 8am ()",
             ]
         ),
@@ -530,6 +531,7 @@ fn claude_usage_reads_reset_labels_in_the_zone_the_cli_names() {
             at("2026-12-06T07:00:00Z"),
             at("2026-12-06T07:00:00Z"),
             at("2026-12-06T07:00:00Z"),
+            Value::Null,
             Value::Null,
             Value::Null,
             Value::Null,
