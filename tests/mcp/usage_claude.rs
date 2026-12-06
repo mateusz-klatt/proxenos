@@ -277,7 +277,14 @@ fn resets_in_window(heading: &str, clock: &str, labels: &[&str]) -> Vec<Value> {
         .iter()
         .map(|_| {
             let report = usage(&mut server, json!({"providers":["claude"]}));
-            report["claude"]["windows"][0]["resets_at_unix_seconds"].clone()
+            // A null must come from the reset, not from a missing or extra window.
+            let windows = report["claude"]["windows"].as_array().unwrap();
+            assert_eq!(windows.len(), 1, "{report}");
+            assert!(
+                windows[0].get("resets_at_unix_seconds").is_some(),
+                "{report}"
+            );
+            windows[0]["resets_at_unix_seconds"].clone()
         })
         .collect()
 }
@@ -343,22 +350,22 @@ fn claude_usage_infers_the_year_across_new_year_and_bounds_resets_by_the_window(
     let at = |text: &str| json!(unix(text));
     let week = "Current week (all models)";
     // A label without a year takes the year that puts it within one window of the clock, on
-    // either side of New Year.
+    // either side of New Year, and a named year in the other calendar year is accepted too.
     assert_eq!(
         resets_in_window(
             week,
             &unix("2026-12-30T07:00:00Z").to_string(),
-            &["Jan 3, 7am"]
+            &["Jan 3, 7am", "Jan 3, 2027, 7am"]
         ),
-        [at("2027-01-03T07:00:00Z")]
+        [at("2027-01-03T07:00:00Z"), at("2027-01-03T07:00:00Z")]
     );
     assert_eq!(
         resets_in_window(
             week,
             &unix("2027-01-02T07:00:00Z").to_string(),
-            &["Dec 30, 7am"]
+            &["Dec 30, 7am", "Dec 30, 2026, 7am"]
         ),
-        [at("2026-12-30T07:00:00Z")]
+        [at("2026-12-30T07:00:00Z"), at("2026-12-30T07:00:00Z")]
     );
     // A named year is the only candidate: the right month and day in another year is refused.
     assert_eq!(
