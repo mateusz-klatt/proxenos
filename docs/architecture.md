@@ -743,6 +743,14 @@ reply on `grok-4.7-low-fast` also completed with the same result fields plus a `
 field that Proxenos ignores. Reading its `grok usage --json` output is tracked in #104.
 [Unified 2.0.13 captures](../tests/fixtures/grok/README.md#local-model-start-and-resume-on-unified-2013)
 
+`reported.model` is the CLI's own claim, the sole `modelUsage` key, and can differ from
+`requested.model`. On 2026-11-30 a Grok Build release before Unified, on WSL, served a request for
+`grok-4.7` under the id `grok-4.7-build`. With no `--reasoning-effort` its session store recorded
+`reasoning_effort: "xhigh"`. On 2026-12-06 Unified 2.0.13 on Windows reported `grok-4.7` both
+for `--model grok-4.7` and with no model, which `grok models` lists as the default. The effort that
+2.0.13 uses without `--reasoning-effort` was not measured, because its session files were not
+where the earlier release kept them.
+
 Windows launcher resolution still follows D7. The Unified wrapper behavior on Windows remains
 unmeasured.
 
