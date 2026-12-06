@@ -98,9 +98,10 @@ sharing. [Open a Proxenos issue](https://github.com/mateusz-klatt/proxenos/issue
    `usage` tool with the required provider names and check each reported status. Usage is an
    account probe with provider-specific coverage. [Usage behavior](architecture.md#d9-usage-reads-subscription-metadata)
    A Kimi read starts `kimi web` on a loopback port for about two seconds. Any local process,
-   including one owned by another user of the host, can connect during that time. Kimi refuses
-   a request without the token it minted for that run. On a single-user machine this exposes
-   nothing new. On a shared host, other users can see that a read is happening and can probe the
+   including one owned by another user of the host, can connect during that time. When
+   measured, the usage request without the token Kimi minted for that run got HTTP 401. Kimi's
+   other routes and its WebSocket endpoint were not tested. On a single-user machine this
+   exposes nothing new to other users. On a shared host, other users can see that a read is happening and can probe the
    port. Skip Kimi in `usage` there if that matters.
    [ADR 007](adr/007-the-kimi-usage-read-makes-one-loopback-request.md)
 3. Use Proxenos by default in each participating client profile once it passes those checks.
