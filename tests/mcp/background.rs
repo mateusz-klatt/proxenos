@@ -1976,6 +1976,7 @@ fn antigravity_wait_bound_hands_off_a_pending_delegation() {
     assert_eq!(handoff["state"], "running", "{handoff}");
     assert_eq!(handoff["provider"], "kimi", "{handoff}");
     assert_eq!(handoff["wait_limit_ms"], WAIT_LIMIT_MS, "{handoff}");
+    assert_eq!(handoff["result_retention_ms"], BODY_TTL_MS, "{handoff}");
     let reason = handoff["reason"].as_str().unwrap();
     assert!(
         reason.contains("3-minute") && reason.contains("await"),
@@ -2025,6 +2026,10 @@ fn antigravity_wait_bound_hands_off_a_pending_delegation() {
     assert_eq!(reply_handoff["state"], "running", "{reply_handoff}");
     assert_eq!(
         reply_handoff["wait_limit_ms"], WAIT_LIMIT_MS,
+        "{reply_handoff}"
+    );
+    assert_eq!(
+        reply_handoff["result_retention_ms"], BODY_TTL_MS,
         "{reply_handoff}"
     );
     let reply_handle = reply_handoff["handle"].as_str().unwrap().to_owned();
