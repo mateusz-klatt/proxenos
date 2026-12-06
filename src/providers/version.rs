@@ -61,7 +61,8 @@ fn grok_unified_release(line: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(release)
 }
 
-/// Whether a Unified line is a build measured one by one, or the baseline release or later.
+/// Whether a Unified line's plain `X.Y.Z` release is 2.0.13 or later. The 2.0.7 and 2.0.9 builds
+/// accepted on their exact lines are in `GROK_UNIFIED_VERSIONS`, not here.
 pub(crate) fn grok_unified_from_baseline(line: &str) -> bool {
     grok_unified_release(line).is_some_and(|release| release >= GROK_UNIFIED_BASELINE)
 }
