@@ -467,3 +467,100 @@ fn claude_usage_requires_a_zero_turn_local_result_and_valid_percentages() {
         assert_eq!(report["claude"]["routable"], false);
     }
 }
+
+/// Runs one `usage` call per full reset label, zone included, under `heading` with the server's
+/// clock pinned to `clock`, and returns the reset each label yielded.
+#[cfg(feature = "test-tools")]
+fn zoned_resets(heading: &str, clock: &str, labels: &[&str]) -> Vec<Value> {
+    let fleet = measured_usage_fleet(&["claude"]);
+    let steps: Vec<Value> = labels
+        .iter()
+        .map(|label| {
+            let reply = with_windows(&format!("{heading}: 14% used · resets {label}"));
+            json!({"stdout":reply.to_string()})
+        })
+        .collect();
+    fleet.script("claude", json!(steps));
+    let mut command = fleet.command("codex");
+    command.env("PROXENOS_TEST_NOW_UNIX", clock);
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    labels
+        .iter()
+        .map(|_| {
+            let report = usage(&mut server, json!({"providers":["claude"]}));
+            report["claude"]["windows"][0]["resets_at_unix_seconds"].clone()
+        })
+        .collect()
+}
+
+#[cfg(feature = "test-tools")]
+#[test]
+fn claude_usage_reads_reset_labels_in_the_zone_the_cli_names() {
+    let unix = |text: &str| DateTime::parse_from_rfc3339(text).unwrap().timestamp();
+    let at = |text: &str| json!(unix(text));
+    let session = "Current session";
+    // On Windows the CLI ignores TZ=UTC and names the host's zone, as in
+    // `resets Dec 11, 8am (Europe/Budapest)` measured on 2026-12-06 with Claude Code 2.1.337.
+    assert_eq!(
+        zoned_resets(
+            "Current week (all models)",
+            &unix("2026-12-06T10:00:00Z").to_string(),
+            &["Dec 11, 8am (Europe/Budapest)"]
+        ),
+        [at("2026-12-11T07:00:00Z")]
+    );
+    // Every zone the database knows reads the same instant. An unknown zone, or a label whose
+    // zone is not enclosed in parentheses, leaves the reset unknown.
+    assert_eq!(
+        zoned_resets(
+            session,
+            &unix("2026-12-06T06:00:00Z").to_string(),
+            &[
+                "Dec 6, 7am (UTC)",
+                "Dec 6, 7am (Etc/UTC)",
+                "Dec 6, 2am (America/New_York)",
+                "Dec 6, 8am (Mars/Olympus)",
+                "Dec 6, 8am (Europe/Budapest",
+                "Dec 6, 8am Europe/Budapest",
+                "Dec 6, 8am Europe/Budapest)",
+                "Dec 6, 8am ()",
+            ]
+        ),
+        [
+            at("2026-12-06T07:00:00Z"),
+            at("2026-12-06T07:00:00Z"),
+            at("2026-12-06T07:00:00Z"),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]
+    );
+    // Budapest moved its clocks from 2am to 3am on 2026-03-29, so 2:30am did not happen there.
+    assert_eq!(
+        zoned_resets(
+            session,
+            &unix("2026-03-29T00:00:00Z").to_string(),
+            &[
+                "Mar 29, 2:30am (Europe/Budapest)",
+                "Mar 29, 3:30am (Europe/Budapest)"
+            ]
+        ),
+        [Value::Null, at("2026-03-29T01:30:00Z")]
+    );
+    // Budapest moved its clocks from 3am back to 2am on 2026-10-25, so 2:30am happened twice.
+    // The earlier instant, in summer time, is the one read.
+    assert_eq!(
+        zoned_resets(
+            session,
+            &unix("2026-10-25T00:00:00Z").to_string(),
+            &[
+                "Oct 25, 2:30am (Europe/Budapest)",
+                "Oct 25, 3:30am (Europe/Budapest)"
+            ]
+        ),
+        [at("2026-10-25T00:30:00Z"), at("2026-10-25T02:30:00Z")]
+    );
+}

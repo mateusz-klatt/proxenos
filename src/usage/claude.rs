@@ -1,7 +1,8 @@
 //! Subscription windows printed by Claude Code's built-in local usage command.
 use std::time::SystemTime;
 
-use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono_tz::Tz;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -196,7 +197,12 @@ fn clock(text: &str) -> Option<NaiveTime> {
 }
 
 fn reset_at(label: &str, now: DateTime<Utc>, duration_seconds: u64) -> Option<i64> {
-    let label = label.strip_suffix(" (UTC)")?;
+    // The label ends with the zone the CLI used, in parentheses. Proxenos launches it with
+    // `TZ=UTC`, which the CLI honours on macOS and Linux. On Windows it ignores `TZ` and names
+    // the host's IANA zone, such as `(Europe/Budapest)`. A name the zone database does not know
+    // leaves the reset unknown.
+    let (label, zone) = label.strip_suffix(')')?.rsplit_once(" (")?;
+    let zone = zone.parse::<Tz>().ok()?;
     // The CLI formats the reset for en-US whatever the user's locale is. The macOS capture
     // joins date and time with " at " and the Linux capture with ", ". An hour on the hour has
     // no minutes, and a reset in another calendar year names that year. Chrono's own parser
@@ -207,7 +213,9 @@ fn reset_at(label: &str, now: DateTime<Utc>, duration_seconds: u64) -> Option<i6
         .strip_suffix(" at")
         .or_else(|| date.strip_suffix(','))?;
     // Without a year in the label, infer it only within one window of now, including across
-    // New Year. A named year is the only candidate and passes the same bound.
+    // New Year. A named year is the only candidate and passes the same bound. A local time that
+    // a daylight-saving change repeats is read as its earlier instant, and one that the change
+    // skips has no instant.
     let (day, years) = match date.split_once(", ") {
         Some((day, year)) if year.len() == 4 => (day, [digits::<i32>(year)?; 3]),
         Some(_) => return None,
@@ -218,6 +226,7 @@ fn reset_at(label: &str, now: DateTime<Utc>, duration_seconds: u64) -> Option<i6
     years
         .into_iter()
         .filter_map(|year| NaiveDate::from_ymd_opt(year, month, day))
-        .map(|date| date.and_time(time).and_utc().timestamp())
+        .filter_map(|date| zone.from_local_datetime(&date.and_time(time)).earliest())
+        .map(|reset| reset.timestamp())
         .find(|&reset| reset.abs_diff(now.timestamp()) <= duration_seconds)
 }
