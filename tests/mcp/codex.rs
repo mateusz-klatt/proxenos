@@ -2,7 +2,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 use crate::provider_support::{
-    AUTHENTICATION_FAILURE_MESSAGE, Fleet, assert_observed_failure, assert_reported_failure, call,
+    AUTHENTICATION_FAILURE_MESSAGE, Fleet, WITHHELD_DIAGNOSTIC, assert_observed_failure,
+    assert_reported_failure, call,
 };
 
 const FINISHED: &str = include_str!("../fixtures/codex/finished.jsonl");
@@ -834,15 +835,17 @@ fn codex_leaves_its_stdin_notice_out_of_a_diagnostic() {
     // The notice is the whole stderr of a captured successful start.
     let notice = include_str!("../fixtures/codex/captured-start-ok.stderr.txt");
     let fleet = Fleet::new(&["codex"]);
+    let ready = fleet.root.join("notice.ready");
     fleet.script(
         "codex",
         json!([
-            {"stderr":notice, "sleep_ms":30_000},
+            {"stderr":notice, "ready":ready, "sleep_ms":30_000},
             {"stderr":format!("{notice}transport dropped\n"), "code":1},
             {"stderr":"Reading additional input from stdin...\r\ntransport dropped\r\n", "code":1},
             {"stderr":"transport dropped\nReading additional input from stdin...", "code":1},
             {"stdout":format!("{{\"type\":\"thread.started\",\"thread_id\":\"{THREAD}\"}}"),
              "stderr":format!("{notice}You've hit your usage limit.\n"), "code":1},
+            {"stderr":notice.repeat((5 << 20) / notice.len()), "code":1},
         ]),
     );
     let mut server = fleet.server("claude");
@@ -851,9 +854,16 @@ fn codex_leaves_its_stdin_notice_out_of_a_diagnostic() {
     let stopped = call(
         &mut server,
         "codex",
-        json!({"prompt":"Reply with OK.", "timeout_ms":1_000}),
+        json!({"prompt":"Reply with OK.", "timeout_ms":5_000}),
     );
     assert_observed_failure(&stopped, "timeout", "deadline");
+    // The stub wrote the notice before its deadline, so the missing diagnostic is the filter's.
+    assert!(ready.exists(), "{stopped}");
+    assert_eq!(
+        stopped["observed"]["attempts"][0]["stderr_bytes"],
+        notice.len(),
+        "{stopped}"
+    );
     assert!(stopped["reported"]["diagnostic"].is_null(), "{stopped}");
 
     // Other stderr lines are kept as written.
@@ -889,4 +899,13 @@ fn codex_leaves_its_stdin_notice_out_of_a_diagnostic() {
         !quota.to_string().contains("Reading additional input"),
         "{quota}"
     );
+
+    // A cut stderr may hide other lines, so even notices alone in its head are withheld (D2).
+    let cut = call(&mut server, "codex", json!({"prompt":"Reply with OK."}));
+    assert_eq!(
+        cut["observed"]["attempts"][0]["stderr_middle_elided"], true,
+        "{cut}"
+    );
+    assert_eq!(cut["reported"]["diagnostic"], WITHHELD_DIAGNOSTIC, "{cut}");
+    fleet.assert_steps_remaining("codex", 0);
 }
