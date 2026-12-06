@@ -123,7 +123,9 @@ async fn account(port: u16, token: &str) -> ReadResult<Vec<u8>> {
         .ok_or("capture")
 }
 
-fn report(response: &[u8]) -> ReadResult<Value> {
+/// `read_at` is the Unix second the response arrived. Staleness is judged no earlier than that,
+/// even if the wall clock is set back while the server stops.
+fn report(response: &[u8], read_at: i64) -> ReadResult<Value> {
     let response = std::str::from_utf8(response).map_err(|_| "invalid_report")?;
     let (head, body) = response.split_once("\r\n\r\n").ok_or("invalid_report")?;
     // The captured head separates its lines with CRLF only. A bare CR or LF could hide a
@@ -182,7 +184,7 @@ fn report(response: &[u8]) -> ReadResult<Value> {
         Account::Error { .. } => return Err("unavailable"),
     };
 
-    let now = super::unix_now();
+    let now = super::unix_now().max(read_at);
     let mut stale = false;
     let mut windows = Vec::new();
     for (limit, bucket, period, duration) in [
@@ -270,8 +272,41 @@ pub(super) async fn read(
     let (status, _) = child.finish().await;
     stopped.and(status).map_err(|_| "cleanup_failed")?;
     result.and_then(|(response, arrived, read_at)| {
-        let mut report = report(&response)?;
-        report["read_at_unix_seconds"] = json!(read_at.div_euclid(1000));
+        let read_at_seconds = read_at.div_euclid(1000);
+        let mut report = report(&response, read_at_seconds)?;
+        report["read_at_unix_seconds"] = json!(read_at_seconds);
         Ok((report, arrived, read_at))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::report;
+
+    /// A captured-shape response with one five-hour window that resets at `reset`.
+    fn response(reset: i64) -> Vec<u8> {
+        let reset = chrono::DateTime::from_timestamp(reset, 0)
+            .unwrap()
+            .to_rfc3339();
+        let body = format!(
+            r#"{{"data":{{"kind":"ok","quota":{{"usages":{{"limit5h":{{"usedRatio":0.5,"resetAt":"{reset}"}}}}}}}}}}"#
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn staleness_is_judged_no_earlier_than_the_read() {
+        let now = crate::usage::unix_now();
+        // The wall clock reads earlier than the read second, as after it was set back: a reset
+        // between the two has already passed for the reading.
+        let read_later = report(&response(now + 60), now + 3_600).unwrap();
+        assert_eq!(read_later["status"], "stale");
+        // A read second behind the clock leaves a future reset open.
+        let read_earlier = report(&response(now + 60), now - 3_600).unwrap();
+        assert_eq!(read_earlier["status"], "freshness_unknown");
+    }
 }
