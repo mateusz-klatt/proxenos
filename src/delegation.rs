@@ -420,7 +420,6 @@ impl Registry {
                 result.report.from_truncated_capture = true;
             }
             if (finished.code != Some(0) || !result.report.completed)
-                && !finished.stderr.head().is_empty()
                 && result.report.diagnostic.is_none()
                 && !result
                     .report
@@ -428,8 +427,10 @@ impl Registry {
                     .as_ref()
                     .is_some_and(|failure| failure.kind == FailureKind::Authentication)
             {
+                let stderr = p.stderr_text(finished.stderr.head());
+                // A cut stream may hide other lines, so it keeps a diagnostic for D2 to withhold.
                 result.report.diagnostic =
-                    Some(String::from_utf8_lossy(finished.stderr.head()).into_owned());
+                    Some(stderr).filter(|stderr| !stderr.is_empty() || finished.stderr.truncated());
             }
             match finished.ending {
                 #[cfg(unix)]

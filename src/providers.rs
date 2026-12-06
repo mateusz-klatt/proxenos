@@ -57,10 +57,27 @@ pub struct Provider {
     pub host_lock: Option<&'static str>,
     pub interrupted_start_notes: Option<&'static InterruptedSessionNotes>,
     pub interrupted_reply_notes: Option<&'static InterruptedSessionNotes>,
+    /// Whole stderr lines that the CLI prints whatever the outcome. They say nothing about why
+    /// a turn ended, so they are left out of a diagnostic built from stderr.
+    pub stderr_notices: &'static [&'static str],
     completion_evidence: CompletionEvidence,
     pub prepare: fn(&mut Turn) -> Result<(), String>,
     pub argv: fn(&Turn, &Path) -> CommandLine,
     parse: fn(&Finished, Stdout<'_>, &str, Option<&str>) -> Report,
+}
+
+impl Provider {
+    /// Captured stderr without the whole lines that this CLI prints whatever the outcome.
+    pub(crate) fn stderr_text(&self, head: &[u8]) -> String {
+        String::from_utf8_lossy(head)
+            .split_inclusive('\n')
+            .filter(|line| {
+                !self
+                    .stderr_notices
+                    .contains(&line.trim_end_matches(['\r', '\n']))
+            })
+            .collect()
+    }
 }
 
 enum CompletionEvidence {
@@ -112,6 +129,7 @@ macro_rules! full_access_print {
             host_lock: None,
             interrupted_start_notes: None,
             interrupted_reply_notes: None,
+            stderr_notices: &[],
             completion_evidence: $crate::providers::CompletionEvidence::$evidence,
             prepare: $prepare,
             argv: $argv,
