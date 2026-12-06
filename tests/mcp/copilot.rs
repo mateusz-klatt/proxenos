@@ -1169,7 +1169,7 @@ fn a_provider_without_a_terminal_line_still_runs_to_its_deadline() {
 
 #[test]
 fn a_cancelled_copilot_after_its_result_line_is_not_a_late_exit() {
-    // The default grace outlasts the test, so only the cancellation can end the call.
+    // The default grace outlasts the test, so only the cancellation can end the run.
     let fleet = Fleet::new(&["copilot"]);
     let ready = fleet.root.join("result.ready");
     fleet.script(
@@ -1177,18 +1177,24 @@ fn a_cancelled_copilot_after_its_result_line_is_not_a_late_exit() {
         json!([{"stdout": completed_turn(&[], 0), "ready": ready, "sleep_ms": 60_000}]),
     );
     let mut server = fleet.server("codex");
-    server.start_call(7, "copilot", json!({"prompt":"check"}));
+    let started = server.call(7, "copilot", json!({"prompt":"check", "wait": false}));
+    let handle = serde_json::from_str::<Value>(crate::common::text(&started)).unwrap()["handle"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let until = std::time::Instant::now() + crate::common::WAIT;
     while !ready.exists() {
         assert!(std::time::Instant::now() < until, "the stub did not start");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    server.send(&json!({
-        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 7 }
-    }));
-    let cancelled: Value = serde_json::from_str(crate::common::text(&server.response(7))).unwrap();
-    assert_observed_failure(&cancelled, "cancellation", "cancelled");
-    assert!(cancelled["reported"]["content"].is_null(), "{cancelled}");
+    let cancel = server.call(8, "cancel", json!({"handle": handle}));
+    let cancel: Value = serde_json::from_str(crate::common::text(&cancel)).unwrap();
+    assert_eq!(cancel["cancel_requested"], true, "{cancel}");
+    let awaited = server.call(9, "await", json!({"handles": [handle]}));
+    let item = &serde_json::from_str::<Value>(crate::common::text(&awaited)).unwrap()["results"][0];
+    assert_eq!(item["state"], "cancelled", "{item}");
+    assert_observed_failure(&item["result"], "cancellation", "");
+    assert!(item["result"]["reported"]["content"].is_null(), "{item}");
 }
 
 #[test]
@@ -1228,7 +1234,7 @@ fn a_nested_result_does_not_start_the_grace() {
     let before = stream(&[
         json!({"type":"assistant.turn_start","data":{"turnId":"current"}}),
         json!({"type":"result","exitCode":0,"sessionId":SESSION,"parentToolCallId":"tool"}),
-    ]);
+    ]) + "\n";
     let after = stream(&[
         json!({"type":"assistant.message","data":{"turnId":"current","content":"Done.","toolRequests":[]}}),
         json!({"type":"assistant.turn_end","data":{"turnId":"current"}}),
