@@ -167,6 +167,9 @@ struct KimiReading {
     /// Both clocks are held to it.
     lifetime_ms: i64,
     report: Value,
+    /// The test offsets when the reading was kept, so only later shifts count against it.
+    #[cfg(feature = "test-tools")]
+    bases: (u64, i64),
 }
 
 impl KimiReading {
@@ -188,6 +191,8 @@ impl KimiReading {
             read_at_ms,
             lifetime_ms,
             report: report.clone(),
+            #[cfg(feature = "test-tools")]
+            bases: test_clock::offsets(),
         })
     }
 
@@ -199,9 +204,11 @@ impl KimiReading {
         #[cfg(feature = "test-tools")]
         let (elapsed, now) = {
             let (monotonic, wall) = test_clock::offsets();
+            let (monotonic_base, wall_base) = self.bases;
+            let shifted = monotonic.saturating_sub(monotonic_base);
             (
-                elapsed.saturating_add(i64::try_from(monotonic).unwrap_or(i64::MAX)),
-                now.saturating_add(wall),
+                elapsed.saturating_add(i64::try_from(shifted).unwrap_or(i64::MAX)),
+                now.saturating_add(wall.saturating_sub(wall_base)),
             )
         };
         let since_read = now.saturating_sub(self.read_at_ms);

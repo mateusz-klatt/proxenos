@@ -417,7 +417,15 @@ fn kimi_reuses_its_last_report_until_its_window_ends() {
 
     // Past the minute on both clocks, Kimi is read again.
     shift_clocks(&mut server, 31_000, 31_000);
-    fresh_read(&fleet, &mut server, unix_now() + 3_600);
+    let second = fresh_read(&fleet, &mut server, unix_now() + 3_600);
+    assert_eq!(fleet.records().len(), 4);
+    // The new reading's minute starts at its own read, after the shifts so far.
+    let mut reused = second.clone();
+    reused["reused"] = json!(true);
+    assert_eq!(
+        usage(&mut server, json!({"providers":["kimi"]}))["kimi"],
+        reused
+    );
     assert_eq!(fleet.records().len(), 4);
 }
 
