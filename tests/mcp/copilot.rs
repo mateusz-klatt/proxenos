@@ -733,7 +733,12 @@ fn a_late_exit_keeps_a_completed_turn_only_when_copilot_reported_success() {
     for case in ["final-turn error", "sign-in stderr", "no answer"] {
         let failed = call(&mut server, "copilot", json!({"prompt":"check"}));
         assert!(failed["reported"]["content"].is_null(), "{case}: {failed}");
-        assert!(!failed["not_claimed"].to_string().contains("after that turn"), "{case}");
+        assert!(
+            !failed["not_claimed"]
+                .to_string()
+                .contains("after that turn"),
+            "{case}"
+        );
         assert_eq!(failed["observed"]["attempts"][0]["exit_code"], 1, "{case}");
         assert_eq!(failed["observed"]["state"], "failed", "{case}");
     }

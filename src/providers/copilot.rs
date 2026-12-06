@@ -131,7 +131,10 @@ fn session_failure(data: &Value) -> (Failure, Option<String>) {
             "Copilot reported that the requested model is not available.".to_owned(),
         )
     } else if let Some(status) = status {
-        (FailureKind::Unknown, format!("Copilot reported HTTP {status}."))
+        (
+            FailureKind::Unknown,
+            format!("Copilot reported HTTP {status}."),
+        )
     } else {
         (
             FailureKind::Unknown,
