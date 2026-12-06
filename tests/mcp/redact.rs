@@ -1398,6 +1398,15 @@ fn adversarial_four_mib_diagnostics_complete_in_linear_time() {
             2,
             false,
         ),
+        (
+            // One CSI whose parameters grow with the input, ended by an intermediate byte and
+            // its final byte.
+            "one CSI with long parameters",
+            scales.map(|scale| format!("\x1b[{} mok", "1;".repeat(487_500 * scale))),
+            "stderr",
+            2,
+            false,
+        ),
     ] {
         assert!((3_900_000..=(4 << 20)).contains(&payloads[1].len()));
         let mut timings = [[0; 3]; 2];
