@@ -97,6 +97,14 @@ sharing. [Open a Proxenos issue](https://github.com/mateusz-klatt/proxenos/issue
 2. Verify a representative delegation and reply. If your workflow reads usage, call the Proxenos
    `usage` tool with the required provider names and check each reported status. Usage is an
    account probe with provider-specific coverage. [Usage behavior](architecture.md#d9-usage-reads-subscription-metadata)
+
+   A Kimi read starts `kimi web` on a 127.0.0.1 port. ADR 007 measured its steps at about 0.8 s,
+   1 s and at most 0.6 s, and the read has a 10-second deadline. A loopback port is open to every local
+   process, so on a host shared with other users their processes can connect during that time.
+   When measured, the usage request without the token Kimi minted for that run got HTTP 401.
+   Kimi's other routes and its WebSocket endpoint were not tested without a token. If other
+   users' processes must not reach that port, leave Kimi out of `usage` on that host.
+   [ADR 007](adr/007-the-kimi-usage-read-makes-one-loopback-request.md)
 3. Use Proxenos by default in each participating client profile once it passes those checks.
    Keep the previous delegator's registration, package and user-level rules available as a
    fallback. Record the client profile, the required checks and the time it switched. Start
