@@ -1521,11 +1521,19 @@ fn queued_antigravity_delegation_can_be_cancelled_without_starting_agy() {
             r_cross["observed"]["queued_ms"].as_u64().is_some(),
             "{r_cross}"
         );
+        let message = r_cross["observed"]["failure"]["message"].as_str().unwrap();
+        let waited: f64 = message
+            .split_once(" was cancelled. It had waited ")
+            .and_then(|(_, rest)| rest.split_once(" s."))
+            .map(|(seconds, _)| seconds.parse().unwrap())
+            .unwrap_or_else(|| panic!("no wait in {message}"));
+        let queued = r_cross["observed"]["queued_ms"].as_u64().unwrap() as f64 / 1000.0;
         assert!(
-            r_cross["observed"]["failure"]["message"]
-                .as_str()
-                .unwrap()
-                .contains(" was cancelled. It had waited "),
+            (waited - queued).abs() <= 0.051,
+            "{waited} vs {queued}: {r_cross}"
+        );
+        assert!(
+            message.ends_with("share this lock, whichever client each one serves."),
             "{r_cross}"
         );
     }
@@ -1767,6 +1775,28 @@ fn antigravity_serializes_in_process_when_state_dir_is_unconfigured() {
     assert!(!second_started.exists());
     assert_eq!(delegated(&fleet).len(), 1);
 
+    // A queued call that gives up does not claim a lock shared with other servers.
+    let timed = call(
+        &mut server,
+        "antigravity",
+        json!({"prompt": "unconf c", "timeout_ms": 600}),
+    );
+    assert_observed_failure(
+        &timed,
+        "timeout",
+        "Waiting for another agy run on this host",
+    );
+    assert!(
+        timed["observed"]["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with(
+                "No durable state directory is configured, so only calls in this server share this lock."
+            ),
+        "{timed}"
+    );
+    assert_eq!(delegated(&fleet).len(), 1);
+
     fs::write(&go_a, []).unwrap();
     let awaited = server.call(3, "await", json!({"handles": [ha, hb], "condition": "all"}));
     let body: Value = serde_json::from_str(text(&awaited)).unwrap();
@@ -1949,13 +1979,13 @@ fn antigravity_host_lock_fails_closed_on_unsafe_state_dir_or_lock_path() {
     let assert_refused = |server: &mut Server, prompt: &str| {
         let refused = call(server, "antigravity", json!({"prompt": prompt}));
         assert_observed_failure(&refused, "launch", "host lock");
+        let message = refused["observed"]["failure"]["message"].as_str().unwrap();
         assert!(
-            !refused["observed"]["failure"]["message"]
-                .as_str()
-                .unwrap()
-                .contains(&state_dir_text),
+            !message.contains(&state_dir_text),
             "MCP failure diagnostic must stay path-free: {refused}"
         );
+        // A lock that could not be opened is not a wait: no queue time is claimed.
+        assert!(!message.contains("It had waited"), "{refused}");
         assert_eq!(refused["observed"]["attempts"], json!([]));
         assert!(refused["observed"]["queued_ms"].as_u64().is_some());
         assert!(delegated(&fleet).is_empty());
