@@ -98,8 +98,8 @@ sharing. [Open a Proxenos issue](https://github.com/mateusz-klatt/proxenos/issue
    `usage` tool with the required provider names and check each reported status. Usage is an
    account probe with provider-specific coverage. [Usage behavior](architecture.md#d9-usage-reads-subscription-metadata)
 
-   A Kimi read starts `kimi web` on a 127.0.0.1 port. ADR 007 measured about 2.4 seconds from
-   start to stop, within a 10-second read deadline. A loopback port is open to every local
+   A Kimi read starts `kimi web` on a 127.0.0.1 port. ADR 007 measured its steps at about 0.8 s,
+   1 s and at most 0.6 s, and the read has a 10-second deadline. A loopback port is open to every local
    process, so on a host shared with other users their processes can connect during that time.
    When measured, the usage request without the token Kimi minted for that run got HTTP 401.
    Kimi's other routes and its WebSocket endpoint were not tested without a token. If other
