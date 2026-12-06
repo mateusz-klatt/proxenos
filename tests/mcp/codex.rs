@@ -839,6 +839,10 @@ fn codex_leaves_its_stdin_notice_out_of_a_diagnostic() {
         json!([
             {"stderr":notice, "sleep_ms":30_000},
             {"stderr":format!("{notice}transport dropped\n"), "code":1},
+            {"stderr":"Reading additional input from stdin...\r\ntransport dropped\r\n", "code":1},
+            {"stderr":"transport dropped\nReading additional input from stdin...", "code":1},
+            {"stdout":format!("{{\"type\":\"thread.started\",\"thread_id\":\"{THREAD}\"}}"),
+             "stderr":format!("{notice}You've hit your usage limit.\n"), "code":1},
         ]),
     );
     let mut server = fleet.server("claude");
@@ -855,5 +859,34 @@ fn codex_leaves_its_stdin_notice_out_of_a_diagnostic() {
     // Other stderr lines are kept as written.
     let failed = call(&mut server, "codex", json!({"prompt":"Reply with OK."}));
     assert_observed_failure(&failed, "abnormal_exit", "exit code 1");
-    assert_eq!(failed["reported"]["diagnostic"], "transport dropped\n", "{failed}");
+    assert_eq!(
+        failed["reported"]["diagnostic"], "transport dropped\n",
+        "{failed}"
+    );
+
+    // CRLF line ends, and a notice on a last line without a newline, are recognized too.
+    let crlf = call(&mut server, "codex", json!({"prompt":"Reply with OK."}));
+    assert_eq!(
+        crlf["reported"]["diagnostic"], "transport dropped\r\n",
+        "{crlf}"
+    );
+    let unterminated = call(&mut server, "codex", json!({"prompt":"Reply with OK."}));
+    assert_eq!(
+        unterminated["reported"]["diagnostic"], "transport dropped\n",
+        "{unterminated}"
+    );
+
+    // A failure read from stderr leaves the notice out of its message as well.
+    let quota = call(&mut server, "codex", json!({"prompt":"Reply with OK."}));
+    assert_eq!(quota["reported"]["failure"]["kind"], "quota", "{quota}");
+    let message = quota["reported"]["failure"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("You've hit your usage limit."),
+        "{quota}"
+    );
+    assert_eq!(quota["reported"]["failure"]["reason"], "stderr", "{quota}");
+    assert!(
+        !quota.to_string().contains("Reading additional input"),
+        "{quota}"
+    );
 }

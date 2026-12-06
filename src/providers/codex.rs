@@ -361,7 +361,7 @@ fn parse(
         // Without `turn.failed` the CLI never said why the turn ended, so a refusal stays an
         // explicit verdict: an earlier `error` event keeps its text as an unknown failure, and
         // stderr can still name a quota or sign-in problem but never a refusal.
-        let stderr = String::from_utf8_lossy(run.stderr.head());
+        let stderr = SPEC.stderr_text(run.stderr.head());
         report.failure = last_error
             .map(|mut failure| {
                 if failure.kind == FailureKind::Refusal {
