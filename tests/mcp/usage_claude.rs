@@ -254,11 +254,17 @@ fn claude_usage_reads_each_reset_label_shape_and_reports_the_rest_as_unknown() {
 /// when `clock` is not a valid instant, and returns the five-hour reset each label yielded.
 #[cfg(feature = "test-tools")]
 fn resets_at_clock(clock: &str, labels: &[&str]) -> Vec<Value> {
+    resets_in_window("Current session", clock, labels)
+}
+
+/// Like `resets_at_clock`, for the window printed under `heading`.
+#[cfg(feature = "test-tools")]
+fn resets_in_window(heading: &str, clock: &str, labels: &[&str]) -> Vec<Value> {
     let fleet = measured_usage_fleet(&["claude"]);
     let steps: Vec<Value> = labels
         .iter()
         .map(|label| {
-            let reply = with_windows(&format!("Current session: 14% used · resets {label} (UTC)"));
+            let reply = with_windows(&format!("{heading}: 14% used · resets {label} (UTC)"));
             json!({"stdout":reply.to_string()})
         })
         .collect();
@@ -271,7 +277,14 @@ fn resets_at_clock(clock: &str, labels: &[&str]) -> Vec<Value> {
         .iter()
         .map(|_| {
             let report = usage(&mut server, json!({"providers":["claude"]}));
-            report["claude"]["windows"][0]["resets_at_unix_seconds"].clone()
+            // A null must come from the reset, not from a missing or extra window.
+            let windows = report["claude"]["windows"].as_array().unwrap();
+            assert_eq!(windows.len(), 1, "{report}");
+            assert!(
+                windows[0].get("resets_at_unix_seconds").is_some(),
+                "{report}"
+            );
+            windows[0]["resets_at_unix_seconds"].clone()
         })
         .collect()
 }
@@ -289,7 +302,7 @@ fn claude_usage_rejects_reset_labels_the_cli_never_prints() {
         ("Dec 4, 7:05am", at("2026-12-04T07:05:00Z")),
         ("Dec 4 at 7am", at("2026-12-04T07:00:00Z")),
         ("Dec 4, 2026, 7:05am", at("2026-12-04T07:05:00Z")),
-        ("Dec11, 7:05am", Value::Null),
+        ("Dec4, 7:05am", Value::Null),
         ("Dec 04, 7:05am", Value::Null),
         ("Dec 100, 7:05am", Value::Null),
         ("Dec 32, 7:05am", Value::Null),
@@ -328,6 +341,55 @@ fn claude_usage_rejects_reset_labels_the_cli_never_prints() {
         resets_at_clock(&night.to_string(), &["Mar 1, 12am"]),
         [at("2026-03-01T00:00:00Z")]
     );
+}
+
+#[cfg(feature = "test-tools")]
+#[test]
+fn claude_usage_infers_the_year_across_new_year_and_bounds_resets_by_the_window() {
+    let unix = |text: &str| DateTime::parse_from_rfc3339(text).unwrap().timestamp();
+    let at = |text: &str| json!(unix(text));
+    let week = "Current week (all models)";
+    // A label without a year takes the year that puts it within one window of the clock, on
+    // either side of New Year, and a named year in the other calendar year is accepted too.
+    assert_eq!(
+        resets_in_window(
+            week,
+            &unix("2026-12-30T07:00:00Z").to_string(),
+            &["Jan 3, 7am", "Jan 3, 2027, 7am"]
+        ),
+        [at("2027-01-03T07:00:00Z"), at("2027-01-03T07:00:00Z")]
+    );
+    assert_eq!(
+        resets_in_window(
+            week,
+            &unix("2027-01-02T07:00:00Z").to_string(),
+            &["Dec 30, 7am", "Dec 30, 2026, 7am"]
+        ),
+        [at("2026-12-30T07:00:00Z"), at("2026-12-30T07:00:00Z")]
+    );
+    // A named year is the only candidate: the right month and day in another year is refused.
+    assert_eq!(
+        resets_at_clock(
+            &unix("2026-12-04T05:05:00Z").to_string(),
+            &["Dec 4, 2025, 7:05am", "Dec 4, 2027, 7:05am"]
+        ),
+        [Value::Null, Value::Null]
+    );
+    // A reset exactly one five-hour window from the clock is accepted on either side; one
+    // second further is refused.
+    let label = ["Dec 4, 7:05am"];
+    for (clock, expected) in [
+        ("2026-12-04T02:05:00Z", at("2026-12-04T07:05:00Z")),
+        ("2026-12-04T02:04:59Z", Value::Null),
+        ("2026-12-04T12:05:00Z", at("2026-12-04T07:05:00Z")),
+        ("2026-12-04T12:05:01Z", Value::Null),
+    ] {
+        assert_eq!(
+            resets_at_clock(&unix(clock).to_string(), &label),
+            std::slice::from_ref(&expected),
+            "{clock}"
+        );
+    }
 }
 
 #[cfg(feature = "test-tools")]
