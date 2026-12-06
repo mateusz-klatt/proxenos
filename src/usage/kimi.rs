@@ -226,13 +226,15 @@ fn report(response: &[u8]) -> ReadResult<Value> {
     }))
 }
 
+/// The report with `read_at_unix_seconds`, the instant its response arrived on the monotonic
+/// clock, and the wall-clock read time in Unix milliseconds.
 pub(super) async fn read(
     exe: Executable,
     scratch: &DirectoryLease,
     deadline: Instant,
     cancel: &CancellationToken,
     activity: Activity,
-) -> ReadResult<Value> {
+) -> ReadResult<(Value, Instant, i64)> {
     let mut command = Command::new(exe.program);
     command
         .args(exe.prefix)
@@ -248,7 +250,8 @@ pub(super) async fn read(
     let result = bounded(deadline, cancel, async {
         let exchange = async {
             let (port, token) = ready(&mut stdout).await?;
-            account(port, &token).await
+            let response = account(port, &token).await?;
+            Ok((response, Instant::now(), super::unix_now_ms()))
         };
         tokio::pin!(exchange);
         let mut sink = io::sink();
@@ -266,5 +269,9 @@ pub(super) async fn read(
     let stopped = child.stop().await;
     let (status, _) = child.finish().await;
     stopped.and(status).map_err(|_| "cleanup_failed")?;
-    result.and_then(|response| report(&response))
+    result.and_then(|(response, arrived, read_at)| {
+        let mut report = report(&response)?;
+        report["read_at_unix_seconds"] = json!(read_at.div_euclid(1000));
+        Ok((report, arrived, read_at))
+    })
 }

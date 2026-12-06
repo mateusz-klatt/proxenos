@@ -9,10 +9,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::common::{WAIT, text};
+use crate::common::{Server, WAIT, text};
 use crate::provider_support::Fleet;
 
-use super::{measured_usage_fleet, stub_version, usage};
+use super::{measured_usage_fleet, stub_version, take_read_at, usage};
 
 const READY: &str =
     include_str!("../fixtures/kimi/redacted-usage-web-ready-linux-2026-12-04.stdout.jsonl");
@@ -172,6 +172,7 @@ fn kimi_reads_the_captured_windows_from_its_local_server_and_stops_the_group() {
     let mut server = fleet.server("claude");
     #[cfg(unix)]
     let started = Instant::now();
+    let before = unix_now();
     let frame = server.call(7, "usage", json!({"providers":["kimi"],"full":true}));
     // D6 asks the group to end before it kills it. The descendant ignores the request, so
     // the read returns only after the grace period.
@@ -184,6 +185,8 @@ fn kimi_reads_the_captured_windows_from_its_local_server_and_stops_the_group() {
     assert!(!payload.contains(TOKEN), "{payload}");
     assert!(!payload.contains("SYNTHETIC_IGNORED"), "{payload}");
     let reply: Value = serde_json::from_str(payload).unwrap();
+    let mut kimi = reply["providers"]["kimi"].clone();
+    take_read_at(&mut kimi, before);
     let five_hour_reset = 1_796_409_087_i64;
     let month_reset = 1_797_206_400_i64;
     // The capture's resets are fixed instants, so its reading goes stale once the first passes.
@@ -193,7 +196,7 @@ fn kimi_reads_the_captured_windows_from_its_local_server_and_stops_the_group() {
         "freshness_unknown"
     };
     assert_eq!(
-        reply["providers"]["kimi"],
+        kimi,
         json!({
             "status":status,
             "source":"kimi_server_usage",
@@ -206,6 +209,7 @@ fn kimi_reads_the_captured_windows_from_its_local_server_and_stops_the_group() {
                 {"bucket":"kimi_code","period":"monthly","duration_minutes":null,
                  "used_percent":97.25,"resets_at_unix_seconds":month_reset}
             ],
+            "reused":false,
             "model_prices":null
         })
     );
@@ -251,7 +255,10 @@ fn kimi_reports_a_signed_out_profile_with_a_fixed_diagnostic() {
     fleet.script("kimi", json!([Listener::step(&listener.ready())]));
     let request = listener.answer(SIGNED_OUT.to_vec());
     let mut server = fleet.server("kimi");
-    let reports = usage(&mut server, json!({"providers":["kimi"]}));
+    let from = unix_now();
+    let mut reports = usage(&mut server, json!({"providers":["kimi"]}));
+    // A failure carries the time of its attempt too, and is never reused.
+    take_read_at(&mut reports["kimi"], from);
     assert_eq!(
         reports["kimi"],
         json!({
@@ -267,7 +274,11 @@ fn kimi_reports_a_signed_out_profile_with_a_fixed_diagnostic() {
 #[test]
 fn kimi_maps_each_limit_to_a_window_and_judges_freshness_by_the_resets() {
     let fleet = measured_usage_fleet(&["kimi"]);
-    let mut server = fleet.server("codex");
+    // Each read below is fresh, so this server keeps no report between them.
+    let mut command = fleet.command("codex");
+    command.env("PROXENOS_TEST_KIMI_USAGE_REUSE_MS", "0");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
     let now = unix_now();
     let soon = now + 3_600;
     let later = now + 86_400;
@@ -278,9 +289,14 @@ fn kimi_maps_each_limit_to_a_window_and_judges_freshness_by_the_resets() {
         let mut data = quota(usages);
         data["quota"]["extraUsage"] = extra;
         let request = listener.answer(answer_with(data));
+        let from = unix_now();
         let reports = usage(&mut server, json!({"providers":["kimi"]}));
         request.join().unwrap();
-        reports["kimi"].clone()
+        let mut report = reports["kimi"].clone();
+        take_read_at(&mut report, from);
+        let reused = report.as_object_mut().unwrap().remove("reused");
+        assert_eq!(reused, Some(json!(false)), "{report}");
+        report
     };
 
     let wallet = json!({"balanceCents":1,"totalCents":2,"monthlyChargeLimitEnabled":false,
@@ -325,6 +341,187 @@ fn kimi_maps_each_limit_to_a_window_and_judges_freshness_by_the_resets() {
         read(json!({"limit30d":{"usedRatio":0.75}}), Value::Null),
         json!({"status":"no_windows","source":"kimi_server_usage","routable":false,"windows":[]})
     );
+}
+
+/// One fresh Kimi read that answers with a five-hour window resetting at `reset`.
+fn fresh_read(fleet: &Fleet, server: &mut Server, reset: i64) -> Value {
+    let listener = Listener::bind();
+    fleet.script("kimi", json!([Listener::step(&listener.ready())]));
+    let limit = json!({"limit5h":{"usedRatio":0.5,"resetAt":rfc3339(reset)}});
+    let request = listener.answer(answer_with(quota(limit)));
+    let report = usage(server, json!({"providers":["kimi"]}))["kimi"].clone();
+    request.join().unwrap();
+    assert_eq!(report["reused"], false, "{report}");
+    report
+}
+
+fn shift_clocks(server: &mut Server, monotonic_ms: u64, wall_ms: i64) {
+    let args = json!({"monotonic_ms": monotonic_ms, "wall_ms": wall_ms});
+    let frame = server.call(8, "test_usage_shift_clocks", args);
+    assert_ne!(frame["result"]["isError"], true, "{frame}");
+}
+
+#[test]
+fn kimi_reuses_its_last_report_until_its_window_ends() {
+    let fleet = measured_usage_fleet(&["kimi"]);
+    let mut server = fleet.server("codex");
+    let refused = server.call(
+        8,
+        "test_usage_shift_clocks",
+        json!({"monotonic_ms":-1,"wall_ms":0}),
+    );
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    // A shift whose sum overflows changes neither offset.
+    shift_clocks(&mut server, 0, i64::MAX);
+    let overflow = server.call(
+        8,
+        "test_usage_shift_clocks",
+        json!({"monotonic_ms":5,"wall_ms":1}),
+    );
+    assert_eq!(overflow["result"]["isError"], true, "{overflow}");
+    let back = server.call(
+        8,
+        "test_usage_shift_clocks",
+        json!({"monotonic_ms":0,"wall_ms":-i64::MAX}),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(text(&back)).unwrap(),
+        json!({"monotonic_ms":0,"wall_ms":0})
+    );
+
+    let first = fresh_read(&fleet, &mut server, unix_now() + 3_600);
+    assert_eq!(first["status"], "freshness_unknown", "{first}");
+    let mut reused = first.clone();
+    reused["reused"] = json!(true);
+    // A reused report is returned as kept: `full` adds prices to the reply only.
+    let mut priced = reused.clone();
+    priced["model_prices"] = Value::Null;
+    assert_eq!(
+        usage(&mut server, json!({"providers":["kimi"],"full":true}))["kimi"],
+        priced
+    );
+    assert_eq!(
+        usage(&mut server, json!({"providers":["kimi"]}))["kimi"],
+        reused
+    );
+    shift_clocks(&mut server, 30_000, 30_000);
+    assert_eq!(
+        usage(&mut server, json!({"providers":["kimi"]}))["kimi"],
+        reused
+    );
+    assert_eq!(
+        fleet.records().len(),
+        2,
+        "one version probe and one server start"
+    );
+
+    // Past the minute on both clocks, Kimi is read again.
+    shift_clocks(&mut server, 31_000, 31_000);
+    fresh_read(&fleet, &mut server, unix_now() + 3_600);
+    assert_eq!(fleet.records().len(), 4);
+}
+
+#[test]
+fn kimi_reads_again_when_a_reset_passes_or_either_clock_leaves_the_window() {
+    let fleet = measured_usage_fleet(&["kimi"]);
+    // (monotonic ms, wall ms): a reset inside the minute passes; the monotonic clock alone
+    // passes that reset, as when the wall clock was set back; a suspend moves only the wall
+    // clock; the wall clock is set back; only the monotonic clock passes the minute.
+    for (reset_in, monotonic_ms, wall_ms) in [
+        (20, 21_000, 21_000),
+        (20, 21_000, 0),
+        (3_600, 0, 61_000),
+        (3_600, 0, -61_000),
+        (3_600, 61_000, 0),
+    ] {
+        let mut server = fleet.server("codex");
+        let records = fleet.records().len();
+        fresh_read(&fleet, &mut server, unix_now() + reset_in);
+        shift_clocks(&mut server, monotonic_ms, wall_ms);
+        fresh_read(&fleet, &mut server, unix_now() + 3_600);
+        assert_eq!(
+            fleet.records().len(),
+            records + 4,
+            "{monotonic_ms} {wall_ms}"
+        );
+        assert!(server.finish().0.success());
+    }
+
+    // A reading that is already stale is not kept, so every call reads Kimi.
+    let mut server = fleet.server("codex");
+    for _ in 0..2 {
+        let stale = fresh_read(&fleet, &mut server, unix_now() - 60);
+        assert_eq!(stale["status"], "stale", "{stale}");
+    }
+}
+
+#[test]
+fn a_response_older_than_the_latest_is_not_kept_after_the_latest_is_dropped() {
+    let fleet = measured_usage_fleet(&["kimi"]);
+    let gate = fleet.root.join("store-gate");
+    let held = gate.with_extension("held");
+    std::fs::write(&gate, []).unwrap();
+    let mut command = fleet.command("codex");
+    command.env("PROXENOS_TEST_KIMI_STORE_GATE", &gate);
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+
+    // The first read gets its response and is held before it is stored.
+    let listener = Listener::bind();
+    fleet.script("kimi", json!([Listener::step(&listener.ready())]));
+    let limit = json!({"limit5h":{"usedRatio":0.5,"resetAt":rfc3339(unix_now() + 3_600)}});
+    let request = listener.answer(answer_with(quota(limit)));
+    server.start_call(11, "usage", json!({"providers":["kimi"]}));
+    request.join().unwrap();
+    let until = Instant::now() + WAIT;
+    while !held.exists() {
+        assert!(Instant::now() < until, "the first read was not held");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // A later read is stored, then dropped once its reset passes; its read fails.
+    fresh_read(&fleet, &mut server, unix_now() + 20);
+    shift_clocks(&mut server, 0, 21_000);
+    fleet.script("kimi", json!([{"code":1}]));
+    let failed = usage(&mut server, json!({"providers":["kimi"]}))["kimi"].clone();
+    assert_eq!(failed["status"], "unavailable", "{failed}");
+
+    // The held read finishes. Its response is older than the dropped one, so it is not kept.
+    std::fs::remove_file(&held).unwrap();
+    let frame = server.response(11);
+    let body: Value = serde_json::from_str(text(&frame)).unwrap();
+    assert_eq!(body["providers"]["kimi"]["reused"], false, "{body}");
+    let records = fleet.records().len();
+    fresh_read(&fleet, &mut server, unix_now() + 3_600);
+    assert_eq!(fleet.records().len(), records + 2, "Kimi was read again");
+    assert!(server.finish().0.success());
+}
+
+#[test]
+fn a_later_stale_response_drops_the_kept_report() {
+    let fleet = measured_usage_fleet(&["kimi"]);
+    let mut server = fleet.server("codex");
+
+    // The first read connects and waits for its answer while a second read is kept.
+    let listener = Listener::bind();
+    fleet.script("kimi", json!([Listener::step(&listener.ready())]));
+    server.start_call(11, "usage", json!({"providers":["kimi"]}));
+    let pending = listener.wait_for_connection();
+    assert_eq!(request_head(&pending), expected_request(listener.port()));
+    fresh_read(&fleet, &mut server, unix_now() + 3_600);
+
+    // The first read's answer arrives later and is already stale.
+    let limit = json!({"limit5h":{"usedRatio":0.5,"resetAt":rfc3339(unix_now() - 60)}});
+    (&pending).write_all(&answer_with(quota(limit))).unwrap();
+    drop(pending);
+    let body: Value = serde_json::from_str(text(&server.response(11))).unwrap();
+    assert_eq!(body["providers"]["kimi"]["status"], "stale", "{body}");
+
+    // The kept report was replaced by nothing, so Kimi is read again.
+    let records = fleet.records().len();
+    fresh_read(&fleet, &mut server, unix_now() + 3_600);
+    assert_eq!(fleet.records().len(), records + 2, "Kimi was read again");
+    assert!(server.finish().0.success());
 }
 
 #[test]
@@ -443,7 +640,9 @@ fn kimi_refuses_an_answer_that_is_not_the_measured_account_response() {
         fleet.script("kimi", json!([Listener::step(&listener.ready())]));
         let sent = String::from_utf8_lossy(&response[..response.len().min(120)]).into_owned();
         let request = listener.answer(response);
-        let reports = usage(&mut server, json!({"providers":["kimi"],"full":true}));
+        let from = unix_now();
+        let mut reports = usage(&mut server, json!({"providers":["kimi"],"full":true}));
+        take_read_at(&mut reports["kimi"], from);
         assert_eq!(
             reports["kimi"],
             json!({"status":"unavailable","reason":reason,"routable":false}),
@@ -525,7 +724,9 @@ fn kimi_refuses_a_ready_line_it_cannot_use_without_connecting() {
     let mut server = fleet.server("codex");
     for (step, reason) in cases {
         fleet.script("kimi", json!([step]));
-        let reports = usage(&mut server, json!({"providers":["kimi"]}));
+        let from = unix_now();
+        let mut reports = usage(&mut server, json!({"providers":["kimi"]}));
+        take_read_at(&mut reports["kimi"], from);
         assert_eq!(
             reports["kimi"],
             json!({"status":"unavailable","reason":reason,"routable":false}),
@@ -585,6 +786,7 @@ fn a_kimi_server_that_cannot_be_started_leaves_no_scratch_directory() {
     .unwrap();
     fleet.script("kimi", json!([{"stdout":"unexpected server start"}]));
     let mut server = fleet.server("codex");
+    let from = unix_now();
     server.start_call(15, "usage", json!({"providers":["kimi"]}));
     let until = Instant::now() + WAIT;
     while !probing.exists() {
@@ -599,7 +801,8 @@ fn a_kimi_server_that_cannot_be_started_leaves_no_scratch_directory() {
     std::fs::rename(&installed, installed.with_extension("moved")).unwrap();
     std::fs::write(&release, []).unwrap();
 
-    let report: Value = serde_json::from_str(text(&server.response(15))).unwrap();
+    let mut report: Value = serde_json::from_str(text(&server.response(15))).unwrap();
+    take_read_at(&mut report["providers"]["kimi"], from);
     assert_eq!(
         report["providers"]["kimi"],
         json!({"status":"unavailable","reason":"unavailable","routable":false})
@@ -625,12 +828,14 @@ fn a_closed_connection_stops_kimi_while_its_server_has_yet_to_answer() {
     step["hold_file"] = json!(lock);
     fleet.script("kimi", json!([step]));
     let mut server = fleet.server("claude");
+    let from = unix_now();
     server.start_call(12, "usage", json!({"providers":["kimi"]}));
     // The request has arrived and no answer follows, so the read is waiting on the socket.
     let pending = listener.wait_for_connection();
     assert_eq!(request_head(&pending), expected_request(listener.port()));
     server.close_input();
-    let report: Value = serde_json::from_str(text(&server.response(12))).unwrap();
+    let mut report: Value = serde_json::from_str(text(&server.response(12))).unwrap();
+    take_read_at(&mut report["providers"]["kimi"], from);
     assert_eq!(
         report["providers"]["kimi"],
         json!({"status":"unavailable","reason":"cancelled","routable":false})

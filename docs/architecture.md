@@ -1050,7 +1050,7 @@ server that Kimi starts. [ADR 007](adr/007-the-kimi-usage-read-makes-one-loopbac
 
 Each read has a ten-second deadline including CLI lookup and the D7 version probe, followed by
 D6 process cleanup. Every read is backed by a CLI command and probes on every request under
-that same deadline. Copilot's account reader checks `gh --version` for the `gh version ` prefix
+that same deadline, except that a reused Kimi report (below) starts nothing. Copilot's account reader checks `gh --version` for the `gh version ` prefix
 because its command runs through GitHub CLI.
 Failure to read one account leaves the other result available. If the OS stalls while creating a process, the
 account read can return while the launch worker still waits for a handle. D6 cleans up a handle
@@ -1164,7 +1164,22 @@ check with 2.9.0, the release it was measured on, and starts no server for an ol
   and a fixed diagnostic. Any other error or HTTP status yields `unavailable`. The response has no
   observation time, plan tier or model prices. Starting the server starts more of Kimi than the
   read needs, and the port is open to local processes for the length of the read. ADR 007 lists
-  both. Kimi Code 2.8.1 on macOS listed configured providers, model counts and a default model
+  both. Each Proxenos server process keeps its last successful Kimi report and returns it,
+  with `reused: true`, to calls for up to 60 seconds unless a reset it names passes, instead of
+  starting Kimi again, because every start repeats Kimi's own start-up work
+  ([#186](https://github.com/mateusz-klatt/proxenos/issues/186)). A fresh read reports
+  `reused: false`. The reuse period is the minute, or the time from the read to the earliest
+  reset if that is shorter. It is measured from the arrival of the response on both the
+  monotonic and the wall clock, and reuse ends when either leaves it, so neither a suspend nor
+  a clock set back extends it. A stale reading and failures are not kept. Every Kimi report,
+  failures included, carries `read_at_unix_seconds`: when the response arrived, or for a
+  failure when the attempt ended. Kimi is read after the other requested providers, so a kept
+  report is checked just before the reply. The kept report belongs to the server process: after
+  switching or signing out of the Kimi account, a call can return the old quota until the
+  minute ends, and restarting the server discards it. Two calls that both find no report to
+  reuse each start Kimi, and the later response is kept. A response that arrived before the
+  latest one is discarded even after the latest reading was dropped, so a slow read cannot bring
+  back older data. A later stale response drops the kept report. Kimi Code 2.8.1 on macOS listed configured providers, model counts and a default model
   with `kimi provider list`, which takes no prompt and exposes no quota. Help documents `-p` as
   model prompt mode, and the CLI documents `/usage` in the interactive UI. The Windows draft's
   account GET with the saved token received HTTP 401. Moonshot API-key balance does not answer the
