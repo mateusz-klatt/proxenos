@@ -2,7 +2,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 use crate::provider_support::{
-    AUTHENTICATION_FAILURE_MESSAGE, Fleet, assert_observed_failure, assert_reported_failure, call,
+    AUTHENTICATION_FAILURE_MESSAGE, Fleet, WITHHELD_DIAGNOSTIC, assert_observed_failure,
+    assert_reported_failure, call,
 };
 
 const FINISHED: &str = include_str!("../fixtures/codex/finished.jsonl");
@@ -332,7 +333,9 @@ fn captured_missing_provider_key_reports_the_terminal_error_without_an_answer() 
         "{result}"
     );
     assert!(result["reported"]["content"].is_null(), "{result}");
-    assert_eq!(result["reported"]["diagnostic"], stderr, "{result}");
+    // The captured stderr holds only the stdin notice, which names no cause.
+    assert!(stderr.starts_with("Reading additional input from stdin..."));
+    assert!(result["reported"]["diagnostic"].is_null(), "{result}");
     assert_eq!(invocations(&fleet).len(), 1, "{result}");
 }
 
@@ -825,4 +828,110 @@ fn codex_retry_keeps_confirmed_thread_id_when_second_attempt_fails_early() {
     assert_eq!(result["reported"]["diagnostic"], "transport dropped");
     fleet.assert_steps_remaining("codex", 0);
     assert_eq!(invocations(&fleet).len(), 2);
+}
+
+#[test]
+fn codex_leaves_its_stdin_notice_out_of_a_diagnostic() {
+    // The notice is the whole stderr of a captured successful start.
+    let notice = include_str!("../fixtures/codex/captured-start-ok.stderr.txt");
+    let fleet = Fleet::new(&["codex", "grok"]);
+    let ready = fleet.root.join("notice.ready");
+    fleet.script(
+        "codex",
+        json!([
+            {"stderr":notice, "ready":ready, "sleep_ms":30_000},
+            {"stderr":format!("{notice}transport dropped\n"), "code":1},
+            {"stderr":"Reading additional input from stdin...\r\ntransport dropped\r\n", "code":1},
+            {"stderr":"transport dropped\nReading additional input from stdin...", "code":1},
+            {"stdout":format!("{{\"type\":\"thread.started\",\"thread_id\":\"{THREAD}\"}}"),
+             "stderr":format!("{notice}You've hit your usage limit.\n"), "code":1},
+            {"stderr":notices_past_the_head(notice), "code":1},
+            {"stderr":"Reading additional input from stdin... then the pipe closed\n", "code":1},
+        ]),
+    );
+    // Only Codex declares the notice, so another provider keeps the same line.
+    fleet.script("grok", json!([{"stderr":notice, "code":1}]));
+    let mut server = fleet.server("claude");
+
+    // Stopped at its deadline after the notice alone: nothing on stderr names a cause.
+    let stopped = call(
+        &mut server,
+        "codex",
+        json!({"prompt":"Reply with OK.", "timeout_ms":5_000}),
+    );
+    assert_observed_failure(&stopped, "timeout", "deadline");
+    // The stub wrote the notice before its deadline, so the missing diagnostic is the filter's.
+    assert!(ready.exists(), "{stopped}");
+    assert_eq!(
+        stopped["observed"]["attempts"][0]["stderr_bytes"],
+        notice.len(),
+        "{stopped}"
+    );
+    assert!(stopped["reported"]["diagnostic"].is_null(), "{stopped}");
+
+    // Other stderr lines are kept as written.
+    let failed = call(&mut server, "codex", json!({"prompt":"Reply with OK."}));
+    assert_observed_failure(&failed, "abnormal_exit", "exit code 1");
+    assert_eq!(
+        failed["reported"]["diagnostic"], "transport dropped\n",
+        "{failed}"
+    );
+
+    // CRLF line ends, and a notice on a last line without a newline, are recognized too.
+    let crlf = call(&mut server, "codex", json!({"prompt":"Reply with OK."}));
+    // The CRLF notice is dropped; D2's plain-text pass then removes the remaining CR.
+    assert_eq!(
+        crlf["reported"]["diagnostic"], "transport dropped\n",
+        "{crlf}"
+    );
+    let unterminated = call(&mut server, "codex", json!({"prompt":"Reply with OK."}));
+    assert_eq!(
+        unterminated["reported"]["diagnostic"], "transport dropped\n",
+        "{unterminated}"
+    );
+
+    // A failure read from stderr leaves the notice out of its message as well.
+    let quota = call(&mut server, "codex", json!({"prompt":"Reply with OK."}));
+    assert_eq!(quota["reported"]["failure"]["kind"], "quota", "{quota}");
+    let message = quota["reported"]["failure"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("You've hit your usage limit."),
+        "{quota}"
+    );
+    assert!(
+        !quota.to_string().contains("Reading additional input"),
+        "{quota}"
+    );
+
+    // A cut stderr may hide other lines, so even notices alone in its head are withheld (D2).
+    let cut = call(&mut server, "codex", json!({"prompt":"Reply with OK."}));
+    assert_eq!(
+        cut["observed"]["attempts"][0]["stderr_middle_elided"], true,
+        "{cut}"
+    );
+    assert_eq!(cut["reported"]["diagnostic"], WITHHELD_DIAGNOSTIC, "{cut}");
+
+    // Only a whole line is a notice: one that goes on after it is kept.
+    let longer = call(&mut server, "codex", json!({"prompt":"Reply with OK."}));
+    assert_eq!(
+        longer["reported"]["diagnostic"],
+        "Reading additional input from stdin... then the pipe closed\n",
+        "{longer}"
+    );
+    fleet.assert_steps_remaining("codex", 0);
+
+    let grok = call(&mut server, "grok", json!({"prompt":"Reply with OK."}));
+    assert_eq!(grok["reported"]["diagnostic"], notice, "{grok}");
+    fleet.assert_steps_remaining("grok", 0);
+}
+
+/// A stderr of whole notices whose kept 1 MiB head ends on a line boundary, and that runs past
+/// the 4 MiB capture limit so the middle is cut.
+fn notices_past_the_head(notice: &str) -> String {
+    let crlf = notice.replace('\n', "\r\n");
+    // Lines of 40 and 39 bytes fill the head exactly: 22 * 40 + 26_864 * 39 = 1 MiB.
+    assert_eq!((crlf.len(), notice.len()), (40, 39));
+    let head = crlf.repeat(22) + &notice.repeat(26_864);
+    assert_eq!(head.len(), 1 << 20);
+    head + &notice.repeat((4 << 20) / notice.len())
 }
