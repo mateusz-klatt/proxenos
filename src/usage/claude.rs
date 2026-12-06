@@ -2,7 +2,7 @@
 use std::time::SystemTime;
 
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
-use jiff::tz::{AmbiguousOffset, TimeZone};
+use jiff::tz::{AmbiguousOffset, TimeZone, TimeZoneDatabase};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -219,7 +219,13 @@ fn reset_at(label: &str, now: DateTime<Utc>, duration_seconds: u64) -> Option<i6
     // the host's IANA zone, such as `(Europe/Budapest)`. A name the zone database does not know
     // leaves the reset unknown.
     let (label, zone) = label.strip_suffix(')')?.rsplit_once(" (")?;
-    let zone = TimeZone::get(zone).ok()?;
+    // Only the bundled database is asked, so no build feature can bring in the host's zone files.
+    // It maps `Etc/Unknown` to an unknown zone and keeps `Factory`, both of which convert as UTC
+    // and name no place, so neither gives a reset.
+    let zone = TimeZoneDatabase::bundled()
+        .get(zone)
+        .ok()
+        .filter(|zone| !zone.is_unknown() && zone.iana_name() != Some("Factory"))?;
     // The CLI formats the reset for en-US whatever the user's locale is. The macOS capture
     // joins date and time with " at " and the Linux capture with ", ". An hour on the hour has
     // no minutes, and a reset in another calendar year names that year. Chrono's own parser
