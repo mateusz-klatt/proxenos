@@ -123,10 +123,10 @@ async fn account(port: u16, token: &str) -> ReadResult<Vec<u8>> {
         .ok_or("capture")
 }
 
-/// `read_at` is the Unix second the response arrived, and `since` the time since then on the
-/// monotonic clock. Staleness is judged no earlier than their sum, even if the wall clock is set
-/// back while the server stops.
-fn report(response: &[u8], read_at: i64, since: Duration) -> ReadResult<Value> {
+/// `read_at_ms` is the Unix millisecond the response arrived, and `since` the time since then on
+/// the monotonic clock. Staleness is judged no earlier than the second their sum falls in, even if
+/// the wall clock is set back while the server stops.
+fn report(response: &[u8], read_at_ms: i64, since: Duration) -> ReadResult<Value> {
     let response = std::str::from_utf8(response).map_err(|_| "invalid_report")?;
     let (head, body) = response.split_once("\r\n\r\n").ok_or("invalid_report")?;
     // The captured head separates its lines with CRLF only. A bare CR or LF could hide a
@@ -185,8 +185,10 @@ fn report(response: &[u8], read_at: i64, since: Duration) -> ReadResult<Value> {
         Account::Error { .. } => return Err("unavailable"),
     };
 
-    let since = i64::try_from(since.as_secs()).unwrap_or(i64::MAX);
-    let now = super::unix_now().max(read_at.saturating_add(since));
+    // Both parts are added in milliseconds and floored once, so fractions of a second carry.
+    let since = i64::try_from(since.as_millis()).unwrap_or(i64::MAX);
+    let floor = read_at_ms.saturating_add(since).div_euclid(1000);
+    let now = super::unix_now().max(floor);
     let mut stale = false;
     let mut windows = Vec::new();
     for (limit, bucket, period, duration) in [
@@ -275,7 +277,7 @@ pub(super) async fn read(
     stopped.and(status).map_err(|_| "cleanup_failed")?;
     result.and_then(|(response, arrived, read_at)| {
         let read_at_seconds = read_at.div_euclid(1000);
-        let mut report = report(&response, read_at_seconds, arrived.elapsed())?;
+        let mut report = report(&response, read_at, arrived.elapsed())?;
         report["read_at_unix_seconds"] = json!(read_at_seconds);
         Ok((report, arrived, read_at))
     })
@@ -307,26 +309,42 @@ mod tests {
         let now = crate::usage::unix_now();
         // The wall clock reads earlier than the read second, as after it was set back: a reset
         // between the two has already passed for the reading.
-        let read_later = report(&response(now + 60), now + 3_600, Duration::ZERO).unwrap();
-        assert_eq!(read_later["status"], "stale");
+        let read_later = report(&response(now + 60), (now + 3_600) * 1000, Duration::ZERO);
+        assert_eq!(read_later.unwrap()["status"], "stale");
         // A read second behind the clock leaves a future reset open.
-        let read_earlier = report(&response(now + 60), now - 3_600, Duration::ZERO).unwrap();
-        assert_eq!(read_earlier["status"], "freshness_unknown");
+        let read_earlier = report(&response(now + 60), (now - 3_600) * 1000, Duration::ZERO);
+        assert_eq!(read_earlier.unwrap()["status"], "freshness_unknown");
     }
 
     #[test]
     fn staleness_counts_the_monotonic_time_since_the_read() {
-        let now = crate::usage::unix_now();
-        // The wall clock was set back by about two minutes after the answer arrived, so it
-        // still reads the read second. Two minutes have passed on the monotonic clock, which
-        // carries the reading past a reset one minute after the read.
-        let moved = report(&response(now + 60), now, Duration::from_secs(120)).unwrap();
-        assert_eq!(moved["status"], "stale");
-        // Without that time the same reset is still ahead.
-        let fresh = report(&response(now + 60), now, Duration::ZERO).unwrap();
-        assert_eq!(fresh["status"], "freshness_unknown");
+        // The read is an hour ahead of the wall clock, as after the clock was set back, so only
+        // the read time and the monotonic span decide.
+        let base = crate::usage::unix_now() + 3_600;
+        let status = |reset: i64, read_at_ms: i64, since: Duration| {
+            report(&response(reset), read_at_ms, since).unwrap()["status"].clone()
+        };
+        // A reset one minute after the read has passed once a minute has passed, and not before.
+        let read_at_ms = base * 1000;
+        assert_eq!(
+            status(base + 60, read_at_ms, Duration::from_secs(60)),
+            "stale"
+        );
+        assert_eq!(
+            status(base + 60, read_at_ms, Duration::from_secs(59)),
+            "freshness_unknown"
+        );
+        // Fractions carry: 800 ms into a second plus 400 ms reaches the next second.
+        let late_ms = base * 1000 + 800;
+        assert_eq!(
+            status(base + 1, late_ms, Duration::from_millis(400)),
+            "stale"
+        );
+        assert_eq!(
+            status(base + 1, late_ms, Duration::from_millis(100)),
+            "freshness_unknown"
+        );
         // A monotonic span too long for the clock saturates instead of wrapping.
-        let saturated = report(&response(now + 60), now, Duration::MAX).unwrap();
-        assert_eq!(saturated["status"], "stale");
+        assert_eq!(status(base + 60, read_at_ms, Duration::MAX), "stale");
     }
 }
