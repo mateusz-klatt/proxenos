@@ -630,6 +630,14 @@ fn final_turn_session_errors_map_onto_existing_failure_kinds() {
             Some("Model \"gpt-6.2-sol\" is not available"),
         ),
         (
+            error(
+                json!({"errorType":"query","statusCode":503,"message":"Model \"gpt-5\" failed and the fallback \"other\" is not available"}),
+            ),
+            "unknown",
+            "Copilot reported HTTP 503.",
+            Some("Model \"gpt-5\" failed and the fallback \"other\" is not available"),
+        ),
+        (
             error(json!({"errorType":"query","message":"Model list refresh failed"})),
             "unknown",
             "Copilot reported a session error.",
@@ -689,10 +697,20 @@ fn completed_turn(extra: &[Value], exit_code: i64) -> String {
 #[test]
 fn a_late_exit_keeps_a_completed_turn_only_when_copilot_reported_success() {
     let in_turn_error = json!({"type":"session.error","data":{"turnId":"current","errorType":"query","statusCode":503,"message":"outage"}});
+    let unattributed_error = json!({"type":"session.error","data":{"errorType":"query","statusCode":503,"message":"outage"}});
     let unanswered = stream(&[
         json!({"type":"assistant.turn_start","data":{"turnId":"current"}}),
         json!({"type":"assistant.turn_end","data":{"turnId":"current"}}),
         json!({"type":"result","exitCode":0,"sessionId":SESSION}),
+    ]);
+    // A nested result as the last line does not speak for the main session, even when it
+    // reports success and names the session.
+    let nested_success = stream(&[
+        json!({"type":"assistant.turn_start","data":{"turnId":"current"}}),
+        json!({"type":"assistant.message","data":{"turnId":"current","content":"Done.","toolRequests":[]}}),
+        in_turn_error.clone(),
+        json!({"type":"assistant.turn_end","data":{"turnId":"current"}}),
+        json!({"type":"result","exitCode":0,"sessionId":SESSION,"parentToolCallId":"tool"}),
     ]);
     let fleet = Fleet::new(&["copilot"]);
     fleet.script(
@@ -703,6 +721,8 @@ fn a_late_exit_keeps_a_completed_turn_only_when_copilot_reported_success() {
             {"code":129,"stdout":completed_turn(&[], 0)},
             {"code":1,"stdout":completed_turn(&[], 1)},
             {"code":1,"stdout":completed_turn(&[in_turn_error], 0)},
+            {"code":1,"stdout":completed_turn(&[unattributed_error], 0)},
+            {"code":1,"stdout":nested_success},
             {"code":1,"stdout":completed_turn(&[], 0),"stderr":LOGIN_ERR},
             {"code":1,"stdout":unanswered}
         ]),
@@ -744,7 +764,14 @@ fn a_late_exit_keeps_a_completed_turn_only_when_copilot_reported_success() {
         "Copilot reported exit code 1.",
     );
 
-    for case in ["final-turn error", "sign-in stderr", "no answer"] {
+    let mut refused = Vec::new();
+    for case in [
+        "final-turn error",
+        "error without a turn",
+        "nested result",
+        "sign-in stderr",
+        "no answer",
+    ] {
         let failed = call(&mut server, "copilot", json!({"prompt":"check"}));
         assert!(failed["reported"]["content"].is_null(), "{case}: {failed}");
         assert!(
@@ -755,5 +782,19 @@ fn a_late_exit_keeps_a_completed_turn_only_when_copilot_reported_success() {
         );
         assert_eq!(failed["observed"]["attempts"][0]["exit_code"], 1, "{case}");
         assert_eq!(failed["observed"]["state"], "failed", "{case}");
+        refused.push(failed);
+    }
+    // An error attributed to the final turn still classifies the failure when Copilot's result
+    // claimed success.
+    assert_reported_failure(
+        &refused[0],
+        Some(("abnormal_exit", "exit code 1")),
+        "unknown",
+        "Copilot reported HTTP 503.",
+    );
+    assert_eq!(refused[0]["reported"]["diagnostic"], "outage");
+    for failed in &refused[1..3] {
+        assert!(failed["reported"]["failure"].is_null(), "{failed}");
+        assert_observed_failure(failed, "abnormal_exit", "exit code 1");
     }
 }

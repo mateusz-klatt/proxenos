@@ -63,11 +63,13 @@ fn is_main_event(event: &Value) -> bool {
         && event["data"]["parentToolCallId"].is_null()
 }
 
-/// The last main-session error with text in the final turn of `session_id`, if any.
-fn final_session_error<'a>(events: &'a [Value], session_id: &str) -> Option<&'a Value> {
+/// The last main-session error with text in the final turn of `session_id`, if any, and whether
+/// that turn also had a main-session error with text that names no turn.
+fn final_session_errors<'a>(events: &'a [Value], session_id: &str) -> (Option<&'a Value>, bool) {
     let mut matching_session = true;
     let mut turn_id = None;
     let mut error = None;
+    let mut unattributed = false;
     for event in events.iter().filter(|event| is_main_event(event)) {
         let data = &event["data"];
         let kind = event["type"].as_str();
@@ -78,26 +80,36 @@ fn final_session_error<'a>(events: &'a [Value], session_id: &str) -> Option<&'a 
                     kind == Some("result") || data["sessionId"].as_str() == Some(session_id);
                 turn_id = None;
                 error = None;
+                unattributed = false;
             }
             Some("assistant.turn_start") => {
                 turn_id = event_turn_id.map(str::to_owned);
                 error = None;
+                unattributed = false;
             }
-            Some("session.error")
-                if matching_session
-                    && turn_id
-                        .as_deref()
-                        .is_none_or(|current| Some(current) == event_turn_id) =>
-            {
-                error = data["message"]
+            Some("session.error") if matching_session => {
+                let text = data["message"]
                     .as_str()
-                    .is_some_and(|text| !text.trim().is_empty())
-                    .then_some(data);
+                    .is_some_and(|text| !text.trim().is_empty());
+                match (turn_id.as_deref(), event_turn_id) {
+                    (Some(current), Some(other)) if current != other => {}
+                    // Not attributed to the open turn, so it does not classify the failure, but
+                    // it is still an error during that turn.
+                    (Some(_), None) => unattributed |= text,
+                    _ => error = text.then_some(data),
+                }
             }
             _ => {}
         }
     }
-    error
+    (error, unattributed)
+}
+
+/// `Model "<name>" is not available`, with one quoted name and nothing quoted after it.
+fn is_unavailable_model(text: &str) -> bool {
+    text.strip_prefix("Model \"")
+        .and_then(|rest| rest.split_once('"'))
+        .is_some_and(|(name, rest)| !name.is_empty() && rest.starts_with(" is not available"))
 }
 
 /// Maps the structured fields of a Copilot `session.error` onto an existing failure kind.
@@ -125,7 +137,7 @@ fn session_failure(data: &Value) -> (Failure, Option<String>) {
             FailureKind::Quota,
             "Copilot reported that a quota or rate limit was reached.".to_owned(),
         )
-    } else if text.starts_with("Model \"") && text.contains("\" is not available") {
+    } else if is_unavailable_model(text) {
         (
             FailureKind::InvalidRequest,
             "Copilot reported that the requested model is not available.".to_owned(),
@@ -166,14 +178,15 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
     let events: Vec<Value> = lines
         .filter_map(|line| serde_json::from_slice(line).ok())
         .collect();
-    // Only an intact stream of this session can attribute an error to its final turn.
-    let session_error = id
-        .filter(|id| {
-            !run.stdout.truncated()
-                && is_main_event(&terminal)
-                && expected.is_none_or(|expected| expected == *id)
-        })
-        .and_then(|id| final_session_error(&events, id));
+    // Only an intact stream whose last line is this session's main terminal event can speak for
+    // the final turn: attribute an error to it, or report that it succeeded.
+    let confirmed = id.filter(|id| {
+        !run.stdout.truncated()
+            && is_main_event(&terminal)
+            && expected.is_none_or(|expected| expected == *id)
+    });
+    let (session_error, unattributed) =
+        confirmed.map_or((None, false), |id| final_session_errors(&events, id));
     let cli = cli_failure(run.stderr.head(), expected);
     // A late exit: Copilot's own result says the turn succeeded, but the process then exited
     // with an ordinary non-zero status. The answer is checked below like any other.
@@ -181,21 +194,25 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
         .code
         .filter(|code| (1..=128).contains(code))
         .filter(|_| {
-            status == Some(0) && !run.stdout.truncated() && session_error.is_none() && cli.is_none()
+            status == Some(0)
+                && confirmed.is_some()
+                && session_error.is_none()
+                && !unattributed
+                && cli.is_none()
         });
     if (run.code != Some(0) && late_exit.is_none()) || status != Some(0) {
-        report.failure = cli.or_else(|| {
-            status.filter(|&code| code != 0).map(|code| {
-                if let Some(data) = session_error {
-                    let (failure, diagnostic) = session_failure(data);
-                    report.diagnostic = diagnostic;
-                    return failure;
-                }
+        report.failure = cli.or_else(|| match session_error {
+            Some(data) => {
+                let (failure, diagnostic) = session_failure(data);
+                report.diagnostic = diagnostic;
+                Some(failure)
+            }
+            None => status.filter(|&code| code != 0).map(|code| {
                 Failure::new(
                     FailureKind::Unknown,
                     format!("Copilot reported exit code {code}."),
                 )
-            })
+            }),
         });
         return report;
     }
