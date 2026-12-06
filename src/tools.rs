@@ -369,7 +369,11 @@ mod test_tools {
 
     use crate::background::Background;
     use crate::mcp::{Activity, ToolOutcome, ToolSpec};
-    use crate::supervise::{self, CaptureMode, Finished, Launch};
+    use crate::supervise::{self, CaptureMode, Finished, Launch, TerminalLine};
+
+    fn test_terminal_line(line: &[u8]) -> bool {
+        line == b"proxenos test terminal line"
+    }
 
     fn spec(name: &str, description: &str, schema: Value) -> ToolSpec {
         ToolSpec {
@@ -401,7 +405,8 @@ mod test_tools {
                         "capture_limit": { "type": "integer", "minimum": 0 },
                         "temp_file": { "type": "string", "description": "Create a new temporary file for the child at this path." },
                         "sharing_retry_ms": { "type": "integer", "minimum": 0, "description": "Windows sharing-violation retry budget for the temporary file, in milliseconds (default 1000)." },
-                        "on_cancel": { "enum": ["start", "drop"], "description": "Start with the cancelled token, or drop the running supervisor when the call is cancelled." }
+                        "on_cancel": { "enum": ["start", "drop"], "description": "Start with the cancelled token, or drop the running supervisor when the call is cancelled." },
+                        "terminal_line": { "type": "boolean", "description": "Treat the stdout line `proxenos test terminal line` as the child's terminal line (ADR 009)." }
                     },
                     "required": ["program", "deadline_ms", "capture_limit"]
                 }),
@@ -510,7 +515,8 @@ mod test_tools {
             ),
             temporary_files,
             host_lock: None,
-            terminal_line: None,
+            terminal_line: (arguments.get("terminal_line") == Some(&Value::Bool(true)))
+                .then_some(test_terminal_line as TerminalLine),
         };
         let on_cancel = arguments.get("on_cancel").and_then(Value::as_str);
         if on_cancel == Some("start") {

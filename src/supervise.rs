@@ -101,6 +101,7 @@ impl Ending {
             Self::Cancelled => "cancelled",
             #[cfg(unix)]
             Self::MemoryLimit => "memory_limit",
+            Self::AfterTerminalLine => "after_terminal_line",
         }
     }
 }
