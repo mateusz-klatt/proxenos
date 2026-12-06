@@ -498,6 +498,33 @@ fn a_response_older_than_the_latest_is_not_kept_after_the_latest_is_dropped() {
 }
 
 #[test]
+fn a_later_stale_response_drops_the_kept_report() {
+    let fleet = measured_usage_fleet(&["kimi"]);
+    let mut server = fleet.server("codex");
+
+    // The first read connects and waits for its answer while a second read is kept.
+    let listener = Listener::bind();
+    fleet.script("kimi", json!([Listener::step(&listener.ready())]));
+    server.start_call(11, "usage", json!({"providers":["kimi"]}));
+    let pending = listener.wait_for_connection();
+    assert_eq!(request_head(&pending), expected_request(listener.port()));
+    fresh_read(&fleet, &mut server, unix_now() + 3_600);
+
+    // The first read's answer arrives later and is already stale.
+    let limit = json!({"limit5h":{"usedRatio":0.5,"resetAt":rfc3339(unix_now() - 60)}});
+    (&pending).write_all(&answer_with(quota(limit))).unwrap();
+    drop(pending);
+    let body: Value = serde_json::from_str(text(&server.response(11))).unwrap();
+    assert_eq!(body["providers"]["kimi"]["status"], "stale", "{body}");
+
+    // The kept report was replaced by nothing, so Kimi is read again.
+    let records = fleet.records().len();
+    fresh_read(&fleet, &mut server, unix_now() + 3_600);
+    assert_eq!(fleet.records().len(), records + 2, "Kimi was read again");
+    assert!(server.finish().0.success());
+}
+
+#[test]
 fn kimi_refuses_an_answer_that_is_not_the_measured_account_response() {
     let oversized = {
         let mut response = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
