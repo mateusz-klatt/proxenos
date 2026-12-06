@@ -1,8 +1,8 @@
 //! Subscription windows printed by Claude Code's built-in local usage command.
 use std::time::SystemTime;
 
-use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Utc};
-use chrono_tz::Tz;
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
+use jiff::tz::{AmbiguousOffset, TimeZone, TimeZoneDatabase};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -196,13 +196,36 @@ fn clock(text: &str) -> Option<NaiveTime> {
     NaiveTime::from_hms_opt(unpadded(hour, 12)? % 12 + afternoon, minute, 0)
 }
 
+// The instant of a local time in a zone. A repeated local time takes its earlier offset, and a
+// skipped one has no instant.
+fn zoned_timestamp(zone: &TimeZone, local: NaiveDateTime) -> Option<i64> {
+    // A clock year outside jiff's range of -9999 to 9999 has no civil time there.
+    let year = i16::try_from(local.year()).ok()?;
+    let [month, day, hour, minute] =
+        [local.month(), local.day(), local.hour(), local.minute()].map(|n| n as i8);
+    let civil = jiff::civil::DateTime::new(year, month, day, hour, minute, 0, 0).ok()?;
+    let offset = match zone.to_ambiguous_timestamp(civil).offset() {
+        AmbiguousOffset::Unambiguous { offset } | AmbiguousOffset::Fold { before: offset, .. } => {
+            offset
+        }
+        AmbiguousOffset::Gap { .. } => return None,
+    };
+    Some(local.and_utc().timestamp() - i64::from(offset.seconds()))
+}
+
 fn reset_at(label: &str, now: DateTime<Utc>, duration_seconds: u64) -> Option<i64> {
     // The label ends with the zone the CLI used, in parentheses. Proxenos launches it with
     // `TZ=UTC`, which the CLI honours on macOS and Linux. On Windows it ignores `TZ` and names
     // the host's IANA zone, such as `(Europe/Budapest)`. A name the zone database does not know
     // leaves the reset unknown.
     let (label, zone) = label.strip_suffix(')')?.rsplit_once(" (")?;
-    let zone = zone.parse::<Tz>().ok()?;
+    // Only the bundled database is asked, so no build feature can bring in the host's zone files.
+    // It maps `Etc/Unknown` to an unknown zone and keeps `Factory`, both of which convert as UTC
+    // and name no place, so neither gives a reset.
+    let zone = TimeZoneDatabase::bundled()
+        .get(zone)
+        .ok()
+        .filter(|zone| !zone.is_unknown() && zone.iana_name() != Some("Factory"))?;
     // The CLI formats the reset for en-US whatever the user's locale is. The macOS capture
     // joins date and time with " at " and the Linux capture with ", ". An hour on the hour has
     // no minutes, and a reset in another calendar year names that year. Chrono's own parser
@@ -226,7 +249,6 @@ fn reset_at(label: &str, now: DateTime<Utc>, duration_seconds: u64) -> Option<i6
     years
         .into_iter()
         .filter_map(|year| NaiveDate::from_ymd_opt(year, month, day))
-        .filter_map(|date| zone.from_local_datetime(&date.and_time(time)).earliest())
-        .map(|reset| reset.timestamp())
+        .filter_map(|date| zoned_timestamp(&zone, date.and_time(time)))
         .find(|&reset| reset.abs_diff(now.timestamp()) <= duration_seconds)
 }
