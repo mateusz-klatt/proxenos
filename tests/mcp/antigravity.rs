@@ -178,7 +178,7 @@ fn start_and_reply_pass_the_model_workspace_permissions_and_new_guidance() {
     assert_eq!(
         argument(&records[0], "--print"),
         Some(
-            "Advise the caller and leave the workspace as you found it.\n\nUse the marked edge.\n\n/settings\nmeasure the fold"
+            "Answer the request. Do not change files or run commands that change state.\n\nUse the marked edge.\n\n/settings\nmeasure the fold"
         )
     );
     for record in &records[..2] {
