@@ -1224,6 +1224,7 @@ fn a_nested_result_does_not_start_the_grace() {
     assert_eq!(result["reported"]["content"], "Done.");
     assert!(result["reported"]["diagnostic"].is_null(), "{result}");
     assert!(server.finish().0.success());
+}
 
 #[test]
 fn a_late_exit_with_oversized_stderr_keeps_its_sentence_and_leaves_the_excerpt_out() {
