@@ -101,14 +101,22 @@ two turn captures the working directory path was replaced with `<workspace>`, an
 else changed. Both stderr streams were empty.
 
 `grok usage --json` on the same profile exited 0 with an empty stderr. Its stdout is kept
-unchanged. Proxenos 1.0.x still reports Unified usage as unmeasured; reading this shape is
-tracked in [#104](https://github.com/mateusz-klatt/proxenos/issues/104).
+unchanged.
+
+On 2026-12-06 the same command was run again on that profile with 2.0.13, from an empty
+temporary directory with standard input closed and no model turn. It exited 0 after about
+3.4 seconds with an empty stderr and the same fields: a higher `usedPercent` and the same
+`resetsAt`. The Grok process list before and after the read was the same, and
+`~/.grok/leader.sock` did not exist afterwards. Its stdout is kept unchanged as
+`captured-unified-2.0.13-usage-2026-12-06.stdout.json`. Proxenos reads this shape on 2.0.13
+([#104](https://github.com/mateusz-klatt/proxenos/issues/104)).
 
 | Fixture | SHA-256 |
 | --- | --- |
 | `captured-unified-2.0.13-hosted-start.stdout.json` | `ab26e7f7e20e6bdbddde764357f66485295d451320caf8baac3b7691c3c3727e` |
 | `captured-unified-2.0.13-hosted-reply.stdout.json` | `5cc15b012ef5f3881520bc8a349b1170ad709ee1579cb6b28870ee72ad84c115` |
 | `captured-unified-2.0.13-usage.stdout.json` | `e896640cb3d585c6b934afa13c913835763e69451719eb9bbe31867dc62c117e` |
+| `captured-unified-2.0.13-usage-2026-12-06.stdout.json` | `d20481b361295dbb41182ee4b9a5d2618610cd38076c9f1fefe6c1aebe3dff81` |
 
 ## Subscription usage on macOS
 

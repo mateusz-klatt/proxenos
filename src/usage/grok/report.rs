@@ -1,4 +1,4 @@
-//! Subscription window from Grok's ACP billing response.
+//! Subscription windows from Grok's ACP billing response and from Unified `usage --json`.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -69,6 +69,56 @@ pub(super) fn report(value: Value) -> Result<Value, &'static str> {
             "duration_minutes": (end - start) / 60,
             "starts_at_unix_seconds": start,
             "resets_at_unix_seconds": end
+        }]
+    }))
+}
+
+/// The plan names seen in Unified `usage --json` output.
+const UNIFIED_PLANS: &[&str] = &["Super"];
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Unified {
+    status: String,
+    plan: Option<String>,
+    period: String,
+    used_percent: f64,
+    resets_at: String,
+    partial_failure: Option<Value>,
+}
+
+/// The plan's weekly window from Unified `grok usage --json`. Only the measured shape is read:
+/// status `ok`, a weekly period, a percentage and a reset time, and no partial failure.
+pub(in crate::usage) fn unified(stdout: &[u8]) -> Result<Value, &'static str> {
+    let usage: Unified = serde_json::from_slice(stdout).map_err(|_| "invalid_report")?;
+    if usage.status != "ok"
+        || usage.period != "weekly"
+        || usage.partial_failure.is_some()
+        || !(0.0..=100.0).contains(&usage.used_percent)
+    {
+        return Err("invalid_report");
+    }
+    let reset = unix_seconds(&usage.resets_at).ok_or("invalid_report")?;
+    let status = if reset <= unix_now() {
+        "stale"
+    } else {
+        "freshness_unknown"
+    };
+    let plan = usage
+        .plan
+        .as_deref()
+        .and_then(|plan| map_known(plan, UNIFIED_PLANS));
+    Ok(json!({
+        "status": status,
+        "source": "grok_usage_json",
+        "routable": false,
+        "plan": plan,
+        "windows": [{
+            "bucket": "credits",
+            "period": "weekly",
+            "used_percent": usage.used_percent,
+            "duration_minutes": 10_080,
+            "resets_at_unix_seconds": reset
         }]
     }))
 }
