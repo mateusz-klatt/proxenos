@@ -1328,8 +1328,17 @@ fn usage_reads_the_plan_window_of_unified_grok_2013_from_its_captures() {
         stub_version(&fleet, "grok", super::grok::UNIFIED_2013_VERSION);
         fleet.script("grok", json!([{"stdout": capture}]));
         let mut server = fleet.server("kimi");
-        let reports = usage(&mut server, json!({"providers":["grok"]}));
-        assert_eq!(reports["grok"], unified_grok_report(capture));
+        let mut reports = usage(&mut server, json!({"providers":["grok"]}));
+        // The status depends on the clock, and the reset can pass between the read and this
+        // check; the test with fixed past and future resets checks each status.
+        let status = reports["grok"]["status"].take();
+        assert!(
+            status == "freshness_unknown" || status == "stale",
+            "{status}"
+        );
+        let mut expected = unified_grok_report(capture);
+        expected["status"] = Value::Null;
+        assert_eq!(reports["grok"], expected);
         let records = fleet.records();
         assert_eq!(records.len(), 2, "{records:?}");
         assert_eq!(records[0]["args"], json!(["--version"]));
