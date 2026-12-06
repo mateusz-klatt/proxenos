@@ -58,7 +58,7 @@ pub struct Provider {
     pub interrupted_start_notes: Option<&'static InterruptedSessionNotes>,
     pub interrupted_reply_notes: Option<&'static InterruptedSessionNotes>,
     /// The complete stdout line this CLI writes last, after which it must exit (ADR 009).
-    pub terminal_line: Option<fn(&[u8]) -> bool>,
+    pub terminal_line: Option<crate::supervise::TerminalLine>,
     completion_evidence: CompletionEvidence,
     pub prepare: fn(&mut Turn) -> Result<(), String>,
     pub argv: fn(&Turn, &Path) -> CommandLine,

@@ -24,6 +24,8 @@ use crate::platform;
 const DRAIN: Duration = Duration::from_secs(2);
 /// How long a leader may keep running after the terminal line its provider declares (ADR 009).
 pub const TERMINAL_EXIT_GRACE: Duration = Duration::from_secs(10);
+/// A provider's test for its CLI's last stdout line, given the line without its newline.
+pub type TerminalLine = fn(&[u8]) -> bool;
 /// Longer lines are not checked against a provider's terminal-line test.
 const TERMINAL_LINE_LIMIT: usize = 64 << 10;
 pub const CAPTURE_LIMIT: usize = 4 << 20;
@@ -59,7 +61,7 @@ pub struct Launch {
     pub host_lock: Option<HostLockHold>,
     /// The provider's test for the complete stdout line its CLI writes last (ADR 009). Once
     /// that line is read, the leader has [`TERMINAL_EXIT_GRACE`] to exit before it is stopped.
-    pub terminal_line: Option<fn(&[u8]) -> bool>,
+    pub terminal_line: Option<TerminalLine>,
 }
 
 #[derive(Clone, Copy)]
@@ -199,7 +201,7 @@ impl Captured {
         mut pipe: impl AsyncRead + Unpin,
         capture: CaptureMode,
         started: Instant,
-        terminal: Option<(fn(&[u8]) -> bool, &Notify)>,
+        terminal: Option<(TerminalLine, &Notify)>,
         #[cfg(feature = "test-tools")] ready: Option<&Notify>,
     ) -> io::Result<()> {
         let (head_len, limit) = match capture {
@@ -242,14 +244,14 @@ fn terminal_exit_grace() -> Duration {
 
 /// Finds the first complete stdout line that passes a provider's terminal-line test.
 struct LineWatch {
-    test: fn(&[u8]) -> bool,
+    test: TerminalLine,
     line: Vec<u8>,
     overlong: bool,
     seen: bool,
 }
 
 impl LineWatch {
-    fn new(test: fn(&[u8]) -> bool) -> Self {
+    fn new(test: TerminalLine) -> Self {
         Self {
             test,
             line: Vec::new(),
