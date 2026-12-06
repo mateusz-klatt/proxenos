@@ -354,7 +354,8 @@ only that the turn had failed.
 Every delegation has a deadline and a cancellation token. A separate task owns the child process,
 its pipes and its temporary files. A background delegation (D17) therefore outlives the request
 that started it, and is still stopped and reaped on its deadline, on `cancel`, or when the client
-closes the connection.
+closes the connection, within D6's limits. A delegation whose native spawn stalls is stopped only
+once spawn returns ([ADR 008](adr/008-the-deadline-starts-after-spawn-returns.md)).
 
 ### D4. MCP through `rmcp`, pinned and kept behind one module
 
@@ -833,11 +834,13 @@ Across the six providers, `reported.model`, `reported.usage`, and `reported.sess
   Proxenos observes the leader's exit with `waitid` and keeps its PID reserved until the last
   group signal, so a reused PID cannot take that signal to another group. Launches run on
   blocking workers. Their pipe setup and native spawn are serialized. Cancellation and the
-  deadline are checked under the lock immediately before the native spawn call, and the
-  deadline wait starts only after native spawn returns. If the operating system does not return
-  from spawn, a delegation stays pending past its deadline, and the launches queued behind it
-  (including usage reads, probes and git snapshots) start late. A usage read still returns on its
-  own deadline. Other calls keep their timers.
+  deadline are checked under the lock immediately before the native spawn call. Delegations,
+  version probes and git snapshots start their deadline wait only after native spawn returns;
+  usage reads and doctor's handshake race the spawn against their deadline
+  ([ADR 008](adr/008-the-deadline-starts-after-spawn-returns.md)). If the operating system does
+  not return from spawn, a waiting call stays pending past its deadline, and every launch queued
+  behind the lock starts late. A usage read still returns on its own deadline. Other calls keep
+  their timers.
   After the fork, Rust's `Command::spawn` waits for the exec handshake before returning a child
   handle. If the handshake is still stalled when D4's ten-second shutdown limit expires,
   Proxenos exits without that handle. The orphan can run the CLI if exec later succeeds.
@@ -1053,7 +1056,10 @@ Failure to read one account leaves the other result available. If the OS stalls 
 account read can return while the launch worker still waits for a handle. D6 cleans up a handle
 that arrives while Proxenos is still running, subject to D6's Unix exception: if Proxenos exits
 before a stalled `exec` returns (such as when D4's ten-second shutdown limit expires), it exits
-without that handle and the CLI can run afterwards if `exec` later succeeds. On Windows, an invalid
+without that handle and the CLI can run afterwards if `exec` later succeeds. On Unix, a read that
+gives up while its launch is stalled in spawn, or queued behind the process-wide spawn lock, leaves
+its blocked worker threads behind until the stall ends, with no cap across calls
+([#75](https://github.com/mateusz-klatt/proxenos/issues/75)). On Windows, an invalid
 executable can trigger an OS loader dialog during that wait.
 
 Claude and Antigravity's usage commands use prompt mode. After the identity check, and before
@@ -1301,6 +1307,11 @@ implement the Claude Code registration and health check:
   signals and `finish_reap`'s 2-second reap limit so the child and its descendants are stopped. Output is text by default or
   schema-versioned JSON with `--json`, with each check reported as `ok`, `warn`, or `fail`; exit
   status is 0 when no check fails and 1 otherwise.
+  The `cli.<provider>` checks run the D1 version probe, which waits for native spawn to return
+  ([ADR 008](adr/008-the-deadline-starts-after-spawn-returns.md)), and doctor waits for all six
+  before any handshake, so a stalled spawn delays the report past the probe's ten-second cap. On
+  Unix, if doctor exits while its handshake child's `exec` is stalled, the server can start
+  afterwards, as for D9's reads.
 
 After `state_dir.permissions`, `catalog.overlay` checks the separate user configuration
 file (D8). It reports `ok` for a missing, current or undated valid file. It reports `warn`
