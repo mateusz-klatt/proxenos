@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use crate::provider_support::{
     AUTHENTICATION_DIAGNOSTIC, AUTHENTICATION_FAILURE_MESSAGE, Fleet, assert_observed_failure,
-    assert_reported_failure, call,
+    assert_reported_failure, call, call_within,
 };
 
 const START: &str = include_str!("../fixtures/copilot/captured-start-suffix.stdout.jsonl");
@@ -465,14 +465,18 @@ fn a_result_in_a_truncated_stream_cannot_confirm_a_turn() {
         ]),
     );
     let mut server = fleet.server("codex");
-    let result = call(&mut server, "copilot", json!({"prompt":"check"}));
+    // Each call moves more than 8 MiB through the stub's pipes.
+    let call = |server: &mut crate::common::Server, args: Value| {
+        call_within(server, "copilot", args, 3 * crate::common::WAIT)
+    };
+    let result = call(&mut server, json!({"prompt":"check"}));
     assert_observed_failure(&result, "capture", "capture limit");
     let attempt = &result["observed"]["attempts"][0];
     assert_eq!(attempt["stdout_bytes"], stdout.len());
     assert_eq!(attempt["stdout_captured"], 4 << 20);
     assert!(result["reported"]["content"].is_null());
     assert!(result["reported"]["thread_id"].is_null());
-    let failed = call(&mut server, "copilot", json!({"prompt":"check"}));
+    let failed = call(&mut server, json!({"prompt":"check"}));
     assert_reported_failure(
         &failed,
         Some(("abnormal_exit", "exit code 1")),
@@ -486,7 +490,7 @@ fn a_result_in_a_truncated_stream_cannot_confirm_a_turn() {
     assert_eq!(attempt["stderr_middle_elided"], true);
     assert_eq!(attempt["stderr_elided_bytes"], LOGIN_ERR.len());
 
-    let missing = call(&mut server, "copilot", json!({"prompt":"answer elided"}));
+    let missing = call(&mut server, json!({"prompt":"answer elided"}));
     assert_observed_failure(&missing, "capture", "capture limit");
     assert!(missing["reported"]["content"].is_null());
 }

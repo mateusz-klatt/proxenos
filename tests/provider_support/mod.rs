@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -232,7 +233,21 @@ pub fn call(server: &mut Server, name: &str, args: Value) -> Value {
 /// Like [`call`], with a chosen request ID, for tests that send many calls on one server.
 pub fn call_with_id(server: &mut Server, id: i64, name: &str, args: Value) -> Value {
     let answer = server.call(id, name, args);
-    let raw = text(&answer);
+    checked_envelope(&answer)
+}
+
+/// Like [`call`], with a response limit longer than the default, for calls that move many
+/// megabytes and can take longer on a loaded host.
+pub fn call_within(server: &mut Server, name: &str, args: Value, limit: Duration) -> Value {
+    server.start_call(7, name, args);
+    let answer = server
+        .response_within(7, limit)
+        .unwrap_or_else(|error| panic!("{error}"));
+    checked_envelope(&answer)
+}
+
+fn checked_envelope(answer: &Value) -> Value {
+    let raw = text(answer);
     let envelope: Value = serde_json::from_str(raw)
         .unwrap_or_else(|error| panic!("invalid JSON envelope ({error}): {answer}"));
     assert_eq!(envelope["schema_version"], 1, "{envelope}");

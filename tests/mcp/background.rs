@@ -1819,10 +1819,13 @@ fn rejected_antigravity_handoff_stops_the_child_and_releases_capacity() {
     let mut steps = vec![kimi_turn("retained"); 4];
     steps.extend([slow, kimi_turn("still serving")]);
     fleet.script("kimi", json!(steps));
+    // The slow turn outlasts any bound, so it always reaches the handoff. The foreground call
+    // at the end must finish inside the bound, which leaves it headroom on a loaded host: a
+    // one-second bound was passed by 1 ms once.
     let mut command = fleet.command("antigravity");
     command
         .env("PROXENOS_TEST_BACKGROUND_SMALL_LIMITS", "1")
-        .env("PROXENOS_TEST_ANTIGRAVITY_WAIT_LIMIT_MS", "1000");
+        .env("PROXENOS_TEST_ANTIGRAVITY_WAIT_LIMIT_MS", "5000");
     let mut server = Server::start_command(command);
     server.initialize("2025-11-25");
     for id in 0..4 {
