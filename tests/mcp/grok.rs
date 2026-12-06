@@ -118,14 +118,15 @@ fn measured_unified_grok_2013_replays_hosted_turns() {
         json!({"prompt":"Reply with exactly OK","model":"grok-4.7-low-fast"}),
     );
     let chosen = recorded_session_arg(&fleet, "--session-id");
-    // The reply continues the thread that the start returned.
+    // The reply continues the thread that the start returned, with the settings this server
+    // remembered for it.
     let thread = first["reported"]["thread_id"].as_str().unwrap().to_owned();
     assert_eq!(thread, chosen);
     assert_ne!(thread, session, "the reply must not reuse the captured id");
     let second = call(
         &mut server,
         "grok-reply",
-        json!({"prompt":"Reply with exactly OK again","thread_id":thread,"cwd":fleet.root,"mode":"advisory","access":"full","model":"grok-4.7-low-fast"}),
+        json!({"prompt":"Reply with exactly OK again","thread_id":thread}),
     );
     assert_eq!(recorded_session_arg(&fleet, "--resume"), thread);
     for (result, native) in [(&first, &native[0]), (&second, &native[1])] {
