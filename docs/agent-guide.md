@@ -82,8 +82,8 @@ its `source`. A status
 describes the evidence for the reading, such as `stale` after a reset or `freshness_unknown`
 without an observation time. It does not predict whether the next delegation will be accepted.
 Only a Copilot report with status `available` is marked `routable: true`. That needs a future
-reset and a recent, uncached snapshot that matches the response date and is no later than the
-local clock. Codex reports carry no `routable` field. Every other report, including other Copilot
+reset and a recent, uncached snapshot that matches the response date to the second and is no
+later than the local clock. Codex reports carry no `routable` field. Every other report, including other Copilot
 statuses, sets `routable: false`. Treat those readings as advice.
 
 Every read runs a provider CLI command under a ten-second deadline, except a reused Kimi report.
@@ -92,8 +92,8 @@ Codex starts its app server, and Copilot runs GitHub CLI. Some reads start more:
   misreports its version, can spend a turn.
 - The Grok read may start the MCP servers configured for Grok.
 - The Kimi read starts Kimi's local server for one loopback request, and local processes can reach
-  its port during that time. A successful Kimi report is reused (`reused: true`) for 60 seconds,
-  or until the earliest reset it names if that comes sooner. A reused report starts nothing.
+  its port during that time. A successful, non-stale Kimi report is reused (`reused: true`) for
+  60 seconds, or until the earliest reset it names if that comes sooner. A reused report starts nothing.
 
 A failed read returns `status: "unavailable"` with a `reason`, and other providers in the same call
 are unaffected. [Usage readers](architecture.md#d9-usage-reads-subscription-metadata)
