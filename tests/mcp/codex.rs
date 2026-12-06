@@ -845,7 +845,7 @@ fn codex_leaves_its_stdin_notice_out_of_a_diagnostic() {
             {"stderr":"transport dropped\nReading additional input from stdin...", "code":1},
             {"stdout":format!("{{\"type\":\"thread.started\",\"thread_id\":\"{THREAD}\"}}"),
              "stderr":format!("{notice}You've hit your usage limit.\n"), "code":1},
-            {"stderr":notice.repeat((5 << 20) / notice.len()), "code":1},
+            {"stderr":notices_past_the_head(notice), "code":1},
         ]),
     );
     let mut server = fleet.server("claude");
@@ -908,4 +908,15 @@ fn codex_leaves_its_stdin_notice_out_of_a_diagnostic() {
     );
     assert_eq!(cut["reported"]["diagnostic"], WITHHELD_DIAGNOSTIC, "{cut}");
     fleet.assert_steps_remaining("codex", 0);
+}
+
+/// A stderr of whole notices whose kept 1 MiB head ends on a line boundary, and that runs past
+/// the 4 MiB capture limit so the middle is cut.
+fn notices_past_the_head(notice: &str) -> String {
+    let crlf = notice.replace('\n', "\r\n");
+    // Lines of 40 and 39 bytes fill the head exactly: 22 * 40 + 26_864 * 39 = 1 MiB.
+    assert_eq!((crlf.len(), notice.len()), (40, 39));
+    let head = crlf.repeat(22) + &notice.repeat(26_864);
+    assert_eq!(head.len(), 1 << 20);
+    head + &notice.repeat((4 << 20) / notice.len())
 }

@@ -652,9 +652,10 @@ empty omits `reported.content` (matching the other five providers' handling of p
 failures; an Antigravity `SUCCESS` record paired with an observed non-zero exit or timeout still
 retains `reported.content`). On a non-zero exit or incomplete turn, captured standard error
 is inspected before truncating up to 2 KiB into `reported.diagnostic` (omitted when the turn
-classifies as `authentication`, or when stderr holds nothing but lines the provider declares it
-prints whatever the outcome, such as Codex's `Reading additional input from stdin...` on every
-start without a terminal; if either capture was truncated or a failure field or kept
+classifies as `authentication`, or when a complete stderr holds nothing but lines the provider
+declares it prints whatever the outcome, such as Codex's `Reading additional input from
+stdin...` on every start without a terminal; a cut stderr keeps a diagnostic even then, so the
+withholding below applies; if either capture was truncated or a failure field or kept
 diagnostic matches the detector, all-or-nothing D2 withholding replaces them with the fixed
 messages). An authentication failure uses the unified fixed
 `reported.failure.message` and provider-neutral `reported.diagnostic` text from D2 that omits the
