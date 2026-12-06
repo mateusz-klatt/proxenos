@@ -1003,7 +1003,11 @@ fn only_a_main_result_with_a_status_confirms_the_session() {
 #[test]
 fn a_memory_limit_stop_after_a_reported_success_is_never_a_late_exit() {
     let fleet = Fleet::new(&["copilot"]);
-    let baseline = json!({"stdout":completed_turn(&[], 0),"sleep_ms":200});
+    let baseline = json!({
+        "stdout":completed_turn(&[], 0),
+        "alloc_after_output_bytes":1_u64 << 20,
+        "sleep_ms":200
+    });
     // The stub reports the completed turn, then exceeds the limit: on Windows the job refuses the
     // allocation and the stub exits 1 by itself; elsewhere a sample stops it.
     let over = json!({
