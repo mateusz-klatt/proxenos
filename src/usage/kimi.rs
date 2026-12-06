@@ -278,3 +278,35 @@ pub(super) async fn read(
         Ok((report, arrived, read_at))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::report;
+
+    /// A captured-shape response with one five-hour window that resets at `reset`.
+    fn response(reset: i64) -> Vec<u8> {
+        let reset = chrono::DateTime::from_timestamp(reset, 0)
+            .unwrap()
+            .to_rfc3339();
+        let body = format!(
+            r#"{{"data":{{"kind":"ok","quota":{{"usages":{{"limit5h":{{"usedRatio":0.5,"resetAt":"{reset}"}}}}}}}}}}"#
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn staleness_is_judged_no_earlier_than_the_read() {
+        let now = crate::usage::unix_now();
+        // The wall clock reads earlier than the read second, as after it was set back: a reset
+        // between the two has already passed for the reading.
+        let read_later = report(&response(now + 60), now + 3_600).unwrap();
+        assert_eq!(read_later["status"], "stale");
+        // A read second behind the clock leaves a future reset open.
+        let read_earlier = report(&response(now + 60), now - 3_600).unwrap();
+        assert_eq!(read_earlier["status"], "freshness_unknown");
+    }
+}
