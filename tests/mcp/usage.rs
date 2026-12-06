@@ -477,11 +477,10 @@ fn usage_refuses_a_substituted_cli_before_starting_an_account_command() {
 }
 
 #[test]
-fn usage_gates_measured_unified_grok_before_running_account_commands() {
+fn usage_gates_unified_grok_builds_without_a_measured_read_before_running_account_commands() {
     for version in [
         super::grok::UNIFIED_VERSION,
         super::grok::UNIFIED_209_VERSION,
-        super::grok::UNIFIED_2013_VERSION,
     ] {
         let fleet = Fleet::new(&["grok"]);
         stub_version(&fleet, "grok", version);
@@ -494,7 +493,7 @@ fn usage_gates_measured_unified_grok_before_running_account_commands() {
                 "status":"unavailable",
                 "reason":"unmeasured_unified_usage",
                 "routable":false,
-                "detail":"Grok Unified subscription usage is unmeasured, see #104."
+                "detail":"Usage for this Grok Unified build is unmeasured. Only 2.0.13 is read, see #104."
             })
         );
         let records = fleet.records();
@@ -1288,4 +1287,144 @@ fn windows_unsupported_github_cli_launcher_includes_path_free_hint() {
         "hint contained path separator: {hint}"
     );
     assert!(fleet.records().is_empty());
+}
+
+fn unix_seconds_of(timestamp: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(timestamp)
+        .unwrap()
+        .timestamp()
+}
+
+/// The report expected from a Unified usage capture, judged against the current time.
+fn unified_grok_report(capture: &str) -> Value {
+    let raw: Value = serde_json::from_str(capture).unwrap();
+    let reset = unix_seconds_of(raw["resetsAt"].as_str().unwrap());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    json!({
+        "status": if reset <= now { "stale" } else { "freshness_unknown" },
+        "source": "grok_usage_json",
+        "routable": false,
+        "plan": "Super",
+        "windows": [{
+            "bucket": "credits",
+            "period": "weekly",
+            "used_percent": raw["usedPercent"],
+            "duration_minutes": 10_080,
+            "resets_at_unix_seconds": reset
+        }]
+    })
+}
+
+#[test]
+fn usage_reads_the_plan_window_of_unified_grok_2013_from_its_captures() {
+    for capture in [
+        include_str!("../fixtures/grok/captured-unified-2.0.13-usage.stdout.json"),
+        include_str!("../fixtures/grok/captured-unified-2.0.13-usage-2026-12-06.stdout.json"),
+    ] {
+        let fleet = Fleet::new(&["grok"]);
+        stub_version(&fleet, "grok", super::grok::UNIFIED_2013_VERSION);
+        fleet.script("grok", json!([{"stdout": capture}]));
+        let mut server = fleet.server("kimi");
+        let mut reports = usage(&mut server, json!({"providers":["grok"]}));
+        // The status depends on the clock, and the reset can pass between the read and this
+        // check; the test with fixed past and future resets checks each status.
+        let status = reports["grok"]["status"].take();
+        assert!(
+            status == "freshness_unknown" || status == "stale",
+            "{status}"
+        );
+        let mut expected = unified_grok_report(capture);
+        expected["status"] = Value::Null;
+        assert_eq!(reports["grok"], expected);
+        let records = fleet.records();
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert_eq!(records[0]["args"], json!(["--version"]));
+        assert_eq!(records[1]["args"], json!(["usage", "--json"]));
+        // The read runs in its own scratch directory, removed afterwards.
+        let cwd = std::path::Path::new(records[1]["cwd"].as_str().unwrap());
+        assert!(
+            cwd.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("proxenos-run-"),
+            "{records:?}"
+        );
+        assert!(!cwd.exists(), "{records:?}");
+        fleet.assert_steps_remaining("grok", 0);
+    }
+}
+
+#[test]
+fn usage_refuses_unified_grok_output_outside_the_measured_shape() {
+    let capture: Value = serde_json::from_str(include_str!(
+        "../fixtures/grok/captured-unified-2.0.13-usage-2026-12-06.stdout.json"
+    ))
+    .unwrap();
+    let changed = |field: &str, value: Value| {
+        let mut changed = capture.clone();
+        changed[field] = value;
+        changed.to_string()
+    };
+    let refused = [
+        changed("status", json!("error")),
+        changed("period", json!("monthly")),
+        changed("partialFailure", json!({"reason":"plan"})),
+        changed("usedPercent", json!(100.5)),
+        changed("usedPercent", json!(-1)),
+        changed("resetsAt", json!("next week")),
+        "not json".to_owned(),
+    ];
+    let fleet = Fleet::new(&["grok"]);
+    stub_version(&fleet, "grok", super::grok::UNIFIED_2013_VERSION);
+    let mut steps: Vec<Value> = refused
+        .iter()
+        .map(|stdout| json!({"stdout": stdout}))
+        .collect();
+    // An unknown plan name is reported as "other", and the window is still read.
+    steps.push(json!({"stdout": changed("plan", json!("Enterprise"))}));
+    // A failed read reports no window.
+    steps.push(json!({"stderr": "Error: Not signed in.", "code": 1}));
+    fleet.script("grok", Value::Array(steps));
+    let mut server = fleet.server("kimi");
+    for stdout in &refused {
+        let reports = usage(&mut server, json!({"providers":["grok"]}));
+        assert_eq!(reports["grok"]["status"], "unavailable", "{stdout}");
+        assert_eq!(reports["grok"]["reason"], "invalid_report", "{stdout}");
+    }
+    let unknown_plan = usage(&mut server, json!({"providers":["grok"]}));
+    let mut expected = unified_grok_report(&capture.to_string());
+    expected["plan"] = json!("other");
+    assert_eq!(unknown_plan["grok"], expected);
+    let failed = usage(&mut server, json!({"providers":["grok"]}));
+    assert_eq!(failed["grok"]["status"], "unavailable", "{failed}");
+    assert_eq!(failed["grok"]["reason"], "unavailable", "{failed}");
+    fleet.assert_steps_remaining("grok", 0);
+}
+
+#[test]
+fn usage_marks_a_unified_grok_window_stale_only_after_its_reset() {
+    let capture: Value = serde_json::from_str(include_str!(
+        "../fixtures/grok/captured-unified-2.0.13-usage-2026-12-06.stdout.json"
+    ))
+    .unwrap();
+    let with_reset = |reset: &str| {
+        let mut changed = capture.clone();
+        changed["resetsAt"] = json!(reset);
+        changed.to_string()
+    };
+    let past = with_reset("2001-01-01T00:00:00Z");
+    let future = with_reset("2999-01-01T00:00:00Z");
+    let fleet = Fleet::new(&["grok"]);
+    stub_version(&fleet, "grok", super::grok::UNIFIED_2013_VERSION);
+    fleet.script("grok", json!([{"stdout": past}, {"stdout": future}]));
+    let mut server = fleet.server("kimi");
+    let stale = usage(&mut server, json!({"providers":["grok"]}));
+    assert_eq!(stale["grok"]["status"], "stale", "{stale}");
+    assert_eq!(stale["grok"], unified_grok_report(&past));
+    let open = usage(&mut server, json!({"providers":["grok"]}));
+    assert_eq!(open["grok"]["status"], "freshness_unknown", "{open}");
+    assert_eq!(open["grok"], unified_grok_report(&future));
 }
