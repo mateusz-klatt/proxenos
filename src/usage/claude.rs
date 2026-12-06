@@ -199,16 +199,11 @@ fn clock(text: &str) -> Option<NaiveTime> {
 // The instant of a local time in a zone. A repeated local time takes its earlier offset, and a
 // skipped one has no instant.
 fn zoned_timestamp(zone: &TimeZone, local: NaiveDateTime) -> Option<i64> {
-    let civil = jiff::civil::DateTime::new(
-        i16::try_from(local.year()).ok()?,
-        local.month() as i8,
-        local.day() as i8,
-        local.hour() as i8,
-        local.minute() as i8,
-        0,
-        0,
-    )
-    .ok()?;
+    // A clock year outside jiff's range of -9999 to 9999 has no civil time there.
+    let year = i16::try_from(local.year()).ok()?;
+    let [month, day, hour, minute] =
+        [local.month(), local.day(), local.hour(), local.minute()].map(|n| n as i8);
+    let civil = jiff::civil::DateTime::new(year, month, day, hour, minute, 0, 0).ok()?;
     let offset = match zone.to_ambiguous_timestamp(civil).offset() {
         AmbiguousOffset::Unambiguous { offset } | AmbiguousOffset::Fold { before: offset, .. } => {
             offset

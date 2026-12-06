@@ -1135,7 +1135,7 @@ check with 2.9.0, the release it was measured on, and starts no server for an ol
   compiled into the binary on every platform, so it never reads the host's zone files. The
   earlier `chrono-tz` was flagged unmaintained (RUSTSEC-2026-0555). A zone name the database does not know leaves the reset null. A local time that a
   daylight-saving change repeats is read as its earlier instant, and a local time the change
-  skips is null. The zone rules are those of the `jiff-tzdb` release Proxenos was built with,
+  skips is null. The zone rules are those of the `jiff-tzdb` release that `Cargo.lock` pins for the build,
   so a zone whose rules changed after that release can be read with the old offset. For a
   reset label with no year, it infers a year only if the resulting instant is within one
   window of the current time, with minute precision. A named year must pass the same bound. A
