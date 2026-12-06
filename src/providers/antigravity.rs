@@ -212,9 +212,61 @@ fn turn_failure(
     None
 }
 
-fn parse(finished: &Finished, stdout: Stdout<'_>, _log: &str, expected: Option<&str>) -> Report {
+/// The message agy 1.5.25 logs when it keeps tokens in a file store because it detects an SSH
+/// session (measured on macOS, 2026-12-06), and what that means for a sign-in (#116).
+const FILE_TOKEN_STORE: &str = "Using file-based token storage because SSH session detected";
+const FILE_TOKEN_STORE_SOURCE: &str = "composite_token_storage.go";
+const FILE_TOKEN_STORE_HINT: &str = "Antigravity CLI logged that it detected an SSH session and keeps its sign-in in a file store separate from the OS keyring, so a sign-in made outside SSH may not apply here.";
+
+/// Whether `line` is agy's own glog record of the file token store:
+/// `I1206 10:57:27.282050      70 composite_token_storage.go:149] <message>`.
+fn is_file_token_store_record(line: &str) -> bool {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let Some((header, message)) = line.split_once("] ") else {
+        return false;
+    };
+    // agy starts its records at the line's first byte; an indented copy is a quote.
+    if message != FILE_TOKEN_STORE || header.trim_ascii() != header {
+        return false;
+    }
+    let mut fields = header.split_ascii_whitespace();
+    let (Some(level_date), Some(time), Some(pid), Some(source), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return false;
+    };
+    let date = level_date.strip_prefix(['I', 'W', 'E', 'F']).unwrap_or("");
+    let (clock, micros) = time.split_once('.').unwrap_or_default();
+    date.len() == 4
+        && digits(date)
+        && clock.len() == 8
+        && clock.split(':').all(|part| part.len() == 2 && digits(part))
+        && digits(micros)
+        && digits(pid)
+        && source
+            .strip_prefix(FILE_TOKEN_STORE_SOURCE)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .is_some_and(digits)
+}
+
+fn parse(finished: &Finished, stdout: Stdout<'_>, log: &str, expected: Option<&str>) -> Report {
     let stderr = String::from_utf8_lossy(finished.stderr.head());
-    parse_report(response(stdout.completion), &stderr, expected)
+    let mut report = parse_report(response(stdout.completion), &stderr, expected);
+    // Only agy's own --log-file counts, never stdout or stderr.
+    let file_store = log.lines().any(is_file_token_store_record);
+    if file_store
+        && report
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.kind == FailureKind::Authentication)
+    {
+        report.authentication_hint = Some(FILE_TOKEN_STORE_HINT);
+    }
+    report
 }
 
 fn parse_report(value: Option<Value>, stderr: &str, expected: Option<&str>) -> Report {

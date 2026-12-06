@@ -683,6 +683,96 @@ fn a_conversation_removed_during_discovery_never_receives_the_reply() {
 }
 
 #[test]
+fn an_ssh_file_token_store_line_in_agys_log_explains_a_sign_in_failure() {
+    // The line agy 1.5.25 wrote to --log-file on macOS when SSH_* variables were set.
+    let record = "I1206 10:57:27.282050      70 composite_token_storage.go:149] Using file-based token storage because SSH session detected\n";
+    let ssh_log = format!("agy starting\n{record}");
+    let hint = "Antigravity CLI logged that it detected an SSH session and keeps its sign-in in a file store separate from the OS keyring, so a sign-in made outside SSH may not apply here.";
+    // Each of these repeats the words, but none is agy's own record of its token store.
+    let lookalikes = [
+        // Another source file.
+        record.replace("composite_token_storage.go", "agent.go"),
+        // A continuation line with no glog header.
+        "See composite_token_storage.go:x] Using file-based token storage because SSH session detected\n".to_owned(),
+        // A header with a non-numeric source line.
+        record.replace(".go:149]", ".go:x]"),
+        // A header with a malformed clock.
+        record.replace("10:57:27", "10-57-27"),
+        // An indented copy of the record.
+        format!("  {record}"),
+        // A different message from the right source.
+        record.replace("SSH session detected", "SSH session detected, or not"),
+    ];
+    let fleet = Fleet::new(&["agy"]);
+    let mut steps = vec![
+        json!({"stdout": CAPTURED_AUTH_FAILED, "code": 1, "log": ssh_log}),
+        // The record on standard error is not agy's log file.
+        json!({"stdout": CAPTURED_AUTH_FAILED, "code": 1, "stderr": record}),
+        json!({"stdout": PRINT_TIMEOUT, "code": 3, "log": ssh_log}),
+        json!({"stdout": FINISHED, "log": ssh_log}),
+    ];
+    steps.extend(
+        lookalikes
+            .iter()
+            .map(|log| json!({"stdout": CAPTURED_AUTH_FAILED, "code": 1, "log": log})),
+    );
+    fleet.script("agy", Value::Array(steps));
+    let mut server = fleet.server("claude");
+    let mut run = || call(&mut server, "antigravity", json!({"prompt": "Reply OK"}));
+
+    // Only the hint is added: the failure, its redaction and the omitted content are unchanged.
+    let hinted = run();
+    assert_eq!(
+        hinted["reported"]["failure"]["kind"], "authentication",
+        "{hinted}"
+    );
+    assert_eq!(hinted["failure"]["source"], "reported", "{hinted}");
+    assert_eq!(
+        hinted["failure"]["message"], AUTHENTICATION_FAILURE_MESSAGE,
+        "{hinted}"
+    );
+    assert_eq!(hinted["observed"]["redacted"], true, "{hinted}");
+    assert_eq!(
+        hinted["reported"]["failure"]["message"], AUTHENTICATION_FAILURE_MESSAGE,
+        "{hinted}"
+    );
+    assert!(hinted["reported"]["content"].is_null(), "{hinted}");
+    assert_eq!(
+        hinted["reported"]["diagnostic"],
+        format!("{AUTHENTICATION_DIAGNOSTIC} {hint}"),
+        "{hinted}"
+    );
+
+    let from_stderr = run();
+    assert_sign_in_failure(&from_stderr);
+    assert_eq!(
+        from_stderr["reported"]["diagnostic"], AUTHENTICATION_DIAGNOSTIC,
+        "{from_stderr}"
+    );
+
+    // A failure of another kind, and a signed-in turn, get no hint.
+    let timed_out = run();
+    assert_eq!(
+        timed_out["reported"]["failure"]["kind"], "timeout",
+        "{timed_out}"
+    );
+    assert!(!timed_out.to_string().contains(hint), "{timed_out}");
+    let finished = run();
+    assert_eq!(finished["observed"]["state"], "finished", "{finished}");
+    assert!(finished["reported"]["diagnostic"].is_null(), "{finished}");
+
+    for log in &lookalikes {
+        let plain = run();
+        assert_sign_in_failure(&plain);
+        assert_eq!(
+            plain["reported"]["diagnostic"], AUTHENTICATION_DIAGNOSTIC,
+            "{log}: {plain}"
+        );
+    }
+    fleet.assert_steps_remaining("agy", 0);
+}
+
+#[test]
 fn captured_auth_failed_fixture_classifies_as_authentication() {
     let fleet = Fleet::new(&["agy"]);
     let quoted_success = json!({

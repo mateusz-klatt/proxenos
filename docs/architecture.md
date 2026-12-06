@@ -187,7 +187,8 @@ their 2 KiB truncation. The detector also applies to `observed.failure.message`,
   fallback into `reported.diagnostic` is skipped, and `reported.diagnostic` becomes the unified
   provider-neutral sentence `"The provider CLI is not signed in. Its sign-in output was omitted
   because it can contain one-time login URLs or codes."` (replacing Antigravity's earlier
-  provider-specific sign-in diagnostic). By contrast, when a provider reports a completed turn
+  provider-specific sign-in diagnostic). An Antigravity turn whose own log records the SSH file
+  token store gets one more fixed sentence after it, described under the Antigravity turn below. By contrast, when a provider reports a completed turn
   without `reported.failure` (for example Antigravity `status == "SUCCESS"` with a non-empty
   `response`) and supervision later records an observed failure such as `abnormal_exit` or
   `timeout`, the final envelope has `observed.state == "failed"` with `reported.content` (and any
@@ -618,6 +619,22 @@ a conversation ID and the response including its trailing newline. A run with `-
 exited 3. Its JSON result carried `status: "ERROR"`, a conversation ID, an empty response and
 `finished_reason: "print_timeout"`. Stderr included `DEADLINE_EXCEEDED` and `reason: "print_timeout"`.
 See the [Antigravity fixtures](../tests/fixtures/antigravity/README.md) for the raw captures.
+
+When an Antigravity turn fails with `authentication` and the CLI's own `--log-file` holds a
+glog record from `composite_token_storage.go` (level, date, time, PID and `file.go:line`, then
+`] `) whose message is exactly `Using file-based token storage because SSH session detected`, the
+fixed D2 diagnostic gains one fixed sentence: agy detected an SSH session and keeps its sign-in
+in a file store separate from the OS keyring, so a sign-in made outside SSH may not apply. The
+sentence is static text; no log, token file or provider output is copied into it. agy 1.5.25
+wrote that record on macOS when `SSH_*` variables were set, measured on 2026-12-06 with
+`agy --log-file <path> models`, which needs no model call. Linux, Windows and `--print` turns
+were not measured.
+
+What this cannot do: Proxenos reads no token file, so it cannot tell whether the file store is
+empty, expired or held by another account (#116). The log file is read only when `agy` exits on
+its own, and only its first 4 MiB; a turn stopped by a deadline, a cancel or the memory limit, or
+a record past that cap, gets the plain diagnostic. An agy version that words or places the
+record differently gets the plain diagnostic too.
 
 For a failed Antigravity turn, a classified top-level JSON `error` takes precedence. Standard
 error can establish an authentication failure when that field is absent, blank or unclassified

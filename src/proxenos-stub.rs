@@ -294,6 +294,13 @@ fn replay(root: &Path) -> Result<ExitCode, Box<dyn Error>> {
             .ok_or("missing -o")?;
         fs::write(&args[pos + 1], message)?;
     }
+    if let Some(log) = step["log"].as_str() {
+        let pos = args
+            .iter()
+            .position(|arg| arg == "--log-file")
+            .ok_or("missing --log-file")?;
+        fs::write(&args[pos + 1], log)?;
+    }
     if let Some(message) = step["replace_final_message"].as_str() {
         let pos = args
             .iter()

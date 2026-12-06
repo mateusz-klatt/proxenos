@@ -69,7 +69,10 @@ pub(super) fn redact_report(report: &mut Report) -> bool {
     {
         failure.message = AUTHENTICATION_FAILURE_MESSAGE.to_owned();
         failure.reset_at = None;
-        report.diagnostic = Some(AUTHENTICATION_DIAGNOSTIC.to_owned());
+        report.diagnostic = Some(match report.authentication_hint {
+            Some(hint) => format!("{AUTHENTICATION_DIAGNOSTIC} {hint}"),
+            None => AUTHENTICATION_DIAGNOSTIC.to_owned(),
+        });
         report.content = None;
         return true;
     }
