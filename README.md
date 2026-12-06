@@ -71,7 +71,10 @@ sequenceDiagram
 - `integrate` and `doctor` for Claude Code, Codex CLI and Antigravity CLI;
 - `usage` accepts all six providers. Codex, Claude, Antigravity, Kimi, Copilot and Grok can
   report subscription windows. The Kimi read starts Kimi's local server for one loopback
-  request. Grok Unified reports that usage is unavailable;
+  request. For the length of that read, about two seconds, any local process can connect to its
+  port. A request without the token that Kimi minted for this run is refused, but on a host
+  shared with other users, those users can see that a read is taking place. Grok Unified
+  reports that usage is unavailable;
 - model and effort hints from an offline catalogue in the tool schemas, with an [optional user overlay](#configure-model-defaults); unlisted models are still accepted;
 - optional `expert` roles on starts for code review, debugging and claim verification. Roles guide the delegate and grant no permissions.
 
