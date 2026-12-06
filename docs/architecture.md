@@ -696,8 +696,7 @@ A deterministic loopback endpoint answered one start and one explicit UUID resum
 emitted a completed assistant turn, the answer's model and a terminal session result for both.
 Proxenos runs Copilot with `--output-format json --stream off --no-custom-instructions --allow-all`
 (plus `--resume=<uuid>` on reply, optional `--model` and `--reasoning-effort`, and `-p`), requires
-matching turn IDs, a canonical session UUID and success in both the terminal record and the process
-status, and passes a named model and reasoning effort again on reply. `--no-custom-instructions`
+matching turn IDs, a canonical session UUID and success in the terminal record, and passes a named model and reasoning effort again on reply. `--no-custom-instructions`
 disables custom instruction files; `--allow-all` requests full access, though Copilot's deny rules
 and organization policy still apply. The adapter offers no read-only mode because we have not
 verified restrictions across all Copilot tools. The CLI also accepts names and prefixes in its
@@ -706,12 +705,42 @@ The capture method and its limits are recorded with the
 [Copilot fixtures](../tests/fixtures/copilot/README.md).
 
 Copilot CLI 1.0.118 reported a `session.error` with `errorType: "query"` and HTTP 503
-after a local endpoint failed. On a failed main-session terminal result that confirms
-the session UUID, Proxenos uses the diagnostic when the latest main-turn error in an intact
-capture has that shape. It keeps
-the public failure kind `unknown`, records the process exit status, and applies the shared
-redaction to the event's diagnostic. Recognized stderr errors still take precedence.
-The diagnostic describes the failed request for that run.
+after a local endpoint failed. Copilot's session logs from 1.0.105 to 1.0.117 also recorded
+`errorType` values `authorization`, `quota` and `query`, the `errorCode` `quota_exceeded`, and
+HTTP status codes. When a turn fails, the last line of an intact capture is the main session's
+`result` with an `exitCode`, confirming the session UUID, and a main-session error with text names
+the final turn (or arrives before any turn starts), Proxenos classifies the latest such error using
+only the existing failure kinds. An error without text is ignored. That holds whether the terminal result reported a failure or the process
+exited non-zero after a result that reported success:
+
+- HTTP 401 or `errorType: "authorization"` is `authentication`. Its text is never kept, and the
+  fixed sign-in diagnostic above replaces it.
+- HTTP 402 or 429, `errorType: "quota"` or `errorCode: "quota_exceeded"` is `quota`.
+- A message that starts `Model "<name>" is not available`, with one quoted name, is
+  `invalid_request`. It was seen on
+  2026-12-05 when an account's plan did not include the named model.
+- Anything else, including HTTP 5xx and transport errors, stays `unknown`, with the HTTP status in
+  the failure message when the event has one.
+
+Except for authentication, the event's text becomes `reported.diagnostic`, where the shared
+redaction and its 2 KiB limit apply. Recognized stderr errors still take precedence. Telling a
+transport outage apart through a failure kind of its own would change the documented values of
+`failure.kind`, and waits for the owner's decision
+([#196](https://github.com/mateusz-klatt/proxenos/issues/196)).
+
+A late exit is accepted. The final main turn must have completed with an answer, and only
+main-session events count toward it. A `session.start` or `result` ends the turn before it. The
+last line of intact stdout must be the main session's `result`, confirming the session UUID with
+`exitCode: 0`. The final turn must have no main-session error with text, including one that names
+no turn, and an error without text never clears an earlier one. Stderr must match no recognized
+error. The process must then exit by itself, not be stopped by Proxenos for a deadline,
+cancellation or memory limit, with an ordinary non-zero status from 1 to 128. The turn then
+finishes with its answer and `failure: null`. The exit status stays in `observed.attempts`, the
+diagnostic says that Copilot exited after the turn and includes any stderr, and `not_claimed`
+says that whether Copilot did any work after the turn is not known. In production runs the
+Copilot process was seen to exit 1 after the requested work, commits included, had been done. No
+native stdout of those runs was kept, so whether their terminal `result` reported `exitCode: 0`,
+and so whether this rule covers them, is not known. The rule is tested with constructed streams.
 
 Grok Build 1.0.92 completed a Linux headless start and an explicit UUID resume using its
 documented custom-model configuration and an isolated local endpoint. On start, Proxenos chooses

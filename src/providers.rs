@@ -247,6 +247,9 @@ pub struct Report {
     pub from_truncated_capture: bool,
     #[serde(skip)]
     pub completed: bool,
+    /// The adapter confirmed a completed turn whose process then exited with a non-zero status.
+    #[serde(skip)]
+    pub accept_nonzero_exit: bool,
     #[serde(skip)]
     pub retry_missing_final: bool,
 }

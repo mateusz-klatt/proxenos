@@ -340,6 +340,10 @@ fn replay(root: &Path) -> Result<ExitCode, Box<dyn Error>> {
     io::stdout().flush()?;
     io::stderr().write_all(step["stderr"].as_str().unwrap_or("").as_bytes())?;
     io::stderr().flush()?;
+    // Allocating after the output lets a test exceed a memory limit once the turn is reported.
+    if let Some(bytes) = step["alloc_after_output_bytes"].as_u64() {
+        held_memory = alloc_and_touch(bytes as usize)?;
+    }
     if let Some(ready) = step["ready"].as_str() {
         fs::write(ready, [])?;
     }
