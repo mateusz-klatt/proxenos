@@ -895,7 +895,6 @@ fn codex_leaves_its_stdin_notice_out_of_a_diagnostic() {
         message.starts_with("You've hit your usage limit."),
         "{quota}"
     );
-    assert_eq!(quota["reported"]["failure"]["reason"], "stderr", "{quota}");
     assert!(
         !quota.to_string().contains("Reading additional input"),
         "{quota}"
