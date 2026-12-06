@@ -1160,3 +1160,57 @@ fn a_provider_without_a_terminal_line_still_runs_to_its_deadline() {
     assert_observed_failure(&result, "timeout", "deadline");
     assert!(server.finish().0.success());
 }
+
+#[test]
+fn a_cancelled_copilot_after_its_result_line_is_not_a_late_exit() {
+    // The default grace outlasts the test, so only the cancellation can end the call.
+    let fleet = Fleet::new(&["copilot"]);
+    let ready = fleet.root.join("result.ready");
+    fleet.script(
+        "copilot",
+        json!([{"stdout": completed_turn(&[], 0), "ready": ready, "sleep_ms": 60_000}]),
+    );
+    let mut server = fleet.server("codex");
+    server.start_call(7, "copilot", json!({"prompt":"check"}));
+    let until = std::time::Instant::now() + crate::common::WAIT;
+    while !ready.exists() {
+        assert!(std::time::Instant::now() < until, "the stub did not start");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    server.send(&json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 7 }
+    }));
+    let cancelled: Value = serde_json::from_str(crate::common::text(&server.response(7))).unwrap();
+    assert_observed_failure(&cancelled, "cancellation", "cancelled");
+    assert!(cancelled["reported"]["content"].is_null(), "{cancelled}");
+}
+
+#[test]
+fn a_copilot_over_its_memory_limit_after_its_result_line_is_not_a_late_exit() {
+    let fleet = Fleet::new(&["copilot"]);
+    let over = json!({
+        "stdout": completed_turn(&[], 0),
+        "alloc_bytes": 64_u64 << 20,
+        "sleep_ms": 60_000
+    });
+    fleet.script("copilot", json!([{"stdout": completed_turn(&[], 0)}, over]));
+    let mut server = fleet.server("codex");
+    let baseline = call(&mut server, "copilot", json!({"prompt":"baseline"}));
+    assert_eq!(baseline["observed"]["state"], "finished", "{baseline}");
+    let base_bytes = baseline["observed"]["accounting"]["peak_memory_bytes"]
+        .as_u64()
+        .unwrap();
+    // Above the baseline and below the stub's 64 MiB; the default grace outlasts detection.
+    let tight = base_bytes + (16 << 20);
+    let over = call(
+        &mut server,
+        "copilot",
+        json!({"prompt":"over", "memory_limit_bytes": tight}),
+    );
+    assert_eq!(over["observed"]["state"], "failed", "{over}");
+    assert_eq!(
+        over["observed"]["failure"]["kind"], "memory_limit",
+        "{over}"
+    );
+    assert!(over["reported"]["content"].is_null(), "{over}");
+}
