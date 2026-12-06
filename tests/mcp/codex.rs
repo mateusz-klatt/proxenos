@@ -834,7 +834,7 @@ fn codex_retry_keeps_confirmed_thread_id_when_second_attempt_fails_early() {
 fn codex_leaves_its_stdin_notice_out_of_a_diagnostic() {
     // The notice is the whole stderr of a captured successful start.
     let notice = include_str!("../fixtures/codex/captured-start-ok.stderr.txt");
-    let fleet = Fleet::new(&["codex"]);
+    let fleet = Fleet::new(&["codex", "grok"]);
     let ready = fleet.root.join("notice.ready");
     fleet.script(
         "codex",
@@ -846,8 +846,11 @@ fn codex_leaves_its_stdin_notice_out_of_a_diagnostic() {
             {"stdout":format!("{{\"type\":\"thread.started\",\"thread_id\":\"{THREAD}\"}}"),
              "stderr":format!("{notice}You've hit your usage limit.\n"), "code":1},
             {"stderr":notices_past_the_head(notice), "code":1},
+            {"stderr":"Reading additional input from stdin... then the pipe closed\n", "code":1},
         ]),
     );
+    // Only Codex declares the notice, so another provider keeps the same line.
+    fleet.script("grok", json!([{"stderr":notice, "code":1}]));
     let mut server = fleet.server("claude");
 
     // Stopped at its deadline after the notice alone: nothing on stderr names a cause.
@@ -907,7 +910,19 @@ fn codex_leaves_its_stdin_notice_out_of_a_diagnostic() {
         "{cut}"
     );
     assert_eq!(cut["reported"]["diagnostic"], WITHHELD_DIAGNOSTIC, "{cut}");
+
+    // Only a whole line is a notice: one that goes on after it is kept.
+    let longer = call(&mut server, "codex", json!({"prompt":"Reply with OK."}));
+    assert_eq!(
+        longer["reported"]["diagnostic"],
+        "Reading additional input from stdin... then the pipe closed\n",
+        "{longer}"
+    );
     fleet.assert_steps_remaining("codex", 0);
+
+    let grok = call(&mut server, "grok", json!({"prompt":"Reply with OK."}));
+    assert_eq!(grok["reported"]["diagnostic"], notice, "{grok}");
+    fleet.assert_steps_remaining("grok", 0);
 }
 
 /// A stderr of whole notices whose kept 1 MiB head ends on a line boundary, and that runs past
