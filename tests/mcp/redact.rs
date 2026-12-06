@@ -1449,6 +1449,9 @@ fn adversarial_four_mib_diagnostics_complete_in_linear_time() {
                 } else if payload.starts_with(CONTROL_UNIT) {
                     let plain = CONTROL_PLAIN.repeat(2048 / CONTROL_PLAIN.len() + 1);
                     assert_eq!(result["reported"]["diagnostic"], plain[..2048], "{label}");
+                } else if payload.starts_with("\x1b[1;1;") {
+                    // The whole CSI is removed, however long its parameters.
+                    assert_eq!(result["reported"]["diagnostic"], "ok", "{label}");
                 }
                 times[sample] = server.wait_for_stderr_u64(
                     "proxenos test redaction elapsed_us=",
