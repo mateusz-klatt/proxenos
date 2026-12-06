@@ -12,6 +12,10 @@ use super::{
 use crate::envelope::{FailureKind, FailureReason};
 use crate::supervise::Finished;
 
+/// `codex exec` prints this on every start without a terminal, including successful ones, as
+/// the captured starts show. Delegations close stdin, so Codex reads end-of-file at once.
+const STDERR_NOTICES: &[&str] = &["Reading additional input from stdin..."];
+
 pub(crate) const SPEC: Provider = Provider {
     name: "codex",
     cli: "codex",
@@ -45,6 +49,7 @@ pub(crate) const SPEC: Provider = Provider {
     read_only_not_claimed: &[],
     empty_stdout_timeout_hint: None,
     host_lock: None,
+    stderr_notices: STDERR_NOTICES,
     completion_evidence: CompletionEvidence::Tail,
     interrupted_start_notes: None,
     interrupted_reply_notes: None,

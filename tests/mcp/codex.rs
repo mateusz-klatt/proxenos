@@ -332,7 +332,9 @@ fn captured_missing_provider_key_reports_the_terminal_error_without_an_answer() 
         "{result}"
     );
     assert!(result["reported"]["content"].is_null(), "{result}");
-    assert_eq!(result["reported"]["diagnostic"], stderr, "{result}");
+    // The captured stderr holds only the stdin notice, which names no cause.
+    assert!(stderr.starts_with("Reading additional input from stdin..."));
+    assert!(result["reported"]["diagnostic"].is_null(), "{result}");
     assert_eq!(invocations(&fleet).len(), 1, "{result}");
 }
 
@@ -825,4 +827,33 @@ fn codex_retry_keeps_confirmed_thread_id_when_second_attempt_fails_early() {
     assert_eq!(result["reported"]["diagnostic"], "transport dropped");
     fleet.assert_steps_remaining("codex", 0);
     assert_eq!(invocations(&fleet).len(), 2);
+}
+
+#[test]
+fn codex_leaves_its_stdin_notice_out_of_a_diagnostic() {
+    // The notice is the whole stderr of a captured successful start.
+    let notice = include_str!("../fixtures/codex/captured-start-ok.stderr.txt");
+    let fleet = Fleet::new(&["codex"]);
+    fleet.script(
+        "codex",
+        json!([
+            {"stderr":notice, "sleep_ms":30_000},
+            {"stderr":format!("{notice}transport dropped\n"), "code":1},
+        ]),
+    );
+    let mut server = fleet.server("claude");
+
+    // Stopped at its deadline after the notice alone: nothing on stderr names a cause.
+    let stopped = call(
+        &mut server,
+        "codex",
+        json!({"prompt":"Reply with OK.", "timeout_ms":1_000}),
+    );
+    assert_observed_failure(&stopped, "timeout", "deadline");
+    assert!(stopped["reported"]["diagnostic"].is_null(), "{stopped}");
+
+    // Other stderr lines are kept as written.
+    let failed = call(&mut server, "codex", json!({"prompt":"Reply with OK."}));
+    assert_observed_failure(&failed, "abnormal_exit", "exit code 1");
+    assert_eq!(failed["reported"]["diagnostic"], "transport dropped\n", "{failed}");
 }

@@ -37,6 +37,7 @@ pub(crate) const SPEC: Provider = Provider {
     reply_model: false,
     empty_stdout_timeout_hint: None,
     host_lock: None,
+    stderr_notices: &[],
     completion_evidence: CompletionEvidence::Tail,
     interrupted_start_notes: None,
     interrupted_reply_notes: None,
