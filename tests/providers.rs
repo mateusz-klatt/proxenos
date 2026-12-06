@@ -831,8 +831,9 @@ fn preflight_respects_call_deadline_and_cancellation() {
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(store.join("paper-crane.db"), []).unwrap();
     // Git outlasts the call, and the snapshot limit is lifted past it, so the deadline always
-    // ends the call in preflight. The bound leaves a loaded host time to finish discovery.
-    fleet.script("git", json!([{"sleep_ms": 60_000}]));
+    // ends the call in preflight. The bound leaves a loaded host time to finish discovery. The
+    // snapshot after the failure fails at once, so the lifted limit cannot stall it.
+    fleet.script("git", json!([{"sleep_ms": 60_000}, {"code": 1}]));
     let mut command = fleet.command("claude");
     command.env("PROXENOS_TEST_GIT_TIMEOUT_MS", "60000");
     let mut server = common::Server::start_command(command);
@@ -849,6 +850,7 @@ fn preflight_respects_call_deadline_and_cancellation() {
     );
     assert_observed_failure(&timed, "timeout", "preflight");
     assert_eq!(timed["observed"]["attempts"], json!([]));
+    fleet.assert_steps_remaining("git", 0);
 
     // Part B: connection EOF cancels post-discovery preflight cleanly.
     let fleet2 = Fleet::new(&["git", "agy"]);
