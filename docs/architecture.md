@@ -504,8 +504,11 @@ the post-run snapshot. The lock guard drops the OS file lock before releasing th
 in-process mutex. A queued call waits within its own `timeout_ms` deadline and obeys cancellation
 (`cancel`, request cancellation, or connection close): if the deadline expires or cancellation
 arrives while queued, Proxenos records `observed.queued_ms` and fails with observed `timeout` or
-`cancellation` (diagnostic naming the wait for another `agy` run on this host) without starting
-an `agy` turn. If `<state_dir>` is unconfigured (missing, relative, or `..` state environment
+`cancellation` without starting an `agy` turn. Its diagnostic names the wait for another `agy` run
+on this host, says how long the call waited, and says that the Proxenos servers using the same
+state directory share the lock whichever client each serves, or, with no durable state
+directory, that only calls in this server share it (#211). It does not name the holder
+or the number of waiting calls. If `<state_dir>` is unconfigured (missing, relative, or `..` state environment
 variables), Proxenos logs a diagnostic to standard error and serialises Antigravity within the
 running server process only; if `<state_dir>` or `<state_dir>/antigravity.lock` is unsafe or
 obstructed (wrong mode or owner, symlink, reparse point, special file, or directory), Proxenos
