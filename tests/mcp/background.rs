@@ -851,6 +851,48 @@ fn expired_result_keeps_its_thread_id_and_counts_as_done() {
 }
 
 #[test]
+fn the_advertised_result_retention_is_the_one_applied() {
+    let fleet = Fleet::new(&["agy"]);
+    fleet.script("agy", json!([turn("kept answer")]));
+    let mut server = retention_server(&fleet, false);
+    let list = server.request(1, "tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let description = tools
+        .iter()
+        .find(|tool| tool["name"] == "await")
+        .and_then(|tool| tool["description"].as_str())
+        .unwrap();
+    assert!(
+        description.contains("kept for 30 minutes from completion")
+            && description.contains("more than 16 results or 1024 KiB"),
+        "{description}"
+    );
+
+    let (body, is_error) = raw_call(
+        &mut server,
+        2,
+        "antigravity",
+        json!({"prompt": "background work", "wait": false}),
+    );
+    assert!(!is_error, "{body}");
+    assert_eq!(body["result_retention_ms"], BODY_TTL_MS, "{body}");
+    let handle = body["handle"].as_str().unwrap().to_owned();
+    let finished = await_background(&mut server, 3, &[&handle]);
+    assert_eq!(finished["results"][0]["state"], "finished", "{finished}");
+    // The result survives until the advertised time has passed since completion.
+    advance_retention(&mut server, 4, BODY_TTL_MS - 1, BODY_TTL_MS - 1);
+    let kept = await_background(&mut server, 5, &[&handle]);
+    assert_eq!(kept["results"][0]["state"], "finished", "{kept}");
+    advance_retention(&mut server, 6, 1, BODY_TTL_MS);
+    let expired = await_background(&mut server, 7, &[&handle]);
+    assert_eq!(expired["results"][0]["state"], "expired", "{expired}");
+    assert_eq!(
+        expired["results"][0]["tombstone"]["reason"], "age",
+        "{expired}"
+    );
+}
+
+#[test]
 fn expired_failure_keeps_the_primary_kind_until_the_tombstone_ages_out() {
     let fleet = Fleet::new(&["agy"]);
     let quota = json!({"status": "ERROR", "error": "Quota exhausted"});

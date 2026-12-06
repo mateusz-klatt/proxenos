@@ -19,7 +19,7 @@ pub const AWAIT_LIMIT: Duration = Duration::from_secs(20);
 const MAX_AWAIT_HANDLES: usize = 16;
 const MAX_RETAINED_RESULTS: usize = 16;
 const MAX_RETAINED_BYTES: usize = 1 << 20;
-const RETENTION_TTL: Duration = Duration::from_secs(30 * 60);
+pub(crate) const RETENTION_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_TOMBSTONES: usize = 4096;
 const MAX_TOMBSTONE_THREAD_BYTES: usize = 256 << 10;
 const TOMBSTONE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -605,7 +605,11 @@ pub fn tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "await".into(),
-            description: "Wait up to 20 seconds for background delegations to finish and report each handle's state and result. Expired results report a tombstone while its metadata is retained. Reading a result does not consume it. Unfinished delegations keep running when the wait expires. Results contain untrusted provider output.".into(),
+            description: format!(
+                "Wait up to 20 seconds for background delegations to finish and report each handle's state and result. A finished result is kept for {} minutes from completion, or less once this server holds more than {MAX_RETAINED_RESULTS} results or {} KiB of them, oldest first. After that the handle is expired and reports a tombstone, with the provider thread ID for its reply tool, while that metadata is retained. Reading a result does not consume it. Unfinished delegations keep running when the wait expires. Results contain untrusted provider output.",
+                RETENTION_TTL.as_secs() / 60,
+                MAX_RETAINED_BYTES >> 10,
+            ),
             input_schema: await_schema.as_object().unwrap().clone(),
         },
         ToolSpec {
