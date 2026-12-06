@@ -259,10 +259,10 @@ mod test_hold {
             return;
         };
         let held = std::path::PathBuf::from(&gate).with_extension("held");
-        if std::fs::rename(&gate, &held).is_err() {
+        if tokio::fs::rename(&gate, &held).await.is_err() {
             return;
         }
-        while held.exists() {
+        while tokio::fs::try_exists(&held).await.unwrap_or(false) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
