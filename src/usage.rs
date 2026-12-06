@@ -127,17 +127,11 @@ impl Source {
                 let scratch = scratch_directory(deadline, cancel, activity.clone()).await?;
                 let read = kimi::read(exe, &scratch, deadline, cancel, activity).await;
                 scratch.finish().await;
-                let (mut report, arrived) = read?;
+                let (mut report, arrived, read_at_ms) = read?;
                 report["reused"] = json!(false);
-                if let Some(reading) = KimiReading::new(arrived, &report) {
-                    let mut last = last_kimi_report();
-                    // Of two reads that both missed, the later response is kept.
-                    *last = last
-                        .take()
-                        .into_iter()
-                        .chain([reading])
-                        .max_by_key(|kept| kept.arrived);
-                }
+                #[cfg(feature = "test-tools")]
+                test_hold::before_store().await;
+                last_kimi_report().keep(arrived, read_at_ms, &report);
                 Ok(report)
             }
             Self::Grok => {
@@ -157,68 +151,120 @@ impl Source {
 struct KimiReading {
     /// When the response arrived, on the monotonic clock.
     arrived: Instant,
-    /// The wall-clock read time, and the end of reuse: a minute later or the earliest reset.
-    read_at: i64,
-    reuse_until: i64,
+    /// The wall-clock read time in Unix milliseconds.
+    read_at_ms: i64,
+    /// How long the reading may be reused: the reuse window, or less if a reset comes first.
+    /// Both clocks are held to it.
+    lifetime_ms: i64,
     report: Value,
 }
 
 impl KimiReading {
     /// Nothing is kept for a stale reading or one whose earliest reset has already passed.
-    fn new(arrived: Instant, report: &Value) -> Option<Self> {
-        let read_at = report["read_at_unix_seconds"]
-            .as_i64()
-            .filter(|_| report["status"] != "stale")?;
-        let window = kimi_reuse_window();
-        let reuse_until = report["windows"]
+    fn new(arrived: Instant, read_at_ms: i64, report: &Value) -> Option<Self> {
+        if report["status"] == "stale" {
+            return None;
+        }
+        let window = i64::try_from(kimi_reuse_window().as_millis()).unwrap_or(i64::MAX);
+        let lifetime_ms = report["windows"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|window| window["resets_at_unix_seconds"].as_i64())
-            .fold(read_at + window.as_secs_f64().ceil() as i64, i64::min);
-        (reuse_until > read_at).then(|| Self {
+            .map(|reset| reset.saturating_mul(1000).saturating_sub(read_at_ms))
+            .fold(window, i64::min);
+        (lifetime_ms > 0).then(|| Self {
             arrived,
-            read_at,
-            reuse_until,
+            read_at_ms,
+            lifetime_ms,
             report: report.clone(),
         })
     }
 
-    /// Both clocks must agree that the reading is in its window: the monotonic clock can skip
-    /// a suspend, and the wall clock can be set back.
+    /// Both clocks must agree that the reading is in its lifetime: the monotonic clock can
+    /// skip a suspend, and the wall clock can be set back.
     fn reusable(&self) -> bool {
-        let (elapsed, now) = (self.arrived.elapsed(), unix_now());
+        let elapsed = i64::try_from(self.arrived.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let now = unix_now_ms();
         #[cfg(feature = "test-tools")]
-        let (elapsed, now) = (
-            elapsed + test_clock::monotonic(),
-            now + test_clock::wall_seconds(),
-        );
-        elapsed < kimi_reuse_window() && (self.read_at..self.reuse_until).contains(&now)
+        let (elapsed, now) = {
+            let (monotonic, wall) = test_clock::offsets();
+            (
+                elapsed.saturating_add(i64::try_from(monotonic).unwrap_or(i64::MAX)),
+                now.saturating_add(wall),
+            )
+        };
+        let since_read = now.saturating_sub(self.read_at_ms);
+        elapsed < self.lifetime_ms && (0..self.lifetime_ms).contains(&since_read)
     }
 }
 
-static LAST_KIMI_REPORT: Mutex<Option<KimiReading>> = Mutex::new(None);
+/// The kept reading, and the arrival of the latest successful response, which outlives the
+/// reading it came with.
+struct KimiStore {
+    latest_arrival: Option<Instant>,
+    reading: Option<KimiReading>,
+}
+
+impl KimiStore {
+    /// Record a successful response. One that arrived before the latest is discarded, even if
+    /// the latest reading was dropped since: a slow read must not bring back older data.
+    fn keep(&mut self, arrived: Instant, read_at_ms: i64, report: &Value) {
+        if self.latest_arrival.is_some_and(|latest| arrived < latest) {
+            return;
+        }
+        self.latest_arrival = Some(arrived);
+        self.reading = KimiReading::new(arrived, read_at_ms, report);
+    }
+}
+
+static LAST_KIMI_REPORT: Mutex<KimiStore> = Mutex::new(KimiStore {
+    latest_arrival: None,
+    reading: None,
+});
 
 /// Offsets that tests add to the clocks of the reuse decision.
 #[cfg(feature = "test-tools")]
 mod test_clock {
-    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+    use std::sync::{Mutex, PoisonError};
+
+    /// Monotonic and wall-clock offsets in milliseconds, changed together.
+    static OFFSETS: Mutex<(u64, i64)> = Mutex::new((0, 0));
+
+    /// Add to both offsets, or change neither if either sum overflows.
+    pub(super) fn shift(monotonic_ms: u64, wall_ms: i64) -> Option<(u64, i64)> {
+        let mut offsets = OFFSETS.lock().unwrap_or_else(PoisonError::into_inner);
+        let shifted = (
+            offsets.0.checked_add(monotonic_ms)?,
+            offsets.1.checked_add(wall_ms)?,
+        );
+        *offsets = shifted;
+        Some(shifted)
+    }
+
+    pub(super) fn offsets() -> (u64, i64) {
+        *OFFSETS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A test can hold one Kimi read between its response and the store, to let a later read
+/// overtake it. The read claims the gate file by renaming it, and resumes once the claimed
+/// file is removed.
+#[cfg(feature = "test-tools")]
+mod test_hold {
     use std::time::Duration;
 
-    static MONOTONIC_MS: AtomicU64 = AtomicU64::new(0);
-    static WALL_MS: AtomicI64 = AtomicI64::new(0);
-
-    pub(super) fn shift(monotonic_ms: u64, wall_ms: i64) {
-        MONOTONIC_MS.fetch_add(monotonic_ms, Ordering::SeqCst);
-        WALL_MS.fetch_add(wall_ms, Ordering::SeqCst);
-    }
-
-    pub(super) fn monotonic() -> Duration {
-        Duration::from_millis(MONOTONIC_MS.load(Ordering::SeqCst))
-    }
-
-    pub(super) fn wall_seconds() -> i64 {
-        WALL_MS.load(Ordering::SeqCst).div_euclid(1000)
+    pub(super) async fn before_store() {
+        let Some(gate) = std::env::var_os("PROXENOS_TEST_KIMI_STORE_GATE") else {
+            return;
+        };
+        let held = std::path::PathBuf::from(&gate).with_extension("held");
+        if std::fs::rename(&gate, &held).is_err() {
+            return;
+        }
+        while held.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
@@ -226,19 +272,20 @@ mod test_clock {
 pub(crate) fn call_test_shift_clocks(args: &Map<String, Value>) -> ToolOutcome {
     let monotonic = args.get("monotonic_ms").and_then(Value::as_u64);
     let wall = args.get("wall_ms").and_then(Value::as_i64);
-    let (Some(monotonic), Some(wall)) = (monotonic, wall) else {
+    let Some((monotonic, wall)) =
+        monotonic.zip(wall).and_then(|(monotonic, wall)| test_clock::shift(monotonic, wall))
+    else {
         return crate::background::invalid_request(
-            "Expected a nonnegative monotonic_ms and an integer wall_ms.",
+            "Expected a nonnegative monotonic_ms and an integer wall_ms whose sums with the current offsets fit.",
         );
     };
-    test_clock::shift(monotonic, wall);
     ToolOutcome {
         is_error: false,
-        text: json!({"monotonic_ms": test_clock::monotonic().as_millis(), "wall_seconds": test_clock::wall_seconds()}).to_string(),
+        text: json!({"monotonic_ms": monotonic, "wall_ms": wall}).to_string(),
     }
 }
 
-fn last_kimi_report() -> std::sync::MutexGuard<'static, Option<KimiReading>> {
+fn last_kimi_report() -> std::sync::MutexGuard<'static, KimiStore> {
     LAST_KIMI_REPORT
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -258,11 +305,11 @@ fn kimi_reuse_window() -> Duration {
 /// The kept Kimi report while it is reusable. Once it is not, it is dropped.
 fn reusable_kimi_report() -> Option<Value> {
     let mut last = last_kimi_report();
-    if !last.as_ref().is_some_and(KimiReading::reusable) {
-        *last = None;
+    if !last.reading.as_ref().is_some_and(KimiReading::reusable) {
+        last.reading = None;
         return None;
     }
-    let mut report = last.as_ref()?.report.clone();
+    let mut report = last.reading.as_ref()?.report.clone();
     report["reused"] = json!(true);
     Some(report)
 }
@@ -608,6 +655,10 @@ fn unix_seconds(timestamp: &str) -> Option<i64> {
 
 fn unix_now() -> i64 {
     chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp()
+}
+
+fn unix_now_ms() -> i64 {
+    chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp_millis()
 }
 
 #[derive(Deserialize, Serialize)]

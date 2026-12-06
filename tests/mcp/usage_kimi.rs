@@ -371,6 +371,23 @@ fn kimi_reuses_its_last_report_until_its_window_ends() {
         json!({"monotonic_ms":-1,"wall_ms":0}),
     );
     assert_eq!(refused["result"]["isError"], true, "{refused}");
+    // A shift whose sum overflows changes neither offset.
+    shift_clocks(&mut server, 0, i64::MAX);
+    let overflow = server.call(
+        8,
+        "test_usage_shift_clocks",
+        json!({"monotonic_ms":5,"wall_ms":1}),
+    );
+    assert_eq!(overflow["result"]["isError"], true, "{overflow}");
+    let back = server.call(
+        8,
+        "test_usage_shift_clocks",
+        json!({"monotonic_ms":0,"wall_ms":-i64::MAX}),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(text(&back)).unwrap(),
+        json!({"monotonic_ms":0,"wall_ms":0})
+    );
 
     let first = fresh_read(&fleet, &mut server, unix_now() + 3_600);
     assert_eq!(first["status"], "freshness_unknown", "{first}");
@@ -407,10 +424,12 @@ fn kimi_reuses_its_last_report_until_its_window_ends() {
 #[test]
 fn kimi_reads_again_when_a_reset_passes_or_either_clock_leaves_the_window() {
     let fleet = measured_usage_fleet(&["kimi"]);
-    // (monotonic ms, wall ms): a reset inside the minute passes; a suspend moves only the
-    // wall clock; the wall clock is set back; only the monotonic clock passes the minute.
+    // (monotonic ms, wall ms): a reset inside the minute passes; the monotonic clock alone
+    // passes that reset, as when the wall clock was set back; a suspend moves only the wall
+    // clock; the wall clock is set back; only the monotonic clock passes the minute.
     for (reset_in, monotonic_ms, wall_ms) in [
         (20, 21_000, 21_000),
+        (20, 21_000, 0),
         (3_600, 0, 61_000),
         (3_600, 0, -61_000),
         (3_600, 61_000, 0),
@@ -434,6 +453,48 @@ fn kimi_reads_again_when_a_reset_passes_or_either_clock_leaves_the_window() {
         let stale = fresh_read(&fleet, &mut server, unix_now() - 60);
         assert_eq!(stale["status"], "stale", "{stale}");
     }
+}
+
+#[test]
+fn a_response_older_than_the_latest_is_not_kept_after_the_latest_is_dropped() {
+    let fleet = measured_usage_fleet(&["kimi"]);
+    let gate = fleet.root.join("store-gate");
+    let held = gate.with_extension("held");
+    std::fs::write(&gate, []).unwrap();
+    let mut command = fleet.command("codex");
+    command.env("PROXENOS_TEST_KIMI_STORE_GATE", &gate);
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+
+    // The first read gets its response and is held before it is stored.
+    let listener = Listener::bind();
+    fleet.script("kimi", json!([Listener::step(&listener.ready())]));
+    let limit = json!({"limit5h":{"usedRatio":0.5,"resetAt":rfc3339(unix_now() + 3_600)}});
+    let request = listener.answer(answer_with(quota(limit)));
+    server.start_call(11, "usage", json!({"providers":["kimi"]}));
+    request.join().unwrap();
+    let until = Instant::now() + WAIT;
+    while !held.exists() {
+        assert!(Instant::now() < until, "the first read was not held");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // A later read is stored, then dropped once its reset passes; its read fails.
+    fresh_read(&fleet, &mut server, unix_now() + 20);
+    shift_clocks(&mut server, 0, 21_000);
+    fleet.script("kimi", json!([{"code":1}]));
+    let failed = usage(&mut server, json!({"providers":["kimi"]}))["kimi"].clone();
+    assert_eq!(failed["status"], "unavailable", "{failed}");
+
+    // The held read finishes. Its response is older than the dropped one, so it is not kept.
+    std::fs::remove_file(&held).unwrap();
+    let frame = server.response(11);
+    let body: Value = serde_json::from_str(text(&frame)).unwrap();
+    assert_eq!(body["providers"]["kimi"]["reused"], false, "{body}");
+    let records = fleet.records().len();
+    fresh_read(&fleet, &mut server, unix_now() + 3_600);
+    assert_eq!(fleet.records().len(), records + 2, "Kimi was read again");
+    assert!(server.finish().0.success());
 }
 
 #[test]
