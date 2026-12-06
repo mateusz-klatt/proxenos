@@ -157,6 +157,9 @@ struct KimiReading {
     /// Both clocks are held to it.
     lifetime_ms: i64,
     report: Value,
+    /// The test monotonic offset when the reading was kept, so later shifts count from there.
+    #[cfg(feature = "test-tools")]
+    monotonic_base: u64,
 }
 
 impl KimiReading {
@@ -165,6 +168,13 @@ impl KimiReading {
         if report["status"] == "stale" {
             return None;
         }
+        // Test offsets shift the clocks from here on, so the read time takes the wall offset
+        // that applied when it was stamped.
+        #[cfg(feature = "test-tools")]
+        let (monotonic_base, read_at_ms) = {
+            let (monotonic, wall) = test_clock::offsets();
+            (monotonic, read_at_ms.saturating_add(wall))
+        };
         let window = i64::try_from(kimi_reuse_window().as_millis()).unwrap_or(i64::MAX);
         let lifetime_ms = report["windows"]
             .as_array()
@@ -178,6 +188,8 @@ impl KimiReading {
             read_at_ms,
             lifetime_ms,
             report: report.clone(),
+            #[cfg(feature = "test-tools")]
+            monotonic_base,
         })
     }
 
@@ -189,8 +201,9 @@ impl KimiReading {
         #[cfg(feature = "test-tools")]
         let (elapsed, now) = {
             let (monotonic, wall) = test_clock::offsets();
+            let shifted = monotonic.saturating_sub(self.monotonic_base);
             (
-                elapsed.saturating_add(i64::try_from(monotonic).unwrap_or(i64::MAX)),
+                elapsed.saturating_add(i64::try_from(shifted).unwrap_or(i64::MAX)),
                 now.saturating_add(wall),
             )
         };

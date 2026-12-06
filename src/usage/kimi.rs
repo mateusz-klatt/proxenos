@@ -123,7 +123,9 @@ async fn account(port: u16, token: &str) -> ReadResult<Vec<u8>> {
         .ok_or("capture")
 }
 
-fn report(response: &[u8]) -> ReadResult<Value> {
+/// `read_at` is the Unix second the response arrived. Staleness is judged no earlier than that,
+/// even if the wall clock is set back while the server stops.
+fn report(response: &[u8], read_at: i64) -> ReadResult<Value> {
     let response = std::str::from_utf8(response).map_err(|_| "invalid_report")?;
     let (head, body) = response.split_once("\r\n\r\n").ok_or("invalid_report")?;
     // The captured head separates its lines with CRLF only. A bare CR or LF could hide a
@@ -182,7 +184,7 @@ fn report(response: &[u8]) -> ReadResult<Value> {
         Account::Error { .. } => return Err("unavailable"),
     };
 
-    let now = super::unix_now();
+    let now = super::unix_now().max(read_at);
     let mut stale = false;
     let mut windows = Vec::new();
     for (limit, bucket, period, duration) in [
@@ -270,8 +272,9 @@ pub(super) async fn read(
     let (status, _) = child.finish().await;
     stopped.and(status).map_err(|_| "cleanup_failed")?;
     result.and_then(|(response, arrived, read_at)| {
-        let mut report = report(&response)?;
-        report["read_at_unix_seconds"] = json!(read_at.div_euclid(1000));
+        let read_at_seconds = read_at.div_euclid(1000);
+        let mut report = report(&response, read_at_seconds)?;
+        report["read_at_unix_seconds"] = json!(read_at_seconds);
         Ok((report, arrived, read_at))
     })
 }
