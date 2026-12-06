@@ -18,8 +18,8 @@ they already refuse output whose shape differs from the captures.
 
 - A Unified version line whose release, the `X.Y.Z` after `grok `, is 2.0.13 or later is accepted
   for delegation and for the usage read. Releases are compared as numbers.
-- 2.0.7 and 2.0.9 stay accepted on their exact measured lines, with no usage read, because they
-  have no `usage --json`. Other releases before 2.0.13 still fail as unmeasured generations.
+- 2.0.7 and 2.0.9 stay accepted on their exact measured lines, with no usage read, because
+  `usage --json` was not measured on them. Other releases before 2.0.13 still fail as unmeasured generations.
 - A line whose release is not three plain numbers, such as a prerelease, still fails.
 - The parsers stay strict. Turn output is read by the rules measured on 2.0.13 (D5). A usage
   object with another shape returns `invalid_report` (D9).
@@ -27,8 +27,8 @@ they already refuse output whose shape differs from the captures.
 ## What this cannot do
 
 - A later release that keeps the measured shape but changes its meaning is read as if it were
-  2.0.13. For example, a percentage that came to mean the remaining share, or a session error
-  reworded so that it no longer matches, would not be detected. Only a new capture shows that.
+  2.0.13. For example, a percentage that came to mean the remaining share, or an authentication
+  error reworded so that it is no longer classified as `authentication`, would not be detected. Only a new capture shows that.
 - The version line is the CLI's own text (D7). Proxenos does not verify the build behind it.
 - Results do not say that a release is newer than the last measured one. Compare
   `grok --version` with this record and with the captures in `tests/fixtures/grok/`.

@@ -59,7 +59,12 @@ fn grok_unified_release(line: &str) -> Option<[u32; 3]> {
         .split('.');
     let mut release = [0; 3];
     for part in &mut release {
-        *part = parts.next()?.parse().ok()?;
+        // `parse` alone would accept a sign, as in `+14`.
+        *part = parts
+            .next()
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))?
+            .parse()
+            .ok()?;
     }
     parts.next().is_none().then_some(release)
 }
@@ -136,6 +141,13 @@ mod tests {
             ("grok 2.0 [unified]", false),
             ("grok 2.0.13.1 [unified]", false),
             ("grok 2.0.x [unified]", false),
+            ("grok 2.0.+14 [unified]", false),
+            // An empty part, or a number past u32, is not a release.
+            ("grok 2..13 [unified]", false),
+            ("grok 2.0.4294967296 [unified]", false),
+            // The builds accepted on their exact lines are not part of this check.
+            ("grok 2.0.7 (11c359439e88, public 1.0.98) [unified]", false),
+            ("grok 2.0.9 (a43f92cc35ed, public 1.0.100) [unified]", false),
         ] {
             assert_eq!(grok_unified_from_baseline(line), accepted, "{line}");
         }
