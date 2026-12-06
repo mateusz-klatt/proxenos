@@ -1172,10 +1172,20 @@ check with 2.9.0, the release it was measured on, and starts no server for an ol
   `freshness_unknown` while the period remains open, and `stale` once the reported end
   has elapsed. Both set `source: "grok_acp_billing"` and `routable: false`. ACP errors
   -32000 and -32601 return `unavailable` with reasons `authentication` and
-  `method_not_found` and fixed diagnostics. `usage` checks the measured Unified builds
-  with `--version` and returns `unavailable` with reason `unmeasured_unified_usage` without
-  launching an account command. Unified subscription reads and their background service are
-  tracked in [issue #104](https://github.com/mateusz-klatt/proxenos/issues/104).
+  `method_not_found` and fixed diagnostics. `usage` checks the Grok build with `--version`.
+  On Unified 2.0.13 build `c886b8920efa` it runs `grok usage --json` from an empty temporary
+  directory with standard input closed, under D6 and the usage deadline. On WSL on 2026-12-05
+  and 2026-12-06 that command exited 0 in about 3.4 seconds with an empty stderr, without a
+  model turn. It printed one JSON object with status `ok`, the plan name, a `weekly` period, the
+  used percentage, the reset time and a null partial failure. No Grok process and no
+  `~/.grok/leader.sock` remained after it exited. Proxenos reads only that shape and reports one
+  weekly `credits` window with `source: "grok_usage_json"` and `routable: false`. Another
+  status or period, a partial failure, a percentage outside 0 to 100 or an unreadable reset
+  time returns `invalid_report`, and a failed command returns `unavailable`. A plan name other
+  than the measured `Super` is reported as null. The output has no observation timestamp, so the
+  window is `freshness_unknown` until its reset passes and `stale` after. The other measured
+  Unified builds return `unavailable` with reason `unmeasured_unified_usage` without launching
+  an account command ([issue #104](https://github.com/mateusz-klatt/proxenos/issues/104)).
   [Grok CLI reference](https://docs.x.ai/build/cli/reference)
 - Kimi Code 2.9.0 on Linux printed one ready line for `kimi web --json --port 0`, run from an
   empty temporary directory with standard input closed. The line names a loopback origin with the
