@@ -68,6 +68,20 @@ pub struct Provider {
     parse: fn(&Finished, Stdout<'_>, &str, Option<&str>) -> Report,
 }
 
+impl Provider {
+    /// Captured stderr without the whole lines that this CLI prints whatever the outcome.
+    pub(crate) fn stderr_text(&self, head: &[u8]) -> String {
+        String::from_utf8_lossy(head)
+            .split_inclusive('\n')
+            .filter(|line| {
+                !self
+                    .stderr_notices
+                    .contains(&line.trim_end_matches(['\r', '\n']))
+            })
+            .collect()
+    }
+}
+
 enum CompletionEvidence {
     Whole,
     Tail,

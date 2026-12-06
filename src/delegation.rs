@@ -427,7 +427,7 @@ impl Registry {
                     .as_ref()
                     .is_some_and(|failure| failure.kind == FailureKind::Authentication)
             {
-                let stderr = without_notices(finished.stderr.head(), p.stderr_notices);
+                let stderr = p.stderr_text(finished.stderr.head());
                 result.report.diagnostic = Some(stderr).filter(|stderr| !stderr.is_empty());
             }
             match finished.ending {
@@ -1113,14 +1113,6 @@ async fn launch(
         deadline: remaining,
         cli_timeout_ms: command.cli_timeout_ms,
     })
-}
-
-/// Stderr without the whole lines that the provider prints whatever the outcome.
-fn without_notices(head: &[u8], notices: &[&str]) -> String {
-    String::from_utf8_lossy(head)
-        .split_inclusive('\n')
-        .filter(|line| !notices.contains(&line.trim_end_matches(['\r', '\n'])))
-        .collect()
 }
 
 pub(crate) fn env_remove() -> Vec<OsString> {
