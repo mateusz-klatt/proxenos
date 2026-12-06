@@ -73,7 +73,8 @@ What this cannot do: the list can name a CLI that has not been version-checked. 
 to that provider pays for the check and can still learn that it failed. A failed check is not
 remembered, so later calls run it again until one succeeds. A call's deadline and cancellation
 are checked after native spawn returns, so if the operating system does not return from spawn
-the call can stay pending past its deadline. Main has the same behaviour. Tracked in #76.
+the call can stay pending past its deadline. [ADR 008](adr/008-the-deadline-starts-after-spawn-returns.md)
+accepts this limit.
 
 When no stop reason has been recorded, supervision attributes a probe error to the effective
 launch deadline if `Instant::now() >= launch.deadline` when it observes the error. A pipe or reap
@@ -883,8 +884,8 @@ Across the six providers, `reported.model`, `reported.usage`, and `reported.sess
 
 What this cannot do: a call's deadline and cancellation are checked after native spawn returns.
 If the operating system does not return from spawn, the call can stay pending past its deadline.
-Main has the same behaviour. Tracked in #76. On Unix, if Proxenos itself is killed outright, its
-children survive, and a descendant that leaves the process group is not reached. Process-group
+[ADR 008](adr/008-the-deadline-starts-after-spawn-returns.md) accepts this limit. On Unix, if
+Proxenos itself is killed outright, its children survive, and a descendant that leaves the process group is not reached. Process-group
 enumeration is not atomic; requiring two consecutive confirmed-empty scans makes a miss unlikely
 but cannot rule out a descendant that forks and exits between them, in which case that
 descendant is killed early by SIGKILL instead of receiving the full grace (the same outcome as
