@@ -485,7 +485,11 @@ impl Registry {
                 retry = true;
                 continue;
             }
-            if finished.code != Some(0) {
+            if finished.code != Some(0)
+                && !(result.report.completed
+                    && result.report.failure.is_none()
+                    && result.report.accept_nonzero_exit)
+            {
                 let status = exit_description(finished.code, finished.signal);
                 break Err(Failure::new(
                     FailureKind::AbnormalExit,

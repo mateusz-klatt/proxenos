@@ -63,11 +63,12 @@ fn is_main_event(event: &Value) -> bool {
         && event["data"]["parentToolCallId"].is_null()
 }
 
-fn unavailable_query(events: impl Iterator<Item = Value>, session_id: &str) -> Option<String> {
+/// The last main-session error with text in the final turn of `session_id`, if any.
+fn final_session_error<'a>(events: &'a [Value], session_id: &str) -> Option<&'a Value> {
     let mut matching_session = true;
     let mut turn_id = None;
-    let mut message = None;
-    for event in events.filter(is_main_event) {
+    let mut error = None;
+    for event in events.iter().filter(|event| is_main_event(event)) {
         let data = &event["data"];
         let kind = event["type"].as_str();
         let event_turn_id = data["turnId"].as_str();
@@ -76,11 +77,11 @@ fn unavailable_query(events: impl Iterator<Item = Value>, session_id: &str) -> O
                 matching_session =
                     kind == Some("result") || data["sessionId"].as_str() == Some(session_id);
                 turn_id = None;
-                message = None;
+                error = None;
             }
             Some("assistant.turn_start") => {
                 turn_id = event_turn_id.map(str::to_owned);
-                message = None;
+                error = None;
             }
             Some("session.error")
                 if matching_session
@@ -88,16 +89,56 @@ fn unavailable_query(events: impl Iterator<Item = Value>, session_id: &str) -> O
                         .as_deref()
                         .is_none_or(|current| Some(current) == event_turn_id) =>
             {
-                message = data["message"]
+                error = data["message"]
                     .as_str()
-                    .filter(|text| !text.trim().is_empty())
-                    .filter(|_| data["errorType"] == "query" && data["statusCode"] == 503)
-                    .map(str::to_owned);
+                    .is_some_and(|text| !text.trim().is_empty())
+                    .then_some(data);
             }
             _ => {}
         }
     }
-    message
+    error
+}
+
+/// Maps the structured fields of a Copilot `session.error` onto an existing failure kind.
+///
+/// The field values are those Copilot 1.0.105–1.0.118 recorded: `errorType` `authorization`,
+/// `quota` and `query`, `errorCode` `quota_exceeded`, and HTTP status codes. The text of an
+/// authentication error is never kept. Other text goes to the diagnostic, where D2 redaction and
+/// its length limit apply.
+fn session_failure(data: &Value) -> (Failure, Option<String>) {
+    let status = data["statusCode"].as_i64();
+    let error_type = data["errorType"].as_str();
+    let text = data["message"].as_str().unwrap_or_default();
+    if status == Some(401) || error_type == Some("authorization") {
+        let failure = Failure::new(
+            FailureKind::Authentication,
+            "Copilot reported an authentication error.",
+        );
+        return (failure, None);
+    }
+    let (kind, message) = if matches!(status, Some(402 | 429))
+        || error_type == Some("quota")
+        || data["errorCode"] == "quota_exceeded"
+    {
+        (
+            FailureKind::Quota,
+            "Copilot reported that a quota or rate limit was reached.".to_owned(),
+        )
+    } else if text.starts_with("Model \"") && text.contains("\" is not available") {
+        (
+            FailureKind::InvalidRequest,
+            "Copilot reported that the requested model is not available.".to_owned(),
+        )
+    } else if let Some(status) = status {
+        (FailureKind::Unknown, format!("Copilot reported HTTP {status}."))
+    } else {
+        (
+            FailureKind::Unknown,
+            "Copilot reported a session error.".to_owned(),
+        )
+    };
+    (Failure::new(kind, message), Some(text.to_owned()))
 }
 
 fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&str>) -> Report {
@@ -119,20 +160,33 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
     let id = terminal["sessionId"]
         .as_str()
         .filter(|id| is_canonical_uuid(id));
-    if run.code != Some(0) || status != Some(0) {
-        report.failure = cli_failure(run.stderr.head(), expected).or_else(|| {
+    let events: Vec<Value> = lines
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect();
+    // Only an intact stream of this session can attribute an error to its final turn.
+    let session_error = id
+        .filter(|id| {
+            !run.stdout.truncated()
+                && is_main_event(&terminal)
+                && expected.is_none_or(|expected| expected == *id)
+        })
+        .and_then(|id| final_session_error(&events, id));
+    let cli = cli_failure(run.stderr.head(), expected);
+    // A late exit: Copilot's own result says the turn succeeded, but the process then exited
+    // with an ordinary non-zero status. The answer is checked below like any other.
+    let late_exit = run
+        .code
+        .filter(|code| (1..=128).contains(code))
+        .filter(|_| {
+            status == Some(0) && !run.stdout.truncated() && session_error.is_none() && cli.is_none()
+        });
+    if (run.code != Some(0) && late_exit.is_none()) || status != Some(0) {
+        report.failure = cli.or_else(|| {
             status.filter(|&code| code != 0).map(|code| {
-                if !run.stdout.truncated()
-                    && is_main_event(&terminal)
-                    && let Some(id) = id
-                    && expected.is_none_or(|expected| expected == id)
-                    && let Some(message) = unavailable_query(
-                        lines.filter_map(|line| serde_json::from_slice(line).ok()),
-                        id,
-                    )
-                {
-                    report.diagnostic = Some(message);
-                    return Failure::new(FailureKind::Unknown, "Copilot reported HTTP 503.");
+                if let Some(data) = session_error {
+                    let (failure, diagnostic) = session_failure(data);
+                    report.diagnostic = diagnostic;
+                    return failure;
                 }
                 Failure::new(
                     FailureKind::Unknown,
@@ -160,7 +214,7 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
             Some("session.start" | "assistant.turn_start")
         )
     });
-    for event in start_events.chain(lines.filter_map(|line| serde_json::from_slice(line).ok())) {
+    for event in start_events.chain(events) {
         let data = &event["data"];
         if !event["agentId"].is_null() || !data["parentToolCallId"].is_null() {
             continue;
@@ -213,7 +267,19 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
             .as_f64()
             .filter(|n| *n >= 0.0)
             .map(|_| json!({"premium_requests":premium}));
-    } else if !run.stdout.truncated() {
+        if let Some(code) = late_exit {
+            report.accept_nonzero_exit = true;
+            let mut diagnostic =
+                format!("Copilot exited with code {code} after it reported a completed turn.");
+            let stderr = String::from_utf8_lossy(run.stderr.head());
+            if !stderr.trim().is_empty() {
+                diagnostic.push('\n');
+                diagnostic.push_str(&stderr);
+            }
+            report.diagnostic = Some(diagnostic);
+        }
+    // After a late exit without a completed answer, the exit stays the observed failure.
+    } else if late_exit.is_none() && !run.stdout.truncated() {
         report.failure = Some(Failure::new(
             FailureKind::Unknown,
             "Copilot did not report a completed assistant answer.",

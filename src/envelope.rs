@@ -375,6 +375,11 @@ impl Envelope {
         self.observed["attempts"] = json!(self.attempts);
         self.observed["accounting"] = json!(self.accounting);
         self.observed["redacted"] = json!(self.redacted);
+        if self.report.accept_nonzero_exit {
+            self.not_claimed.push(
+                "The provider exited with a non-zero status after it reported a completed turn. Whether it did any work after that turn, such as hooks, cleanup or saving its session, is not known.",
+            );
+        }
         self.not_claimed.extend_from_slice(self.access_not_claimed);
         let failure = self.top_level_failure();
         let failure_kind = failure.as_ref().map(|failure| failure.kind);
