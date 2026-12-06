@@ -29,9 +29,11 @@ pub(super) const SPEC: Provider = Provider {
     }
 };
 
-/// Copilot ends its stream with a `result` object for the session.
+/// Copilot ends its stream with a `result` object for the main session. A subagent's or a
+/// tool's nested result is not the end of the turn.
 fn is_terminal_line(line: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(line).is_ok_and(|event| event["type"] == "result")
+    serde_json::from_slice::<Value>(line)
+        .is_ok_and(|event| event["type"] == "result" && is_main_event(&event))
 }
 
 fn prepare(turn: &mut Turn) -> Result<(), String> {

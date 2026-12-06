@@ -19,7 +19,9 @@ after its answer costs the caller the rest of `timeout_ms`.
 
 A provider can declare a terminal line: one complete stdout line that its CLI writes last, after
 the answer. Only Copilot declares one. Its terminal line is a JSON object whose top-level `type`
-is `result`, as in the captured Copilot streams.
+is `result` and that belongs to the main session, as in the captured Copilot streams: a result
+with an `agentId` or a `parentToolCallId` comes from a subagent or a tool, and is not the end of
+the turn. The grace starts on the first main-session result line.
 
 Once the supervisor reads the declared line, the leader gets `TERMINAL_EXIT_GRACE` (ten seconds)
 to exit. If it is still running when the grace ends, the supervisor stops the group or job as
@@ -43,6 +45,8 @@ Providers that declare no terminal line keep today's behaviour, and a test check
 
 ## What it cannot do
 
+- Nothing measured shows Copilot writing anything useful after its main result line. If a
+  release does, output after the grace is lost.
 - A leader that is still doing useful work after its result line is stopped when the grace
   ends: for example, while it writes its session files or shuts down its MCP servers.
   Proxenos cannot tell useful work from a hang.

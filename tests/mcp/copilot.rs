@@ -1214,3 +1214,32 @@ fn a_copilot_over_its_memory_limit_after_its_result_line_is_not_a_late_exit() {
     );
     assert!(over["reported"]["content"].is_null(), "{over}");
 }
+
+#[test]
+fn a_nested_result_does_not_start_the_grace() {
+    // A subagent's result arrives mid-turn, and the main turn goes on past the grace.
+    let fleet = Fleet::new(&["copilot"]);
+    let before = stream(&[
+        json!({"type":"assistant.turn_start","data":{"turnId":"current"}}),
+        json!({"type":"result","exitCode":0,"sessionId":SESSION,"parentToolCallId":"tool"}),
+    ]);
+    let after = stream(&[
+        json!({"type":"assistant.message","data":{"turnId":"current","content":"Done.","toolRequests":[]}}),
+        json!({"type":"assistant.turn_end","data":{"turnId":"current"}}),
+        json!({"type":"result","exitCode":0,"sessionId":SESSION}),
+    ]);
+    fleet.script(
+        "copilot",
+        json!([{"stdout": before, "sleep_ms": 1_500, "after_sleep_stdout": after}]),
+    );
+    let mut server = server_with_short_grace(&fleet, "codex");
+    let result = call(&mut server, "copilot", json!({"prompt":"check"}));
+    assert_eq!(result["observed"]["state"], "finished", "{result}");
+    assert_eq!(
+        result["observed"]["attempts"][0]["exit_code"], 0,
+        "{result}"
+    );
+    assert_eq!(result["reported"]["content"], "Done.");
+    assert!(result["reported"]["diagnostic"].is_null(), "{result}");
+    assert!(server.finish().0.success());
+}
