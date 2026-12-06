@@ -10,7 +10,7 @@ use super::{
     jsonl_events,
 };
 use crate::envelope::FailureKind;
-use crate::supervise::Finished;
+use crate::supervise::{Ending, Finished};
 
 pub(super) const SPEC: Provider = super::full_access_print! {
     name: "copilot",
@@ -87,16 +87,19 @@ fn final_session_errors<'a>(events: &'a [Value], session_id: &str) -> (Option<&'
                 error = None;
                 unattributed = false;
             }
-            Some("session.error") if matching_session => {
-                let text = data["message"]
-                    .as_str()
-                    .is_some_and(|text| !text.trim().is_empty());
+            // An error without text neither classifies nor clears an earlier one.
+            Some("session.error")
+                if matching_session
+                    && data["message"]
+                        .as_str()
+                        .is_some_and(|text| !text.trim().is_empty()) =>
+            {
                 match (turn_id.as_deref(), event_turn_id) {
                     (Some(current), Some(other)) if current != other => {}
                     // Not attributed to the open turn, so it does not classify the failure, but
                     // it is still an error during that turn.
-                    (Some(_), None) => unattributed |= text,
-                    _ => error = text.then_some(data),
+                    (Some(_), None) => unattributed = true,
+                    _ => error = Some(data),
                 }
             }
             _ => {}
@@ -105,7 +108,7 @@ fn final_session_errors<'a>(events: &'a [Value], session_id: &str) -> (Option<&'
     (error, unattributed)
 }
 
-/// `Model "<name>" is not available`, with one quoted name and nothing quoted after it.
+/// Text that starts `Model "<name>" is not available`, with a non-empty name and no quote in it.
 fn is_unavailable_model(text: &str) -> bool {
     text.strip_prefix("Model \"")
         .and_then(|rest| rest.split_once('"'))
@@ -172,8 +175,8 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
         .unwrap_or(Value::Null);
     let result = (terminal["type"] == "result").then_some(&terminal);
     let status = result.and_then(|event| event["exitCode"].as_i64());
-    let id = terminal["sessionId"]
-        .as_str()
+    let id = result
+        .and_then(|event| event["sessionId"].as_str())
         .filter(|id| is_canonical_uuid(id));
     let events: Vec<Value> = lines
         .filter_map(|line| serde_json::from_slice(line).ok())
@@ -182,19 +185,23 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
     // the final turn: attribute an error to it, or report that it succeeded.
     let confirmed = id.filter(|id| {
         !run.stdout.truncated()
+            && status.is_some()
             && is_main_event(&terminal)
             && expected.is_none_or(|expected| expected == *id)
     });
     let (session_error, unattributed) =
         confirmed.map_or((None, false), |id| final_session_errors(&events, id));
     let cli = cli_failure(run.stderr.head(), expected);
-    // A late exit: Copilot's own result says the turn succeeded, but the process then exited
-    // with an ordinary non-zero status. The answer is checked below like any other.
+    // A late exit: Copilot's own result says the turn succeeded, but the process then exited by
+    // itself with an ordinary non-zero status. A stop by Proxenos is never one, even when the
+    // stopped process reports such a status. The answer is checked below like any other.
     let late_exit = run
         .code
         .filter(|code| (1..=128).contains(code))
         .filter(|_| {
-            status == Some(0)
+            matches!(run.ending, Ending::Exited)
+                && !run.accounting.memory_limit_exceeded
+                && status == Some(0)
                 && confirmed.is_some()
                 && session_error.is_none()
                 && !unattributed
@@ -216,7 +223,7 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
         });
         return report;
     }
-    if id.is_none() || expected.is_some() && expected != id {
+    if id.is_none() || !is_main_event(&terminal) || expected.is_some() && expected != id {
         report.failure = Some(Failure::new(
             FailureKind::Unknown,
             "Copilot did not confirm the session UUID.",
@@ -235,10 +242,10 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
         )
     });
     for event in start_events.chain(events) {
-        let data = &event["data"];
-        if !event["agentId"].is_null() || !data["parentToolCallId"].is_null() {
+        if !is_main_event(&event) {
             continue;
         }
+        let data = &event["data"];
         let next_id = data["turnId"].as_str();
         match event["type"].as_str() {
             Some("session.start") if data["sessionId"].as_str() != id => {
@@ -247,6 +254,12 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
                     "Copilot reported conflicting session UUIDs.",
                 ));
                 return report;
+            }
+            // A session boundary ends the turn before it, as it does for error attribution.
+            Some("session.start" | "result") => {
+                turn_id = None;
+                answer = None;
+                ended = false;
             }
             Some("assistant.turn_start") => {
                 turn_id = next_id.map(str::to_owned);
@@ -290,7 +303,7 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
         if let Some(code) = late_exit {
             report.accept_nonzero_exit = true;
             let mut diagnostic =
-                format!("Copilot exited with code {code} after it reported a completed turn.");
+                format!("Copilot exited with status {code} after it reported a completed turn.");
             let stderr = String::from_utf8_lossy(run.stderr.head());
             if !stderr.trim().is_empty() {
                 diagnostic.push('\n');

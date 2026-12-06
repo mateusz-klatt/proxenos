@@ -737,7 +737,7 @@ fn a_late_exit_keeps_a_completed_turn_only_when_copilot_reported_success() {
     assert_eq!(kept["reported"]["thread_id"], SESSION);
     assert_eq!(
         kept["reported"]["diagnostic"],
-        "Copilot exited with code 1 after it reported a completed turn.\nshutdown warning"
+        "Copilot exited with status 1 after it reported a completed turn.\nshutdown warning"
     );
     let not_claimed = kept["not_claimed"].to_string();
     assert!(
@@ -749,7 +749,7 @@ fn a_late_exit_keeps_a_completed_turn_only_when_copilot_reported_success() {
     assert!(highest["failure"].is_null(), "{highest}");
     assert_eq!(
         highest["reported"]["diagnostic"],
-        "Copilot exited with code 128 after it reported a completed turn."
+        "Copilot exited with status 128 after it reported a completed turn."
     );
 
     let out_of_range = call(&mut server, "copilot", json!({"prompt":"check"}));
@@ -797,4 +797,170 @@ fn a_late_exit_keeps_a_completed_turn_only_when_copilot_reported_success() {
         assert!(failed["reported"]["failure"].is_null(), "{failed}");
         assert_observed_failure(failed, "abnormal_exit", "exit code 1");
     }
+    assert_reported_failure(
+        &refused[3],
+        Some(("abnormal_exit", "exit code 1")),
+        "authentication",
+        AUTHENTICATION_FAILURE_MESSAGE,
+    );
+    assert!(
+        refused[4]["reported"]["failure"].is_null(),
+        "{}",
+        refused[4]
+    );
+    assert_observed_failure(&refused[4], "abnormal_exit", "exit code 1");
+}
+
+#[test]
+fn a_late_exit_needs_the_main_session_to_answer_and_stay_error_free() {
+    let main = |kind: &str, data: Value| json!({"type":kind,"data":data});
+    let nested =
+        |kind: &str, data: Value| json!({"type":kind,"parentToolCallId":"tool","data":data});
+    let turn = json!({"turnId":"current"});
+    let answer = json!({"turnId":"current","content":"Done.","toolRequests":[]});
+    let succeeded = json!({"type":"result","exitCode":0,"sessionId":SESSION});
+    let outage = json!({"errorType":"query","statusCode":503,"message":"outage"});
+    let blank = json!({"turnId":"current","errorType":"query","message":" "});
+    // A nested turn with a top-level parentToolCallId is not the main session's answer.
+    let nested_answer = stream(&[
+        nested("assistant.turn_start", turn.clone()),
+        nested("assistant.message", answer.clone()),
+        nested("assistant.turn_end", turn.clone()),
+        succeeded.clone(),
+    ]);
+    // A later error without text does not clear an earlier one.
+    let mut attributed = outage.clone();
+    attributed["turnId"] = json!("current");
+    let cleared = completed_turn(
+        &[
+            main("session.error", attributed),
+            main("session.error", blank.clone()),
+        ],
+        0,
+    );
+    let cleared_failed = completed_turn(
+        &[
+            main(
+                "session.error",
+                json!({"turnId":"current","statusCode":429,"message":"slow down"}),
+            ),
+            main("session.error", blank),
+        ],
+        1,
+    );
+    // A session boundary after the answer leaves no answer in the final turn.
+    let boundary = stream(&[
+        main("assistant.turn_start", turn.clone()),
+        main("assistant.message", answer.clone()),
+        main("assistant.turn_end", turn.clone()),
+        json!({"type":"result","exitCode":0,"sessionId":SESSION}),
+        succeeded.clone(),
+    ]);
+    // Only a result carries the session for error attribution.
+    let no_result = stream(&[
+        main("session.error", outage.clone()),
+        json!({"type":"assistant.turn_end","sessionId":SESSION,"data":{"turnId":"current"}}),
+    ]);
+    let fleet = Fleet::new(&["copilot"]);
+    fleet.script(
+        "copilot",
+        json!([
+            {"code":1,"stdout":nested_answer},
+            {"code":0,"stdout":nested_answer},
+            {"code":1,"stdout":cleared},
+            {"code":1,"stdout":cleared_failed},
+            {"code":1,"stdout":boundary},
+            {"code":0,"stdout":boundary},
+            {"code":1,"stdout":no_result}
+        ]),
+    );
+    let mut server = fleet.server("codex");
+    let mut next = || call(&mut server, "copilot", json!({"prompt":"check"}));
+
+    let late_nested = next();
+    assert_observed_failure(&late_nested, "abnormal_exit", "exit code 1");
+    assert!(
+        late_nested["reported"]["content"].is_null(),
+        "{late_nested}"
+    );
+    let clean_nested = next();
+    assert_reported_failure(&clean_nested, None, "unknown", "completed assistant");
+    assert!(
+        clean_nested["reported"]["content"].is_null(),
+        "{clean_nested}"
+    );
+
+    let late_cleared = next();
+    assert_reported_failure(
+        &late_cleared,
+        Some(("abnormal_exit", "exit code 1")),
+        "unknown",
+        "Copilot reported HTTP 503.",
+    );
+    assert_eq!(late_cleared["reported"]["diagnostic"], "outage");
+    let failed_cleared = next();
+    assert_reported_failure(
+        &failed_cleared,
+        Some(("abnormal_exit", "exit code 1")),
+        "quota",
+        "quota or rate limit",
+    );
+
+    let late_boundary = next();
+    assert_observed_failure(&late_boundary, "abnormal_exit", "exit code 1");
+    assert!(
+        late_boundary["reported"]["content"].is_null(),
+        "{late_boundary}"
+    );
+    let clean_boundary = next();
+    assert_reported_failure(&clean_boundary, None, "unknown", "completed assistant");
+
+    let unconfirmed = next();
+    assert_observed_failure(&unconfirmed, "abnormal_exit", "exit code 1");
+    assert!(
+        unconfirmed["reported"]["failure"].is_null(),
+        "{unconfirmed}"
+    );
+    assert!(
+        unconfirmed["reported"]["diagnostic"].is_null(),
+        "{unconfirmed}"
+    );
+}
+
+#[test]
+fn a_stopped_process_is_never_a_late_exit() {
+    let fleet = Fleet::new(&["copilot"]);
+    // The stopped stub reports status 1: on Unix by exiting 1 on SIGTERM, and on Windows because
+    // Proxenos ends the job with that status.
+    #[cfg(unix)]
+    let mut step = json!({"exit_on_term":fleet.root.join("term.ready")});
+    #[cfg(windows)]
+    let mut step = json!({"sleep_ms":60_000});
+    step["stdout"] = json!(completed_turn(&[], 0));
+    step["code"] = json!(1);
+    fleet.script("copilot", json!([step]));
+    let mut server = fleet.server("codex");
+    let stopped = call(
+        &mut server,
+        "copilot",
+        json!({"prompt":"check","timeout_ms":3_000}),
+    );
+    assert_observed_failure(&stopped, "timeout", "deadline");
+    assert_eq!(
+        stopped["observed"]["attempts"][0]["exit_code"], 1,
+        "{stopped}"
+    );
+    assert!(stopped["reported"]["content"].is_null(), "{stopped}");
+    assert!(
+        !stopped["reported"]["diagnostic"]
+            .to_string()
+            .contains("after it reported a completed turn"),
+        "{stopped}"
+    );
+    assert!(
+        !stopped["not_claimed"]
+            .to_string()
+            .contains("after that turn"),
+        "{stopped}"
+    );
 }
