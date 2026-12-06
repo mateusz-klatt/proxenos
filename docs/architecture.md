@@ -187,7 +187,8 @@ their 2 KiB truncation. The detector also applies to `observed.failure.message`,
   fallback into `reported.diagnostic` is skipped, and `reported.diagnostic` becomes the unified
   provider-neutral sentence `"The provider CLI is not signed in. Its sign-in output was omitted
   because it can contain one-time login URLs or codes."` (replacing Antigravity's earlier
-  provider-specific sign-in diagnostic). By contrast, when a provider reports a completed turn
+  provider-specific sign-in diagnostic). An Antigravity turn whose own log records the SSH file
+  token store gets one more fixed sentence after it, described under the Antigravity turn below. By contrast, when a provider reports a completed turn
   without `reported.failure` (for example Antigravity `status == "SUCCESS"` with a non-empty
   `response`) and supervision later records an observed failure such as `abnormal_exit` or
   `timeout`, the final envelope has `observed.state == "failed"` with `reported.content` (and any
