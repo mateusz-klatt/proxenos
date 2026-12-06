@@ -40,6 +40,16 @@ turn. This deadline includes preflight. Antigravity's host lock can consume some
 For a long turn or a client with a short MCP wait limit, set `wait: false`. A successful background
 admission returns a `handle` after preflight.
 
+A server runs at most three delegations at once, foreground and background together. A fourth
+start or reply gets `busy` at once. It is not queued, so collect or cancel finished work first.
+An Antigravity turn waiting for the host lock holds its slot while it waits.
+
+`memory_limit_bytes` is optional, and no limit applies without it. On Linux and macOS Proxenos
+samples the process group and stops it after a sample above the limit, so a short peak between
+samples can pass. On Windows the job refuses an allocation above the limit, and the CLI may fail
+or carry on. Treat it as a guard against runaway growth, not as a hard ceiling.
+[Resource accounting](architecture.md#d18-what-a-delegation-used-is-accounted-and-may-be-limited)
+
 Call `await` with `handles` on the same connection. It waits up to 20 seconds. Repeat when the
 delegation is still `running`, and collect the returned result when it finishes. To stop a running
 delegation, call `cancel` with `handle`. Cancelling a wait only stops the current `await` call.
@@ -60,11 +70,35 @@ If the delegate can reach Iris, send `coordination: {"caller_agent_name": "<your
 to ask it for progress. Use messages as cues to collect the MCP result. Progress delivery depends
 on the delegate and its Iris session. [Iris progress](architecture.md#d16-progress-is-reported-through-iris-when-the-caller-asks)
 
+## Check subscription usage
+
+Call `usage` with `providers`, for example `{"providers": ["codex", "copilot"]}`. Each provider gets
+its own report with a `status`. Every provider except Codex also names its `source`. A status
+describes the evidence for the reading, such as `stale` after a reset or `freshness_unknown`
+without an observation time. It does not predict whether the next delegation will be accepted.
+Only a recent Copilot reading is marked `routable: true`. Codex reports carry no `routable` field,
+and every other provider reports `routable: false`. Treat those readings as advice.
+
+Some reads start part of the provider's CLI:
+- Claude and Antigravity rely on the CLI answering `/usage` locally. A CLI that changed this, or
+  misreports its version, can spend a turn.
+- The Grok read may start the MCP servers configured for Grok.
+- The Kimi read starts Kimi's local server for one loopback request, and local processes can reach
+  its port during that time.
+
+A failed read returns `status: "unavailable"` with a `reason`, and other providers in the same call
+are unaffected. [Usage readers](architecture.md#d9-usage-reads-subscription-metadata)
+
 ## Read failures and report problems
 
 Check the result's top-level `failure`. A `null` value indicates success. Look at `failure.source`
 for whether Proxenos observed the failure or classified a provider report, and at `observed` and
 `reported` for supporting details. An MCP protocol error can arrive outside this result object.
+
+Read `not_claimed` with every result. It lists what Proxenos does not establish for that turn: for
+example, that the provider followed its mode or role, or that a review established a verdict.
+`observed.access_mechanism` names the CLI's own permission flags. It does not describe what the
+provider's MCP servers or tools could do.
 
 | `failure.kind` | What it means |
 | --- | --- |
