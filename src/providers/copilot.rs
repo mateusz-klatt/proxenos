@@ -327,10 +327,17 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
                 }
                 None => "Copilot was still running after its result line reported a completed turn, so Proxenos stopped it.".to_owned(),
             };
-            let stderr = String::from_utf8_lossy(run.stderr.head());
-            if !stderr.trim().is_empty() {
-                diagnostic.push('\n');
-                diagnostic.push_str(&stderr);
+            // A truncated capture can cut a secret where no detector matches it, so its excerpt
+            // is left out instead of having it withhold the sentence above.
+            if run.stderr.truncated() {
+                diagnostic
+                    .push_str(" Its standard error exceeded the capture limit and is not shown.");
+            } else {
+                let stderr = String::from_utf8_lossy(run.stderr.head());
+                if !stderr.trim().is_empty() {
+                    diagnostic.push('\n');
+                    diagnostic.push_str(&stderr);
+                }
             }
             report.diagnostic = Some(diagnostic);
         }

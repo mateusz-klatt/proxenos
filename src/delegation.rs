@@ -413,13 +413,15 @@ impl Registry {
             } else if reply {
                 result.unconfirmed_session = None;
             }
-            let turn_failed = finished.code != Some(0)
-                || !result.report.completed
-                || result.report.failure.is_some();
+            // An accepted late exit kept its turn, and its adapter's diagnostic leaves out a
+            // truncated excerpt, so neither the flag nor the raw-stderr fallback below applies.
+            let unaccepted_exit = finished.code != Some(0) && !result.report.accept_nonzero_exit;
+            let turn_failed =
+                unaccepted_exit || !result.report.completed || result.report.failure.is_some();
             if turn_failed && (finished.stdout.truncated() || finished.stderr.truncated()) {
                 result.report.from_truncated_capture = true;
             }
-            if (finished.code != Some(0) || !result.report.completed)
+            if (unaccepted_exit || !result.report.completed)
                 && result.report.diagnostic.is_none()
                 && !result
                     .report
