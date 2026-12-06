@@ -964,3 +964,75 @@ fn a_stopped_process_is_never_a_late_exit() {
         "{stopped}"
     );
 }
+
+#[test]
+fn only_a_main_result_with_a_status_confirms_the_session() {
+    let main_turn = [
+        json!({"type":"assistant.turn_start","data":{"turnId":"current"}}),
+        json!({"type":"assistant.message","data":{"turnId":"current","content":"Done.","toolRequests":[]}}),
+        json!({"type":"assistant.turn_end","data":{"turnId":"current"}}),
+    ];
+    // A nested result cannot confirm the session, even when the process exits 0.
+    let mut nested = main_turn.to_vec();
+    nested
+        .push(json!({"type":"result","exitCode":0,"sessionId":SESSION,"parentToolCallId":"tool"}));
+    // A result without an exitCode cannot attribute a final-turn error.
+    let unstated = stream(&[
+        json!({"type":"assistant.turn_start","data":{"turnId":"current"}}),
+        json!({"type":"session.error","data":{"turnId":"current","errorType":"query","statusCode":503,"message":"outage"}}),
+        json!({"type":"result","sessionId":SESSION}),
+    ]);
+    let fleet = Fleet::new(&["copilot"]);
+    fleet.script(
+        "copilot",
+        json!([
+            {"code":0,"stdout":stream(&nested)},
+            {"code":1,"stdout":unstated}
+        ]),
+    );
+    let mut server = fleet.server("codex");
+    let nested = call(&mut server, "copilot", json!({"prompt":"check"}));
+    assert_reported_failure(&nested, None, "unknown", "confirm the session");
+    assert!(nested["reported"]["content"].is_null(), "{nested}");
+    let unstated = call(&mut server, "copilot", json!({"prompt":"check"}));
+    assert_observed_failure(&unstated, "abnormal_exit", "exit code 1");
+    assert!(unstated["reported"]["failure"].is_null(), "{unstated}");
+    assert!(unstated["reported"]["diagnostic"].is_null(), "{unstated}");
+}
+
+#[test]
+fn a_memory_limit_stop_after_a_reported_success_is_never_a_late_exit() {
+    let fleet = Fleet::new(&["copilot"]);
+    let baseline = json!({"stdout":completed_turn(&[], 0)});
+    // The stub reports the completed turn, then exceeds the limit: on Windows the job refuses the
+    // allocation and the stub exits 1 by itself; elsewhere a sample stops it.
+    let over = json!({
+        "stdout":completed_turn(&[], 0),
+        "alloc_after_output_bytes":64_u64 << 20,
+        "sleep_ms":10_000,
+        "code":1
+    });
+    fleet.script("copilot", json!([baseline, over]));
+    let mut server = fleet.server("codex");
+    let baseline = call(&mut server, "copilot", json!({"prompt":"check"}));
+    assert!(baseline["failure"].is_null(), "{baseline}");
+    let tight = baseline["observed"]["accounting"]["peak_memory_bytes"]
+        .as_u64()
+        .unwrap()
+        + (16 << 20);
+    let over = call(
+        &mut server,
+        "copilot",
+        json!({"prompt":"check","memory_limit_bytes":tight}),
+    );
+    assert_observed_failure(&over, "memory_limit", "");
+    assert_eq!(
+        over["observed"]["accounting"]["memory_limit_exceeded"], true,
+        "{over}"
+    );
+    assert!(over["reported"]["content"].is_null(), "{over}");
+    assert!(
+        !over["not_claimed"].to_string().contains("after that turn"),
+        "{over}"
+    );
+}
