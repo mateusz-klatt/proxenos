@@ -159,6 +159,11 @@ fn session_failure(data: &Value) -> (Failure, Option<String>) {
     (Failure::new(kind, message), Some(text.to_owned()))
 }
 
+/// Whether a run that ended this way can be a late exit: only when the process exited by itself.
+fn ending_allows_late_exit(ending: &Ending) -> bool {
+    matches!(ending, Ending::Exited)
+}
+
 fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&str>) -> Report {
     let mut report = Report::default();
     if run.stdout.truncated() && run.code != Some(0) {
@@ -199,7 +204,7 @@ fn parse(run: &Finished, stdout: Stdout<'_>, _output: &str, expected: Option<&st
         .code
         .filter(|code| (1..=128).contains(code))
         .filter(|_| {
-            matches!(run.ending, Ending::Exited)
+            ending_allows_late_exit(&run.ending)
                 && !run.accounting.memory_limit_exceeded
                 && status == Some(0)
                 && confirmed.is_some()
