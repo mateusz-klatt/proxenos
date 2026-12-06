@@ -272,8 +272,9 @@ mod test_hold {
 pub(crate) fn call_test_shift_clocks(args: &Map<String, Value>) -> ToolOutcome {
     let monotonic = args.get("monotonic_ms").and_then(Value::as_u64);
     let wall = args.get("wall_ms").and_then(Value::as_i64);
-    let Some((monotonic, wall)) =
-        monotonic.zip(wall).and_then(|(monotonic, wall)| test_clock::shift(monotonic, wall))
+    let Some((monotonic, wall)) = monotonic
+        .zip(wall)
+        .and_then(|(monotonic, wall)| test_clock::shift(monotonic, wall))
     else {
         return crate::background::invalid_request(
             "Expected a nonnegative monotonic_ms and an integer wall_ms whose sums with the current offsets fit.",
