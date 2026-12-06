@@ -493,7 +493,7 @@ fn usage_gates_unified_grok_builds_without_a_measured_read_before_running_accoun
                 "status":"unavailable",
                 "reason":"unmeasured_unified_usage",
                 "routable":false,
-                "detail":"Usage for this Grok Unified build is unmeasured. Only 2.0.13 is read, see #104."
+                "detail":"Usage for this Grok Unified build is unmeasured. Only 2.0.13 and later are read, see #104."
             })
         );
         let records = fleet.records();
@@ -1320,12 +1320,23 @@ fn unified_grok_report(capture: &str) -> Value {
 
 #[test]
 fn usage_reads_the_plan_window_of_unified_grok_2013_from_its_captures() {
-    for capture in [
-        include_str!("../fixtures/grok/captured-unified-2.0.13-usage.stdout.json"),
-        include_str!("../fixtures/grok/captured-unified-2.0.13-usage-2026-12-06.stdout.json"),
+    // A later release, for which no capture exists, is read with the same parser (ADR 010).
+    for (version, capture) in [
+        (
+            super::grok::UNIFIED_2013_VERSION,
+            include_str!("../fixtures/grok/captured-unified-2.0.13-usage.stdout.json"),
+        ),
+        (
+            super::grok::UNIFIED_2013_VERSION,
+            include_str!("../fixtures/grok/captured-unified-2.0.13-usage-2026-12-06.stdout.json"),
+        ),
+        (
+            super::grok::LATER_UNIFIED_VERSION,
+            include_str!("../fixtures/grok/captured-unified-2.0.13-usage-2026-12-06.stdout.json"),
+        ),
     ] {
         let fleet = Fleet::new(&["grok"]);
-        stub_version(&fleet, "grok", super::grok::UNIFIED_2013_VERSION);
+        stub_version(&fleet, "grok", version);
         fleet.script("grok", json!([{"stdout": capture}]));
         let mut server = fleet.server("kimi");
         let mut reports = usage(&mut server, json!({"providers":["grok"]}));

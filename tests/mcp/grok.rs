@@ -90,6 +90,31 @@ fn measured_unified_grok_2013_reports_captured_turns_and_session_errors() {
     });
 }
 
+/// A synthetic version line for a Unified release after the last measured one (ADR 010).
+pub(super) const LATER_UNIFIED_VERSION: &str =
+    "grok 2.0.14 (0123456789ab, public 1.0.105) [unified]\n";
+
+#[test]
+fn a_later_unified_grok_release_runs_like_the_last_measured_one() {
+    // No capture of this release exists. It is accepted because it is not older than 2.0.13,
+    // and the 2.0.13 parsers still decide what its output means.
+    assert_unified_capture(&UnifiedCapture {
+        version: LATER_UNIFIED_VERSION,
+        session: "3a0ca427-c7bf-4a34-83e9-76c7953764fa",
+        absent: "6f767675-579c-4522-bede-e9c03fb42335",
+        start: include_str!("../fixtures/grok/captured-unified-2.0.13-start.stdout.json"),
+        reply: include_str!("../fixtures/grok/captured-unified-2.0.13-reply.stdout.json"),
+        existing: (
+            include_str!("../fixtures/grok/captured-unified-2.0.13-existing-id.stdout.json"),
+            include_str!("../fixtures/grok/captured-unified-2.0.13-existing-id.stderr.txt"),
+        ),
+        unknown: (
+            include_str!("../fixtures/grok/captured-unified-2.0.13-unknown-session.stdout.json"),
+            include_str!("../fixtures/grok/captured-unified-2.0.13-unknown-session.stderr.txt"),
+        ),
+    });
+}
+
 #[test]
 fn measured_unified_grok_2013_replays_hosted_turns() {
     // A signed-in WSL profile ran these turns on a hosted model. Only the working directory was

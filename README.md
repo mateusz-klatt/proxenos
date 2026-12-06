@@ -77,8 +77,8 @@ sequenceDiagram
   for that run got HTTP 401. Kimi's other routes and its WebSocket endpoint were not tested
   without a token. Each server reuses a successful Kimi report for up to 60 seconds unless a
   reset passes, so after switching Kimi accounts the old quota can show until then. Grok
-  Unified 2.0.13 reports its weekly plan window through `grok usage --json`, and the other
-  Unified builds report that usage is unmeasured;
+  Unified 2.0.13 and later report the weekly plan window through `grok usage --json`, and
+  2.0.7 and 2.0.9 report that usage is unmeasured;
 - model and effort hints from an offline catalogue in the tool schemas, with an [optional user overlay](#configure-model-defaults); unlisted models are still accepted;
 - optional `expert` roles on starts for code review, debugging and claim verification. Roles guide the delegate and grant no permissions.
 
@@ -275,9 +275,12 @@ The available providers are Claude Code (`claude`), Codex CLI (`codex`), Antigra
 (`grok`). We measured Grok Build 1.0.92 and Unified builds 2.0.7 `11c359439e88`, 2.0.9
 `a43f92cc35ed` and 2.0.13 `c886b8920efa`. All three Unified builds completed headless starts and
 replies against a deterministic local endpoint on WSL x86_64, and 2.0.13 also completed hosted
-turns there. Hosted turns on the other builds, Windows launchers and other Unified builds still
+turns there. Later Unified releases are accepted and read by the 2.0.13 rules without their own
+capture ([ADR 010](docs/adr/010-grok-unified-releases-from-the-last-measured-one.md)), so a change
+in meaning that keeps the same output shape would go unnoticed. Hosted turns on the other builds,
+Windows launchers and later builds still
 need measurements [in #106](https://github.com/mateusz-klatt/proxenos/issues/106). Unified
-subscription usage is read on 2.0.13 only, through `grok usage --json`
+subscription usage is read on 2.0.13 and later, through `grok usage --json`
 ([#104](https://github.com/mateusz-klatt/proxenos/issues/104)).
 Each provider whose CLI is found offers a start tool and a matching `-reply` tool, alongside
 `await`, `cancel` and `usage`. The server omits the client’s own provider. `claude`, `codex` and

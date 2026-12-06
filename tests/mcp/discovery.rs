@@ -293,6 +293,10 @@ fn unified_grok_cli_reports_unmeasured_generation_and_recovers() {
     for version_line in [
         unified.trim(),
         "grok 2.0.7 (987654321abc, public 1.0.98) [unified]",
+        // Releases before the 2.0.13 baseline, and lines without a plain release, stay refused.
+        "grok 2.0.12 (0123456789ab, public 1.0.103) [unified]",
+        "grok 2.0.13.1 (0123456789ab, public 1.0.104) [unified]",
+        "grok 2.0.14-beta (0123456789ab, public 1.0.105) [unified]",
     ] {
         version(
             &fleet,
@@ -334,7 +338,8 @@ fn unified_grok_cli_reports_unmeasured_generation_and_recovers() {
         "Proxenos fixture answer 1."
     );
     fleet.assert_steps_remaining("grok", 0);
-    assert_eq!(version_probes(&fleet), 4);
+    // One probe per refused Unified line, one for the foreign line and one for the repair.
+    assert_eq!(version_probes(&fleet), 7);
 }
 
 #[test]

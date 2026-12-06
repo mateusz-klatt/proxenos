@@ -6,10 +6,6 @@ pub(super) use report::unified as unified_report;
 /// The Unified plan read. It names no session, so it reports the plan limit.
 pub(super) const UNIFIED_COMMAND: &[&str] = &["usage", "--json"];
 
-/// The only Unified build whose `usage --json` output was measured.
-pub(super) const UNIFIED_USAGE_VERSION: &str =
-    "grok 2.0.13 (c886b8920efa, public 1.0.104) [unified]";
-
 use std::process::{Command, Stdio};
 use std::time::Instant;
 

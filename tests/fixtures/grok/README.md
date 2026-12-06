@@ -7,8 +7,12 @@ Behavioural tests use the compiled Proxenos stub to replay captured streams and 
 `captured-usage-version-macos-2026-11-30.stdout.txt` preserves stdout from
 `grok --version` on macOS x86_64 (`grok 2.0.5 ... [unified]`). The doctor and
 discovery tests check the earlier `grok 1.0.92 (b06756fd6256)` format and refuse the
-unmeasured `grok 2.0.5 ... [unified]` line. The exact measured 2.0.7, 2.0.9 and 2.0.13
-builds below are accepted for delegation. A different 2.0.7 build ID remains unmeasured.
+unmeasured `grok 2.0.5 ... [unified]` line. The exact measured 2.0.7 and 2.0.9 builds below
+are accepted for delegation, and a different 2.0.7 or 2.0.9 build ID remains unmeasured. Release
+2.0.13 and every later `X.Y.Z` release, whatever its build ID, are accepted for delegation and
+usage and are read by the 2.0.13 rules
+([ADR 010](../../../docs/adr/010-grok-unified-releases-from-the-last-measured-one.md)). Only
+2.0.13 build `c886b8920efa` was captured.
 [Issue #100](https://github.com/mateusz-klatt/proxenos/issues/100)
 
 ## Local model start and resume on Unified 2.0.7
@@ -108,8 +112,8 @@ temporary directory with standard input closed and no model turn. It exited 0 af
 3.4 seconds with an empty stderr and the same fields: a higher `usedPercent` and the same
 `resetsAt`. The Grok process list before and after the read was the same, and
 `~/.grok/leader.sock` did not exist afterwards. Its stdout is kept unchanged as
-`captured-unified-2.0.13-usage-2026-12-06.stdout.json`. Proxenos reads this shape on 2.0.13
-([#104](https://github.com/mateusz-klatt/proxenos/issues/104)).
+`captured-unified-2.0.13-usage-2026-12-06.stdout.json`. Proxenos reads this shape on 2.0.13 and
+later releases ([#104](https://github.com/mateusz-klatt/proxenos/issues/104)).
 
 | Fixture | SHA-256 |
 | --- | --- |

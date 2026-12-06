@@ -139,7 +139,7 @@ impl Source {
                 let (exe, version) = command
                     .checked_cli(deadline, cancel, activity.clone())
                     .await?;
-                if version == grok::UNIFIED_USAGE_VERSION {
+                if providers::grok_unified_from_baseline(&version) {
                     let read = CommandRead {
                         isolated_cwd: true,
                         ..command
@@ -456,7 +456,7 @@ impl ReadError {
                 Some("The installed Grok CLI does not expose ACP billing.")
             }
             (Source::Grok, Self::Reason(UNMEASURED_UNIFIED_USAGE)) => Some(
-                "Usage for this Grok Unified build is unmeasured. Only 2.0.13 is read, see #104.",
+                "Usage for this Grok Unified build is unmeasured. Only 2.0.13 and later are read, see #104.",
             ),
             (Source::Kimi, Self::Reason(kimi::AUTHENTICATION)) => {
                 Some("Sign in to Kimi Code to read subscription usage.")
