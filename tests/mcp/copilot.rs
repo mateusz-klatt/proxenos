@@ -537,9 +537,23 @@ fn only_the_final_completed_main_turn_can_supply_answer_bytes() {
     assert!(foreign["reported"]["thread_id"].is_null());
     let incomplete = call(&mut server, "copilot", json!({"prompt":"check"}));
     assert_observed_failure(&incomplete, "unknown", "without evidence");
+    // Copilot reported success for the completed turn, so a late non-zero exit keeps it and the
+    // envelope says what that cannot show.
     let exit = call(&mut server, "copilot", json!({"prompt":"check"}));
-    assert_observed_failure(&exit, "abnormal_exit", "exit code 8");
-    assert!(exit["reported"]["content"].is_null());
+    assert!(exit["failure"].is_null(), "{exit}");
+    assert_eq!(exit["observed"]["attempts"][0]["exit_code"], 8);
+    assert_eq!(exit["reported"]["content"], "answer");
+    assert!(
+        exit["not_claimed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|claim| claim
+                .as_str()
+                .unwrap()
+                .contains("after it reported a completed turn")),
+        "{exit}"
+    );
     let records = fleet.records();
     let args = records
         .iter()
