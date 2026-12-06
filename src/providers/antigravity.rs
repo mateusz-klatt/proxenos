@@ -211,9 +211,29 @@ fn turn_failure(
     None
 }
 
-fn parse(finished: &Finished, stdout: Stdout<'_>, _log: &str, expected: Option<&str>) -> Report {
+/// The message agy 1.5.25 logs when it keeps tokens in a file store because it detects an SSH
+/// session (measured on macOS, 2026-12-06), and what that means for a sign-in (#116).
+const FILE_TOKEN_STORE: &str = "Using file-based token storage because SSH session detected";
+const FILE_TOKEN_STORE_HINT: &str = "Antigravity CLI logged that it detected an SSH session and uses its file token store, which is separate from the keychain that other sessions use. A sign-in made elsewhere may not apply here; one sign-in from this environment fills that store.";
+
+fn parse(finished: &Finished, stdout: Stdout<'_>, log: &str, expected: Option<&str>) -> Report {
     let stderr = String::from_utf8_lossy(finished.stderr.head());
-    parse_report(response(stdout.completion), &stderr, expected)
+    let mut report = parse_report(response(stdout.completion), &stderr, expected);
+    // Only agy's own log lines count, in its `<header> file.go:line] message` shape.
+    let file_store = log.lines().any(|line| {
+        line.split_once("] ").is_some_and(|(header, message)| {
+            header.contains(" composite_token_storage.go:") && message == FILE_TOKEN_STORE
+        })
+    });
+    if file_store
+        && report
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.kind == FailureKind::Authentication)
+    {
+        report.authentication_hint = Some(FILE_TOKEN_STORE_HINT);
+    }
+    report
 }
 
 fn parse_report(value: Option<Value>, stderr: &str, expected: Option<&str>) -> Report {

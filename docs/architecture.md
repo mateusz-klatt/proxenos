@@ -619,6 +619,14 @@ exited 3. Its JSON result carried `status: "ERROR"`, a conversation ID, an empty
 `finished_reason: "print_timeout"`. Stderr included `DEADLINE_EXCEEDED` and `reason: "print_timeout"`.
 See the [Antigravity fixtures](../tests/fixtures/antigravity/README.md) for the raw captures.
 
+When an Antigravity turn fails with `authentication` and the CLI's own `--log-file` holds the
+`composite_token_storage.go` line `Using file-based token storage because SSH session detected`,
+the fixed D2 diagnostic gains one fixed sentence. The sentence says that agy uses a file token
+store, separate from the keychain, in an SSH session, so a sign-in made elsewhere may not apply.
+agy 1.5.25 wrote that line on macOS when `SSH_*` variables were set, measured on 2026-12-06 with
+`agy --log-file <path> models`, which needs no model call. Proxenos reads no token file, and it
+cannot tell whether the file store is empty or merely expired (#116).
+
 For a failed Antigravity turn, a classified top-level JSON `error` takes precedence. Standard
 error can establish an authentication failure when that field is absent, blank or unclassified
 and a line starts with the exact `agy` sign-in prompt above. If neither source classifies the failure

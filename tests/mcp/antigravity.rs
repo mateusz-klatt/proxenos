@@ -683,6 +683,51 @@ fn a_conversation_removed_during_discovery_never_receives_the_reply() {
 }
 
 #[test]
+fn an_ssh_file_token_store_line_in_agys_log_explains_a_sign_in_failure() {
+    use crate::provider_support::AUTHENTICATION_DIAGNOSTIC;
+    // The line agy 1.5.25 wrote to --log-file on macOS when SSH_* variables were set.
+    let ssh_log = "I1206 10:57:27.282050      70 composite_token_storage.go:149] Using file-based token storage because SSH session detected\n";
+    let quoted_log = "I1206 10:57:27.282050      70 agent.go:12] Using file-based token storage because SSH session detected\n";
+    let fleet = Fleet::new(&["agy"]);
+    fleet.script(
+        "agy",
+        json!([
+            {"stdout": CAPTURED_AUTH_FAILED, "code": 1, "log": ssh_log},
+            {"stdout": CAPTURED_AUTH_FAILED, "code": 1, "log": quoted_log},
+            {"stdout": FINISHED, "log": ssh_log}
+        ]),
+    );
+    let mut server = fleet.server("claude");
+
+    let hinted = call(&mut server, "antigravity", json!({"prompt": "Reply OK"}));
+    assert_eq!(
+        hinted["reported"]["failure"]["kind"], "authentication",
+        "{hinted}"
+    );
+    let diagnostic = hinted["reported"]["diagnostic"].as_str().unwrap();
+    assert!(
+        diagnostic.starts_with(AUTHENTICATION_DIAGNOSTIC)
+            && diagnostic.contains("detected an SSH session")
+            && diagnostic.contains("file token store"),
+        "{hinted}"
+    );
+
+    // The same words from another source file are not agy's token-store message.
+    let other = call(&mut server, "antigravity", json!({"prompt": "Reply OK"}));
+    assert_sign_in_failure(&other);
+    assert_eq!(
+        other["reported"]["diagnostic"], AUTHENTICATION_DIAGNOSTIC,
+        "{other}"
+    );
+
+    // A signed-in turn in an SSH session gets no hint.
+    let finished = call(&mut server, "antigravity", json!({"prompt": "Reply OK"}));
+    assert_eq!(finished["observed"]["state"], "finished", "{finished}");
+    assert!(finished["reported"]["diagnostic"].is_null(), "{finished}");
+    fleet.assert_steps_remaining("agy", 0);
+}
+
+#[test]
 fn captured_auth_failed_fixture_classifies_as_authentication() {
     let fleet = Fleet::new(&["agy"]);
     let quoted_success = json!({

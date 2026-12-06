@@ -250,6 +250,10 @@ pub struct Report {
     /// The adapter confirmed a completed turn whose process then exited with a non-zero status.
     #[serde(skip)]
     pub accept_nonzero_exit: bool,
+    /// A fixed sentence from the adapter that explains a likely cause of an authentication
+    /// failure. It replaces no withheld text: it is appended to the fixed D2 diagnostic.
+    #[serde(skip)]
+    pub authentication_hint: Option<&'static str>,
     #[serde(skip)]
     pub retry_missing_final: bool,
 }
