@@ -497,7 +497,9 @@ fn time_spent_in_discovery_can_exhaust_the_deadline_before_a_turn_launches() {
 #[test]
 fn call_deadline_applies_through_before_snapshot_and_retry_attempts() {
     let fleet = Fleet::new(&["git", "agy"]);
-    fleet.script("git", json!([{"sleep_ms": 5000}]));
+    // Git outlasts the call, so the deadline always ends the call in preflight. The bound
+    // leaves a loaded host time to finish discovery before it.
+    fleet.script("git", json!([{"sleep_ms": 60_000}]));
     let mut server = fleet.server("claude");
     server.request(1, "tools/list", json!({}));
     let expired = call(
@@ -830,7 +832,9 @@ fn preflight_respects_call_deadline_and_cancellation() {
     let store = fleet.root.join(".gemini/antigravity-cli/conversations");
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(store.join("paper-crane.db"), []).unwrap();
-    fleet.script("git", json!([{"sleep_ms": 5000}]));
+    // Git outlasts the call, so the deadline always ends the call in preflight. The bound
+    // leaves a loaded host time to finish discovery before it.
+    fleet.script("git", json!([{"sleep_ms": 60_000}]));
     let mut server = fleet.server("claude");
     server.request(1, "tools/list", json!({}));
     let timed = call(
@@ -839,7 +843,7 @@ fn preflight_respects_call_deadline_and_cancellation() {
         json!({
             "thread_id": "paper-crane", "prompt": "timeout preflight",
             "model": "named", "access": "full", "mode": "advisory",
-            "cwd": fleet.root, "timeout_ms": 1_000
+            "cwd": fleet.root, "timeout_ms": 5_000
         }),
     );
     assert_observed_failure(&timed, "timeout", "preflight");

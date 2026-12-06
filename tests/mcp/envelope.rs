@@ -217,6 +217,9 @@ fn wait_for_ready(path: &Path) {
 
 #[test]
 fn timeout_while_report_is_non_empty_selects_observed_timeout_over_reported_failure() {
+    // The stubs sleep for a minute after their report, so only the bound ends them. It leaves
+    // a loaded host time to start the stub and read its report first.
+    const TIMEOUT_MS: u64 = 5_000;
     let fleet = Fleet::new(&["agy"]);
     let ready_err = fleet.root.join("err-timeout.ready");
     let ready_ok = fleet.root.join("ok-timeout.ready");
@@ -252,7 +255,7 @@ fn timeout_while_report_is_non_empty_selects_observed_timeout_over_reported_fail
     server.start_call(
         10,
         "antigravity",
-        json!({"prompt": "hang with error report", "timeout_ms": 1_500}),
+        json!({"prompt": "hang with error report", "timeout_ms": TIMEOUT_MS}),
     );
     wait_for_ready(&ready_err);
     let timed_err: Value = serde_json::from_str(text(&server.response(10))).unwrap();
@@ -283,7 +286,7 @@ fn timeout_while_report_is_non_empty_selects_observed_timeout_over_reported_fail
     server.start_call(
         11,
         "antigravity",
-        json!({"prompt": "hang with content report", "timeout_ms": 1_500}),
+        json!({"prompt": "hang with content report", "timeout_ms": TIMEOUT_MS}),
     );
     wait_for_ready(&ready_ok);
     let timed_ok: Value = serde_json::from_str(text(&server.response(11))).unwrap();
