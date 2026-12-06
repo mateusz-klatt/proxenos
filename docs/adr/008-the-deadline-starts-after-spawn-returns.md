@@ -25,8 +25,8 @@ reported.
 
 ## Decision
 
-The delegation path keeps waiting for native spawn to return. The statements in D1, D2, D6 and
-section 4 say so and point to this record.
+The delegation path keeps waiting for native spawn to return. The statements in D1, D2, D3, D6,
+D10 and section 4 say so and point to this record.
 
 ## Why the delegation path keeps the limit
 

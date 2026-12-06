@@ -296,8 +296,8 @@ difference. `stdout_middle_elided` and `stderr_middle_elided` are true when the 
 is nonzero (D6). The request's timeout covers discovery, workspace inspection and both attempts
 of a retry.
 Version probes have a ten-second cap (D1) and git commands two seconds each. Their cleanup
-budgets also apply, so the response can arrive later. Each of these limits starts after native
-spawn returns, so a stalled spawn lengthens it
+budgets also apply, so the response can arrive later. Each limit is fixed before the launch,
+but the wait for it starts only after native spawn returns, so a stalled spawn lengthens it
 ([ADR 008](adr/008-the-deadline-starts-after-spawn-returns.md)). A cancelled MCP request has no response.
 A connection whose input ends can still receive the cancellation result during the drain
 described in D4.
@@ -838,8 +838,9 @@ Across the six providers, `reported.model`, `reported.usage`, and `reported.sess
   version probes and git snapshots start their deadline wait only after native spawn returns;
   usage reads and doctor's handshake race the spawn against their deadline
   ([ADR 008](adr/008-the-deadline-starts-after-spawn-returns.md)). If the operating system does
-  not return from spawn, a waiting call stays pending past its deadline, and every launch queued
-  behind the lock starts late. A usage read still returns on its own deadline. Other calls keep
+  not return from spawn, a waiting call stays pending past its deadline. A launch queued behind
+  the lock starts late if the stall clears before its deadline, and is skipped by the check
+  before spawn if it does not. A usage read still returns on its own deadline. Other calls keep
   their timers.
   After the fork, Rust's `Command::spawn` waits for the exec handshake before returning a child
   handle. If the handshake is still stalled when D4's ten-second shutdown limit expires,
