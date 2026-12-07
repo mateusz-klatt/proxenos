@@ -1256,8 +1256,9 @@ check with 2.9.0, the release it was measured on, and starts no server for an ol
   it never logs, stores or returns the token. It reads no Kimi credential, but the server it
   starts writes to Kimi's data directory: it appended to Kimi's log, touched a lock file and, on
   one measured run, rewrote Kimi's credential file. In the measured reads (ADR 007), the first
-  read on each host rewrote the per-environment credential file, where Kimi refreshed its OAuth
-  token and rotated its refresh token, and no read signed Kimi out. A concurrent Kimi process that still holds the old refresh token
+  read on each host rewrote the per-environment credential file. Where the changed keys were
+  compared, that was Kimi refreshing its OAuth token and rotating its refresh token. No read
+  signed Kimi out. A concurrent Kimi process that still holds the old refresh token
   was not measured ([#189](https://github.com/mateusz-klatt/proxenos/issues/189), ADR 007).
   Kimi authenticates and
   makes the request to its own service. The entries `limit5h`, `limit7d` and `monthTotal` become
