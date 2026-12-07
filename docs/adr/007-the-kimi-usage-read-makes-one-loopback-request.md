@@ -86,13 +86,16 @@ this decision.
 - It does not leave Kimi's data directory untouched. The server that the read starts appended
   to Kimi's log and touched a lock file, and on one measured run it rewrote Kimi's credential
   file. Proxenos reads no credential and never opens that file, but the process it starts can
-  change it. On 2026-12-07 three reads each were measured on two Linux hosts and on macOS, with
-  Kimi Code 2.9.0 and no read served from the reuse cache. In each set, the first read rewrote
-  the per-environment credential file (`kimi-code-env-*.json`) with the same mode and size: Kimi
-  refreshed its OAuth access token and rotated the refresh token. The key names were compared,
-  not the values. The two later reads left it unchanged, and the account file never changed.
-  Every read returned a report, so none changed Kimi's sign-in state. Not measured: another Kimi
-  process that still holds the old refresh token while a read rotates it
+  change it. On 2026-12-07 three reads were measured on each of two Linux hosts, macOS and
+  Windows, with Kimi Code 2.9.0 and no read served from the reuse cache. On every host the first
+  read rewrote the per-environment credential file (`kimi-code-env-*.json`) with the same mode
+  and size, and the two later reads left it unchanged. On one Linux host, macOS and Windows the
+  changed key names were compared, not the values: `access_token`, `refresh_token` and
+  `expires_at`, which is Kimi refreshing its OAuth token and rotating the refresh token. On the
+  other Linux host only the hash was compared, so the refresh there is inferred. The account
+  file (`kimi-code.json`) was checked on the other Linux host and on macOS, and it did not change.
+  Every read returned a report, so none signed Kimi out. Not measured: another Kimi process that
+  still holds the old refresh token while a read rotates it
   ([issue #189](https://github.com/mateusz-klatt/proxenos/issues/189)).
 - It does not hide the port. For the length of the read any local process can connect to it. A
   request without the token was refused.
