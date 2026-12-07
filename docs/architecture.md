@@ -1255,9 +1255,10 @@ check with 2.9.0, the release it was measured on, and starts no server for an ol
   line whose origin is not `http://127.0.0.1:<port>` or whose token could end a header line, and
   it never logs, stores or returns the token. It reads no Kimi credential, but the server it
   starts writes to Kimi's data directory: it appended to Kimi's log, touched a lock file and, on
-  one measured run, rewrote Kimi's credential file. On Linux and macOS a read can replace the
-  per-environment credential file, apparently when its token is due for refresh. In the
-  measured reads it never changed the account file or Kimi's sign-in state
+  one measured run, rewrote Kimi's credential file. On Linux and macOS a read can refresh Kimi's
+  OAuth token and rotate its refresh token in the per-environment credential file. In the
+  measured reads it never changed the account file or Kimi's sign-in state. A concurrent Kimi
+  process that still holds the old refresh token was not measured
   ([#189](https://github.com/mateusz-klatt/proxenos/issues/189), ADR 007).
   Kimi authenticates and
   makes the request to its own service. The entries `limit5h`, `limit7d` and `monthTotal` become

@@ -86,13 +86,13 @@ this decision.
 - It does not leave Kimi's data directory untouched. The server that the read starts appended
   to Kimi's log and touched a lock file, and on one measured run it rewrote Kimi's credential
   file. Proxenos reads no credential and never opens that file, but the process it starts can
-  change it. On 2026-12-07 three reads were measured on Linux and three on macOS, with Kimi Code
-  2.9.0 and each read on a fresh server. In each set, the first read replaced the per-environment
-  credential file (`kimi-code-env-*.json`) with new contents, a new modification time and the
-  same mode 600, about two seconds into the read. The two later reads, about a minute apart,
-  left it unchanged, and the account file never changed. Every read returned a report, so none
-  changed Kimi's sign-in state. A refreshed token is the likely cause, inferred from the timing
-  rather than from the contents, which were not inspected
+  change it. On 2026-12-07 three reads each were measured on two Linux hosts and on macOS, with
+  Kimi Code 2.9.0 and no read served from the reuse cache. In each set, the first read rewrote
+  the per-environment credential file (`kimi-code-env-*.json`) with the same mode and size: Kimi
+  refreshed its OAuth access token and rotated the refresh token. The key names were compared,
+  not the values. The two later reads left it unchanged, and the account file never changed.
+  Every read returned a report, so none changed Kimi's sign-in state. Not measured: another Kimi
+  process that still holds the old refresh token while a read rotates it
   ([issue #189](https://github.com/mateusz-klatt/proxenos/issues/189)).
 - It does not hide the port. For the length of the read any local process can connect to it. A
   request without the token was refused.
