@@ -364,10 +364,13 @@ once spawn returns ([ADR 008](adr/008-the-deadline-starts-after-spawn-returns.md
 
 The MCP revision of 2026-07-28 removed the `initialize` handshake: each request now carries its
 protocol version, and a server must answer `server/discover`. Clients of the earlier revisions
-still open with `initialize`. Proxenos serves both. A notification that arrives before the first
-request is dropped, and the server keeps waiting for one (`rmcp` 3.12.1 and later). A connection
-whose first frame is anything else that is not a request, such as an unasked response, ends with a
-failure.
+still open with `initialize`. Proxenos serves both. Until `initialize` succeeds or a valid request
+of the 2026-07-28 revision selects the lifecycle, a decoded notification is dropped and the server
+keeps waiting, and a decoded response or error ends serving with a failure. A `ping` or a
+`server/discover` answered in that window leaves it open, and input that ends in it is a clean
+exit. Since `rmcp` 3.12.1, a request line over 16 MiB is answered with an Invalid Request error
+when its ID and method appear in its first 8 KiB, and serving continues; a longer line without
+them is skipped without an answer.
 
 It uses the official Rust SDK, `rmcp`, pinned to an exact version and reached only through the
 `mcp` module, so that it can be replaced without touching the providers. No `rmcp` type leaves

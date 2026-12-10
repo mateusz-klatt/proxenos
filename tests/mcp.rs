@@ -571,15 +571,76 @@ fn a_notification_before_initialize_is_dropped_and_the_session_still_opens() {
         "method": "notifications/cancelled",
         "params": { "requestId": 7 }
     }));
-    let answer = server.initialize("2025-11-25");
+    // Dropped without a word: the next frame is the answer to initialize.
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "proxenos-tests", "version": "0" }
+        }
+    }));
+    let answer = server.exact_next_frame();
+    assert_eq!(answer["id"], 0, "{answer}");
     assert_eq!(answer["result"]["protocolVersion"], "2025-11-25");
-    let listed = server.request(1, "tools/list", json!({}));
+    server.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    server.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }));
+    let listed = server.exact_next_frame();
+    assert_eq!(listed["id"], 1, "{listed}");
     assert!(
         listed["result"]["tools"]
             .as_array()
             .is_some_and(|tools| !tools.is_empty()),
         "{listed}"
     );
+    let (status, _) = server.finish();
+    assert!(status.success());
+}
+
+#[test]
+fn a_notification_between_discover_and_the_first_request_is_dropped() {
+    let mut server = Server::mcp();
+    let discovered = server.request(1, "server/discover", json!({ "_meta": meta(NEW_VERSION) }));
+    assert!(
+        discovered["result"]["supportedVersions"].is_array(),
+        "{discovered}"
+    );
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 1 }
+    }));
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "_meta": meta(NEW_VERSION), "name": "test_echo", "arguments": { "x": 1 } }
+    }));
+    let called = server.exact_next_frame();
+    assert_eq!(called["id"], 2, "{called}");
+    assert_eq!(text(&called), r#"{"x":1}"#);
+    let (status, _) = server.finish();
+    assert!(status.success());
+}
+
+#[test]
+fn an_oversized_request_is_refused_by_id_and_the_next_one_is_served() {
+    let (mut server, _) = Server::initialized("2025-11-25");
+    // Past the 16 MiB line limit, with the ID and method in the first few bytes.
+    let padding = "x".repeat(16 * 1024 * 1024 + 1);
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": { "name": "test_echo", "arguments": { "padding": padding } }
+    }));
+    let refused = server.exact_next_frame();
+    assert_eq!(refused["id"], 5, "{refused}");
+    assert_eq!(refused["error"]["code"], -32600, "{refused}");
+    let called = server.call(6, "test_echo", json!({ "x": true }));
+    assert_eq!(text(&called), r#"{"x":true}"#);
     let (status, _) = server.finish();
     assert!(status.success());
 }
