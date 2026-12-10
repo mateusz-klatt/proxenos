@@ -660,7 +660,11 @@ fn an_unidentified_oversized_line_is_skipped_and_the_next_request_is_served() {
     server.start_call(6, "test_echo", json!({ "x": true }));
     let called = server.exact_next_frame();
     assert_eq!(called["id"], 6, "{called}");
+    assert_ne!(called["result"]["isError"], true, "{called}");
     assert_eq!(text(&called), r#"{"x":true}"#);
+    // Nothing answers the skipped line later either.
+    server.close_input();
+    assert_eq!(server.frames_until_end(), Vec::<serde_json::Value>::new());
     let (status, _) = server.finish();
     assert!(status.success());
 }
