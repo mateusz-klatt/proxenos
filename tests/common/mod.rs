@@ -235,6 +235,13 @@ impl Server {
         let deadline = Instant::now() + EXIT_WAIT;
         let mut frames = Vec::new();
         loop {
+            // A queued frame is returned even after the deadline, so a server that never stops
+            // writing would keep this loop going without the check.
+            assert!(
+                Instant::now() < deadline,
+                "stdout was still open at the deadline after {} frames",
+                frames.len()
+            );
             match self.read_frame(deadline) {
                 Ok(frame) => frames.push(frame),
                 Err(FrameReadError::Closed) => return frames,
@@ -266,10 +273,18 @@ impl Server {
     pub fn response_within(&mut self, id: i64, limit: Duration) -> Result<Value, String> {
         let started = Instant::now();
         let deadline = started + limit;
+        let mut skipped = 0_usize;
         loop {
+            // As in frames_until_end: other frames arriving without pause must not outlast `limit`.
+            if Instant::now() >= deadline && skipped > 0 {
+                return Err(format!(
+                    "MCP response {id} unavailable after {:?}: {skipped} other frames arrived instead",
+                    started.elapsed()
+                ));
+            }
             match self.read_frame(deadline) {
                 Ok(frame) if frame.get("id") == Some(&json!(id)) => return Ok(frame),
-                Ok(_) => {}
+                Ok(_) => skipped += 1,
                 Err(error) => {
                     let elapsed = started.elapsed();
                     let child = self.child.try_wait();
