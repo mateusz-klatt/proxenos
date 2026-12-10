@@ -32,7 +32,8 @@ until its first read with a cap, spill results to a file, or document only.
 - A `wait: false` handoff returns `result_retention_ms` (14,400,000), the longest time from
   completion to collect the result, and `read_result_retention_ms` (1,800,000), the time a result
   stays readable after its first read.
-- Every time is measured on the same monotonic clock as before. Tombstones stay ordered by
+- All retention intervals are measured on the same monotonic clock as before. Only the reported
+  `finished_at_ms` comes from the wall clock. Tombstones stay ordered by
   completion, so their 24-hour limit is still measured from completion.
 
 ## Consequences
