@@ -53,7 +53,7 @@ impl fmt::Display for FrameReadError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Deadline => out.write_str("stdout deadline expired"),
-            Self::Late => out.write_str("stdout was still producing frames at the deadline"),
+            Self::Late => out.write_str("the stdout reader received a line after the deadline"),
             Self::Closed => out.write_str("stdout closed"),
             Self::Read(error) => write!(
                 out,
@@ -242,7 +242,10 @@ impl Server {
             match self.read_frame_queued_by(deadline) {
                 Ok(frame) => frames.push(frame),
                 Err(FrameReadError::Closed) => return frames,
-                Err(error) => panic!("{error} while reading frames through stdout closure"),
+                Err(error) => panic!(
+                    "{error} while reading frames through stdout closure, after {} frames",
+                    frames.len()
+                ),
             }
         }
     }
@@ -270,10 +273,11 @@ impl Server {
     pub fn response_within(&mut self, id: i64, limit: Duration) -> Result<Value, String> {
         let started = Instant::now();
         let deadline = started + limit;
+        let mut skipped = 0_usize;
         loop {
             match self.read_frame_queued_by(deadline) {
                 Ok(frame) if frame.get("id") == Some(&json!(id)) => return Ok(frame),
-                Ok(_) => {}
+                Ok(_) => skipped += 1,
                 Err(error) => {
                     let elapsed = started.elapsed();
                     let child = self.child.try_wait();
@@ -284,7 +288,7 @@ impl Server {
                         .ok()
                         .map(|state| (state.text.len(), state.eof));
                     return Err(format!(
-                        "MCP response {id} unavailable after {elapsed:?}: {error}. Child status: {child:?}. Captured stderr (normalized bytes, reader finished): {stderr:?}."
+                        "MCP response {id} unavailable after {elapsed:?} and {skipped} other frames: {error}. Child status: {child:?}. Captured stderr (normalized bytes, reader finished): {stderr:?}."
                     ));
                 }
             }
@@ -297,26 +301,25 @@ impl Server {
     }
 
     fn read_frame(&self, deadline: Instant) -> Result<Value, FrameReadError> {
-        self.read_timed_frame(deadline).map(|(_, frame)| frame)
+        self.read_timed_line(deadline)
+            .map(|(_, line)| parse_frame(&line))
     }
 
-    /// Like [`Self::read_frame`], but a frame queued after `deadline` is an error. A loop that
-    /// reads on until something happens stops at the deadline even while frames keep arriving,
-    /// and a backlog queued in time is still read however long reading it takes.
+    /// Like [`Self::read_frame`], but a line the reader received after `deadline` is an error,
+    /// checked before the line is parsed. A loop that reads on until something happens stops at
+    /// the deadline even while lines keep arriving, and a backlog received in time is still read
+    /// however long reading it takes.
     fn read_frame_queued_by(&self, deadline: Instant) -> Result<Value, FrameReadError> {
-        match self.read_timed_frame(deadline)? {
-            (queued, _) if queued >= deadline => Err(FrameReadError::Late),
-            (_, frame) => Ok(frame),
+        match self.read_timed_line(deadline)? {
+            (received, _) if received > deadline => Err(FrameReadError::Late),
+            (_, line) => Ok(parse_frame(&line)),
         }
     }
 
-    fn read_timed_frame(&self, deadline: Instant) -> Result<(Instant, Value), FrameReadError> {
+    fn read_timed_line(&self, deadline: Instant) -> Result<(Instant, String), FrameReadError> {
         let left = deadline.saturating_duration_since(Instant::now());
         match self.lines.recv_timeout(left) {
-            Ok((queued, Ok(line))) => Ok((
-                queued,
-                serde_json::from_str(&line).expect("every output line is JSON"),
-            )),
+            Ok((received, Ok(line))) => Ok((received, line)),
             Ok((_, Err(error))) => Err(FrameReadError::Read(error)),
             Err(RecvTimeoutError::Timeout) => Err(FrameReadError::Deadline),
             Err(RecvTimeoutError::Disconnected) => Err(FrameReadError::Closed),
@@ -460,4 +463,8 @@ pub fn text(response: &Value) -> &str {
     response["result"]["content"][0]["text"]
         .as_str()
         .expect("a text result")
+}
+
+fn parse_frame(line: &str) -> Value {
+    serde_json::from_str(line).expect("every output line is JSON")
 }
