@@ -2091,15 +2091,24 @@ Earlier, vote 6 had four positions for 20 seconds alongside longer proposals fro
 starting at the low end because a longer wait can run past the limit that a client is configured
 with for one call (the shortest default that a client's documentation gives is 60 seconds).
 
-Full background results are kept in process memory for up to 30 minutes from completion, up to 16
-results and 1 MiB of serialized result JSON. The `await` tool description states these limits, and
-a `wait: false` handoff returns `result_retention_ms` (1,800,000), the time from completion within
-which to collect the result. Capacity can shorten it (#176). The newest result can exceed the byte limit on its
-own. On completion and on lookup, the server evicts the oldest eligible results first. When a
-result is evicted, `await` reports `expired` with a tombstone containing `provider`,
-`terminal_state`, `failure_kind`, `failure_reason`, `finished_at_ms`, `thread_id`, and `reason`. `finished_at_ms` is
-the completion time in milliseconds since the Unix epoch. `reason` is `age` if the result had
-reached 30 minutes when evicted, and `capacity` otherwise.
+Full background results are kept in process memory, up to 16 results and 1 MiB of serialized
+result JSON ([ADR 011](adr/011-background-results-are-kept-until-read.md)). A result nobody has
+read yet is kept for at most four hours from completion. Once an `await` has returned it, it is
+kept for 30 minutes from that first read, and a later `await` returns it again without extending
+that. An `await` whose request was cancelled reads nothing, and neither does `cancel`. The `await`
+tool description states these limits, and a `wait: false` handoff returns `result_retention_ms`
+(14,400,000), the longest time from completion to collect the result, and
+`read_result_retention_ms` (1,800,000), the time it stays readable after its first read. Capacity
+can shorten both (#176). Over a limit, results already read are evicted first, oldest first, and
+an unread result only when no read one is left. The newest result can exceed the byte limit on its
+own. The server applies these rules on completion and on lookup. When a result is evicted, `await`
+reports `expired` with a tombstone containing `provider`, `terminal_state`, `failure_kind`,
+`failure_reason`, `finished_at_ms`, `thread_id`, and `reason`. `finished_at_ms` is the completion
+time in milliseconds since the Unix epoch. `reason` is `read_expired` if the result had been read
+and its 30 minutes had passed, `unread_expired` if it was never read and four hours had passed
+since completion, and `capacity` if it was evicted under the limits. An `await` that returned an
+answer counts as a read even if the answer never reached the caller. Every result lives in this
+server process only: a restart loses all of them, read or not.
 
 Tombstones are kept for up to 24 hours from completion, with a limit of 4,096 tombstones and
 256 KiB of combined UTF-8 thread ID bytes. After the tombstone is evicted, the issuing process
@@ -2129,7 +2138,7 @@ later under the server's shutdown budget. Once preflight has finished, a delegat
 completes within the foreground wait returns its full envelope directly. It never uses the
 background result cache. At the limit, a live delegation takes a background handle
 (`schema_version`, `handle`, `state: "running"`, `provider`, `wait_limit_ms`,
-`result_retention_ms`, and `reason`) and continues under its original `timeout_ms` deadline. A rejected handoff cancels and drains
+`result_retention_ms`, `read_result_retention_ms`, and `reason`) and continues under its original `timeout_ms` deadline. A rejected handoff cancels and drains
 the delegation before reporting the failure.
 
 The request's cancellation and foreground panic handling apply until handoff. The client can
