@@ -563,6 +563,89 @@ fn input_that_cannot_be_read_makes_serving_fail() {
 }
 
 #[test]
+fn a_notification_before_initialize_is_dropped_and_the_session_still_opens() {
+    let mut server = Server::mcp();
+    server.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 7 }
+    }));
+    // Dropped without a word: the next frame is the answer to initialize.
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "proxenos-tests", "version": "0" }
+        }
+    }));
+    let answer = server.exact_next_frame();
+    assert_eq!(answer["id"], 0, "{answer}");
+    assert_eq!(answer["result"]["protocolVersion"], "2025-11-25");
+    server.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    server.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }));
+    let listed = server.exact_next_frame();
+    assert_eq!(listed["id"], 1, "{listed}");
+    assert!(
+        listed["result"]["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty()),
+        "{listed}"
+    );
+    let (status, _) = server.finish();
+    assert!(status.success());
+}
+
+#[test]
+fn a_notification_between_discover_and_the_first_request_is_dropped() {
+    let mut server = Server::mcp();
+    let discovered = server.request(1, "server/discover", json!({ "_meta": meta(NEW_VERSION) }));
+    assert!(
+        discovered["result"]["supportedVersions"].is_array(),
+        "{discovered}"
+    );
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 1 }
+    }));
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": { "_meta": meta(NEW_VERSION), "name": "test_echo", "arguments": { "x": 1 } }
+    }));
+    let called = server.exact_next_frame();
+    assert_eq!(called["id"], 2, "{called}");
+    assert_eq!(text(&called), r#"{"x":1}"#);
+    let (status, _) = server.finish();
+    assert!(status.success());
+}
+
+#[test]
+fn an_oversized_request_is_refused_by_id_and_the_next_one_is_served() {
+    let (mut server, _) = Server::initialized("2025-11-25");
+    // Past the 16 MiB line limit, with the ID and method in the first few bytes.
+    let padding = "x".repeat(16 * 1024 * 1024 + 1);
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": { "name": "test_echo", "arguments": { "padding": padding } }
+    }));
+    let refused = server.exact_next_frame();
+    assert_eq!(refused["id"], 5, "{refused}");
+    assert_eq!(refused["error"]["code"], -32600, "{refused}");
+    let called = server.call(6, "test_echo", json!({ "x": true }));
+    assert_eq!(text(&called), r#"{"x":true}"#);
+    let (status, _) = server.finish();
+    assert!(status.success());
+}
+
+#[test]
 fn input_that_ends_before_any_request_is_a_clean_exit() {
     let mut server = Server::mcp();
     let (status, _) = server.finish();
@@ -571,9 +654,10 @@ fn input_that_ends_before_any_request_is_a_clean_exit() {
 
 #[test]
 fn a_connection_that_cannot_be_served_is_a_failure() {
-    // A notification as the very first frame leaves no lifecycle to select.
+    // A response to nothing that was asked, as the very first frame, leaves no lifecycle to select.
+    // A notification would not do: it is dropped while the server waits for initialize.
     let mut server = Server::mcp();
-    server.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    server.send(&json!({ "jsonrpc": "2.0", "id": 1, "result": {} }));
     let (status, _) = server.finish();
     assert_eq!(status.code(), Some(1));
     let stderr = server.stderr();
@@ -589,9 +673,10 @@ fn a_failed_handshake_is_reported_while_output_is_blocked() {
     let stdin = server.take_input();
     // On its own thread, so that the wait below is bounded even if the server stops reading.
     let writing = std::thread::spawn(move || {
-        // Answers to pings before initialize, more than a pipe holds and none of them read.
+        // Answers to pings before initialize, more than a pipe holds and none of them read, then a
+        // response to nothing that was asked.
         let pings = (0..20_000).map(|id| json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }));
-        let wrong = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        let wrong = json!({ "jsonrpc": "2.0", "id": "unasked", "result": {} });
         let mut input = std::io::BufWriter::new(stdin);
         for frame in pings.chain([wrong]) {
             if writeln!(input, "{frame}").is_err() {
