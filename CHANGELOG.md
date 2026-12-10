@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Changed: a background result is kept until an `await` returns it, for at most four hours from completion, and then for 30 minutes after that first read. Over the count or byte limit, results already read are evicted first. A tombstone's `reason` is now `read_expired`, `unread_expired` or `capacity` instead of `age` or `capacity`, and a `wait: false` handoff also returns `read_result_retention_ms` ([ADR 011](docs/adr/011-background-results-are-kept-until-read.md), [#199](https://github.com/mateusz-klatt/proxenos/issues/199), [#226](https://github.com/mateusz-klatt/proxenos/issues/226)).
+- Changed: a background result is kept until an `await` returns it, for at most four hours from completion, and then for 30 minutes after that first read. Over the count or byte limit, results already read are evicted first. A tombstone with `reason: "age"` also carries `age_rule`, `read` or `unread`, and a `wait: false` handoff also returns `read_result_retention_ms`; `result_retention_ms` grows to four hours ([ADR 011](docs/adr/011-background-results-are-kept-until-read.md), [#199](https://github.com/mateusz-klatt/proxenos/issues/199), [#226](https://github.com/mateusz-klatt/proxenos/issues/226)).
 
 ## [v1.2.0](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.2.0) (2026-12-06)
 

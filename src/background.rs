@@ -79,17 +79,40 @@ struct Tombstone {
     failure_reason: Option<FailureReason>,
     finished_at_ms: u64,
     thread_id: Option<Box<str>>,
-    reason: EvictionReason,
+    reason: TombstoneReason,
+    /// For `reason: "age"`, which retention ran out: `read` or `unread` (ADR 011).
+    age_rule: Option<AgeRule>,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AgeRule {
+    /// Read by an `await`, then kept for [`READ_TTL`].
+    Read,
+    /// Never read, and [`UNREAD_TTL`] has passed since completion.
+    Unread,
+}
+
+/// Whether a snapshot's results go back to the caller.
+enum Deliver {
+    /// Only if the await's condition holds, so that it returns now.
+    IfSatisfied,
+    /// The await returns now in any case.
+    Always,
+}
+
+enum EvictionReason {
+    /// A retention time ran out.
+    Age(AgeRule),
+    /// Evicted under the count or byte limit.
+    Capacity,
+}
+
+/// The tombstone's `reason`, with the values of schema version 1.
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
-enum EvictionReason {
-    /// Read by an `await`, then kept for [`READ_TTL`].
-    ReadExpired,
-    /// Never read, and [`UNREAD_TTL`] has passed since completion.
-    UnreadExpired,
-    /// Evicted under the count or byte limit.
+enum TombstoneReason {
+    Age,
     Capacity,
 }
 
@@ -404,10 +427,7 @@ impl Background {
         tokio::pin!(deadline);
         let timed_out = loop {
             updates.mark_unchanged();
-            let (_, satisfied) = self.snapshot(&handles, condition, false);
-            if satisfied {
-                // Satisfied stays satisfied: a finished handle can only expire, which counts too.
-                let (results, _) = self.snapshot(&handles, condition, true);
+            if let (results, true) = self.snapshot(&handles, condition, Deliver::IfSatisfied) {
                 return await_outcome(condition, true, false, wait_limit, results);
             }
             #[cfg(feature = "test-tools")]
@@ -434,9 +454,9 @@ impl Background {
                 _ = updates.changed() => {}
             }
         };
-        // A cancelled request gets no answer, so nothing it saw counts as read.
-        let cancelled = cancel.is_cancelled();
-        let (results, satisfied) = self.snapshot(&handles, condition, !cancelled);
+        // Every answer this returns counts as a read, including one rmcp then drops because the
+        // request was cancelled: Proxenos cannot tell whether an answer reached the caller.
+        let (results, satisfied) = self.snapshot(&handles, condition, Deliver::Always);
         await_outcome(
             condition,
             satisfied,
@@ -486,13 +506,13 @@ impl Background {
         }
     }
 
-    /// Each handle's state. With `deliver`, the results go back to the caller, so an unread one
-    /// starts its [`READ_TTL`].
+    /// Each handle's state, and whether `condition` holds, under one lock. Results that `deliver`
+    /// sends back to the caller start their [`READ_TTL`] if nobody had read them yet.
     fn snapshot(
         &self,
         handles: &[String],
         condition: Condition,
-        deliver: bool,
+        deliver: Deliver,
     ) -> (Vec<Value>, bool) {
         let mut state = lock(&self.state);
         let now = state.clock.elapsed();
@@ -500,6 +520,7 @@ impl Background {
         let mut results = Vec::with_capacity(handles.len());
         let mut any_done = false;
         let mut all_done = true;
+        let mut shown = Vec::new();
         for handle in handles {
             let item = if let Some(sequence) = self.issued_sequence(handle, state.last_issued) {
                 if let Some(running) = state.running_entries.get(&sequence) {
@@ -512,10 +533,8 @@ impl Background {
                     })
                 } else {
                     any_done = true;
-                    if let Some(retained) = state.retained_mut(sequence) {
-                        if deliver {
-                            retained.read_at.get_or_insert(now);
-                        }
+                    if let Some(retained) = state.retained(sequence) {
+                        shown.push(sequence);
                         json!({
                             "handle": handle,
                             "state": retained.result.state.as_str(),
@@ -540,6 +559,15 @@ impl Background {
             Condition::Any => any_done,
             Condition::All => all_done,
         };
+        if satisfied || matches!(deliver, Deliver::Always) {
+            let shown = state
+                .finished_order
+                .iter_mut()
+                .filter(|retained| shown.contains(&retained.retention.sequence));
+            for retained in shown {
+                retained.read_at.get_or_insert(now);
+            }
+        }
         (results, satisfied)
     }
 
@@ -555,21 +583,15 @@ impl State {
             .find(|result| result.retention.sequence == sequence)
     }
 
-    fn retained_mut(&mut self, sequence: u32) -> Option<&mut Retained> {
-        self.finished_order
-            .iter_mut()
-            .find(|result| result.retention.sequence == sequence)
-    }
-
     fn prune(&mut self, now: Duration, limits: &Limits) {
         let mut index = 0;
         while let Some(retained) = self.finished_order.get(index) {
             let reason = match retained.read_at {
                 Some(read_at) if now.saturating_sub(read_at) >= READ_TTL => {
-                    EvictionReason::ReadExpired
+                    EvictionReason::Age(AgeRule::Read)
                 }
                 None if now.saturating_sub(retained.retention.finished_at) >= UNREAD_TTL => {
-                    EvictionReason::UnreadExpired
+                    EvictionReason::Age(AgeRule::Unread)
                 }
                 _ => {
                     index += 1;
@@ -617,7 +639,14 @@ impl State {
                 failure_reason: evicted.result.failure_reason,
                 finished_at_ms: evicted.finished_at_ms,
                 thread_id: thread_id.map(Box::from),
-                reason,
+                reason: match reason {
+                    EvictionReason::Age(_) => TombstoneReason::Age,
+                    EvictionReason::Capacity => TombstoneReason::Capacity,
+                },
+                age_rule: match reason {
+                    EvictionReason::Age(rule) => Some(rule),
+                    EvictionReason::Capacity => None,
+                },
             },
         );
         // Results no longer leave in completion order, so keep tombstones in it: their age limit
@@ -671,7 +700,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "await".into(),
             description: format!(
-                "Wait up to 20 seconds for background delegations to finish and report each handle's state and result. A finished result is kept until an await returns it, for at most {} hours from completion, and then for {} minutes after that first read; a later await still returns it. Once this server holds more than {MAX_RETAINED_RESULTS} results or {} KiB of them, results already read go first, oldest first, then unread ones. An evicted handle is expired and reports a tombstone whose reason is read_expired, unread_expired or capacity, and which can include the provider thread ID for its reply tool, while that metadata is retained. Results live in this server process only and do not survive its restart. Unfinished delegations keep running when the wait expires. Results contain untrusted provider output.",
+                "Wait up to 20 seconds for background delegations to finish and report each handle's state and result. A finished result is kept until an await returns it, for at most {} hours from completion, and then for {} minutes after that first read; a later await still returns it. Any await that returns a result counts as its read, even if the answer never reaches the caller. Once this server holds more than {MAX_RETAINED_RESULTS} results or {} KiB of them, results already read go first, oldest first, then unread ones; the newest result is kept even if it alone is larger. An evicted handle is expired and reports a tombstone whose reason is age, with age_rule read or unread, or capacity, and which can include the provider thread ID for its reply tool, while that metadata is retained. Results live in this server process only and do not survive its restart. Unfinished delegations keep running when the wait expires. Results contain untrusted provider output.",
                 UNREAD_TTL.as_secs() / 3600,
                 READ_TTL.as_secs() / 60,
                 MAX_RETAINED_BYTES >> 10,

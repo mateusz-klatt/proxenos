@@ -681,7 +681,8 @@ fn retained_background_results_are_bounded_and_evict_the_oldest() {
     let result: Value = serde_json::from_str(text(&server.response(302))).unwrap();
     assert_eq!(result["results"][0]["state"], "finished", "{result}");
     assert_eq!(result["results"][1]["state"], "expired", "{result}");
-    assert_eq!(result["results"][1]["tombstone"]["reason"], "read_expired");
+    assert_eq!(result["results"][1]["tombstone"]["reason"], "age");
+    assert_eq!(result["results"][1]["tombstone"]["age_rule"], "read");
     let original = await_background(&mut server, 304, &[&handles[0]]);
     assert_eq!(original["results"][0]["tombstone"]["reason"], "capacity");
 }
@@ -806,7 +807,8 @@ fn expired_result_keeps_its_thread_id_and_counts_as_done() {
                     "failure_reason": null,
                     "finished_at_ms": TEST_EPOCH_MS + 123,
                     "thread_id": "session",
-                    "reason": "read_expired"
+                    "reason": "age",
+                    "age_rule": "read"
                 }
             }]
         })
@@ -871,7 +873,9 @@ fn the_advertised_result_retention_is_the_one_applied() {
         description.contains("kept until an await returns it, for at most 4 hours from completion")
             && description.contains("30 minutes after that first read")
             && description.contains("more than 16 results or 1024 KiB")
-            && description.contains("read_expired, unread_expired or capacity")
+            && description.contains("reason is age, with age_rule read or unread, or capacity")
+            && description.contains("even if the answer never reaches the caller")
+            && description.contains("the newest result is kept even if it alone is larger")
             && description.contains("do not survive its restart"),
         "{description}"
     );
@@ -901,9 +905,10 @@ fn the_advertised_result_retention_is_the_one_applied() {
     let expired = await_background(&mut server, 10, &[&read]);
     assert_eq!(expired["results"][0]["state"], "expired", "{expired}");
     assert_eq!(
-        expired["results"][0]["tombstone"]["reason"], "read_expired",
+        expired["results"][0]["tombstone"]["reason"], "age",
         "{expired}"
     );
+    assert_eq!(expired["results"][0]["tombstone"]["age_rule"], "read");
 
     // An unread result outlives the read one, up to the advertised time since completion.
     let (still, _) = raw_call(&mut server, 11, "cancel", json!({"handle": unread}));
@@ -920,9 +925,10 @@ fn the_advertised_result_retention_is_the_one_applied() {
     let expired = await_background(&mut server, 15, &[&unread]);
     assert_eq!(expired["results"][0]["state"], "expired", "{expired}");
     assert_eq!(
-        expired["results"][0]["tombstone"]["reason"], "unread_expired",
+        expired["results"][0]["tombstone"]["reason"], "age",
         "{expired}"
     );
+    assert_eq!(expired["results"][0]["tombstone"]["age_rule"], "unread");
 }
 
 #[test]
@@ -950,54 +956,84 @@ fn a_first_read_late_in_the_unread_window_still_gets_its_read_time() {
     advance_retention(&mut server, 7, 1, UNREAD_TTL_MS + READ_TTL_MS - 1);
     let expired = await_background(&mut server, 8, &[&handle]);
     assert_eq!(
-        expired["results"][0]["tombstone"]["reason"], "read_expired",
+        expired["results"][0]["tombstone"]["reason"], "age",
         "{expired}"
+    );
+    assert_eq!(expired["results"][0]["tombstone"]["age_rule"], "read");
+}
+
+#[test]
+fn with_every_result_unread_the_count_limit_evicts_the_oldest() {
+    let fleet = Fleet::new(&["agy"]);
+    let steps: Vec<Value> = (0..17).map(|i| turn(&format!("answer-{i}"))).collect();
+    fleet.script("agy", Value::Array(steps));
+    let mut server = retention_server(&fleet, false);
+    let mut handles = Vec::new();
+    for i in 0..17 {
+        let handle = start_background(&mut server, 100 + i);
+        server.wait_for_stderr(&format!("proxenos test background: completed {handle}"));
+        handles.push(handle);
+    }
+    let checked = await_background(&mut server, 200, &[&handles[0], &handles[1]]);
+    assert_eq!(checked["results"][0]["state"], "expired", "{checked}");
+    assert_eq!(
+        checked["results"][0]["tombstone"]["reason"], "capacity",
+        "{checked}"
+    );
+    assert_eq!(
+        checked["results"][0]["tombstone"]["age_rule"],
+        Value::Null,
+        "{checked}"
+    );
+    assert_eq!(
+        checked["results"][1]["result"]["reported"]["content"], "answer-1",
+        "{checked}"
     );
 }
 
 #[test]
-fn a_cancelled_await_does_not_count_as_a_read() {
+fn tombstones_age_out_by_completion_even_when_results_left_out_of_order() {
     let fleet = Fleet::new(&["agy"]);
-    let release = fleet.root.join("release");
-    let mut held = turn("held answer");
-    held["wait_for"] = json!(release);
-    fleet.script("agy", json!([turn("unread answer"), held]));
-    let mut command = fleet.command("claude");
-    command
-        .env("PROXENOS_TEST_BACKGROUND_CLOCK", "1")
-        .env("PROXENOS_TEST_BACKGROUND_COMPLETED", "1")
-        .env("PROXENOS_TEST_AWAIT_WAITING", "1");
-    let mut server = Server::start_command(command);
-    server.initialize("2025-11-25");
-    let finished = start_background(&mut server, 1);
-    server.wait_for_stderr(&format!("proxenos test background: completed {finished}"));
-    let running = start_background(&mut server, 2);
-
-    // The await sees the finished result while it waits for the other, and is then cancelled.
-    let handles = [&finished, &running];
-    server.start_call(3, "await", json!({"handles": handles, "condition": "all"}));
-    server.wait_for_stderr(&format!(
-        "proxenos test await: waiting for update {handles:?}"
-    ));
-    server.send(&json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/cancelled",
-        "params": { "requestId": 3 }
-    }));
+    fleet.script("agy", json!([turn("older answer"), turn("newer answer")]));
+    let mut server = retention_server(&fleet, false);
+    // The older result finishes at 0 and is never read; the newer finishes an hour later and is
+    // read at once, so it is evicted first, three and a half hours before the older one.
+    let older = start_background(&mut server, 1);
+    server.wait_for_stderr(&format!("proxenos test background: completed {older}"));
+    const HOUR_MS: u64 = 60 * 60 * 1000;
+    advance_retention(&mut server, 2, HOUR_MS, HOUR_MS);
+    let newer = start_background(&mut server, 3);
+    await_background(&mut server, 4, &[&newer]);
+    advance_retention(&mut server, 5, READ_TTL_MS, HOUR_MS + READ_TTL_MS);
+    advance_retention(
+        &mut server,
+        6,
+        UNREAD_TTL_MS - HOUR_MS - READ_TTL_MS,
+        UNREAD_TTL_MS,
+    );
+    let both = await_background(&mut server, 7, &[&older, &newer]);
     assert_eq!(
-        text(&server.call(4, "test_echo", json!({"after": "cancel"}))),
-        r#"{"after":"cancel"}"#
+        both["results"][0]["tombstone"]["age_rule"], "unread",
+        "{both}"
+    );
+    assert_eq!(
+        both["results"][1]["tombstone"]["age_rule"], "read",
+        "{both}"
     );
 
-    // Had that counted as a read, the result would be gone once the read retention passed.
-    advance_retention(&mut server, 5, READ_TTL_MS, READ_TTL_MS);
-    let (state, _) = raw_call(&mut server, 6, "cancel", json!({"handle": finished}));
-    assert_eq!(state["state"], "finished", "{state}");
-    fs::write(release, []).unwrap();
-    let both = await_background(&mut server, 7, &[&finished, &running]);
+    // Each tombstone lasts 24 hours from its own completion, whatever order the results left in.
+    advance_retention(
+        &mut server,
+        8,
+        TOMBSTONE_TTL_MS - UNREAD_TTL_MS,
+        TOMBSTONE_TTL_MS,
+    );
+    let aged = await_background(&mut server, 9, &[&older, &newer]);
+    assert_eq!(aged["results"][0]["tombstone"], Value::Null, "{aged}");
     assert_eq!(
-        both["results"][0]["result"]["reported"]["content"],
-        "unread answer"
+        aged["results"][1]["tombstone"]["finished_at_ms"],
+        TEST_EPOCH_MS + HOUR_MS,
+        "{aged}"
     );
 }
 
@@ -1057,7 +1093,7 @@ fn expired_failure_keeps_the_primary_kind_until_the_tombstone_ages_out() {
             "handle": handle, "state": "expired", "tombstone": {
                 "provider": "antigravity", "terminal_state": "failed", "failure_kind": "quota",
                 "failure_reason": null,
-                "finished_at_ms": TEST_EPOCH_MS, "thread_id": null, "reason": "read_expired"
+                "finished_at_ms": TEST_EPOCH_MS, "thread_id": null, "reason": "age", "age_rule": "read"
             }
         })
     );
@@ -1365,7 +1401,7 @@ fn a_background_panic_carrying_sign_in_material_is_withheld() {
             "handle": handle, "state": "expired", "tombstone": {
                 "provider": "test", "terminal_state": "failed", "failure_kind": "unknown",
                 "failure_reason": null,
-                "finished_at_ms": TEST_EPOCH_MS, "thread_id": null, "reason": "read_expired"
+                "finished_at_ms": TEST_EPOCH_MS, "thread_id": null, "reason": "age", "age_rule": "read"
             }
         })
     );

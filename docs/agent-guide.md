@@ -71,7 +71,8 @@ A finished result is kept until an `await` returns it, for at most four hours fr
 (`result_retention_ms`). After that first read it stays readable for 30 minutes
 (`read_result_retention_ms`), so a second `await` still works. Capacity can shorten both, and
 results already read are evicted first. An `expired` result may include a `tombstone` with the
-terminal state, the thread ID and a `reason`: `read_expired`, `unread_expired` or `capacity`.
+terminal state, the thread ID, a `reason` of `age` or `capacity`, and for `age` an `age_rule`
+of `read` or `unread`. Any `await` that returns a result counts as its read, even a cancelled one.
 After reconnecting to a new server process, old handles are `unknown`.
 
 Use `reported.thread_id` with the same provider's `-reply` tool. A handle is for collecting the

@@ -21,13 +21,14 @@ until its first read with a cap, spill results to a file, or document only.
 - Once an `await` has returned it, it is kept for 30 minutes from that first read. A later `await`
   returns it again and does not extend that time. A result read late in its four hours still gets
   its 30 minutes.
-- An `await` whose request was cancelled gets no answer, so the results it saw do not count as
-  read. `cancel` reports a state and reads nothing.
+- Every `await` that returns a result counts as its read, including one whose request was
+  cancelled and whose answer rmcp therefore drops. `cancel` reports a state and reads nothing.
 - The limits stay: 16 results and 1 MiB of serialized result JSON. Over a limit, results that were
   already read are evicted first, oldest first. An unread result is evicted only when no read one
   is left. The newest result can still exceed the byte limit on its own.
-- A tombstone's `reason` says which rule evicted the result: `read_expired`, `unread_expired` or
-  `capacity`. The value `age` is no longer used.
+- A tombstone's `reason` keeps its schema version 1 values, `age` and `capacity`. A new field,
+  `age_rule`, says which retention ran out for `age`: `read` or `unread`. It is `null` for
+  `capacity`.
 - A `wait: false` handoff returns `result_retention_ms` (14,400,000), the longest time from
   completion to collect the result, and `read_result_retention_ms` (1,800,000), the time a result
   stays readable after its first read.
@@ -42,9 +43,12 @@ until its first read with a cap, spill results to a file, or document only.
   caller with that many results outstanding can still lose one, and capacity can shorten both
   times.
 - What counts as read is an `await` that returned an answer. Proxenos cannot tell whether that
-  answer reached the caller. An answer lost on the way still starts the 30 minutes.
-- Results live in this server process only. A restart, a crash or a closed connection loses every
-  result, read or not, as before. The provider's own session store is the only place a result can
-  outlive the process.
-- A client that matched on the tombstone reason `age` must now match `read_expired` or
-  `unread_expired`.
+  answer reached the caller. An answer that was lost, or dropped because its request was cancelled,
+  still starts the 30 minutes.
+- Cached results and tombstones live in this server process only. A restart, a crash or a closed
+  connection loses them, read or not, as before. Proxenos cannot guarantee recovery afterwards:
+  whatever the provider saved in its own session store, or a temporary file left behind by an
+  abrupt exit, is outside this cache.
+- Existing clients keep working: `reason` has the same values, and `age_rule` and
+  `read_result_retention_ms` are new fields. `result_retention_ms` keeps its meaning, the longest
+  time from completion to collect a result, and its value grows from 1,800,000 to 14,400,000.
