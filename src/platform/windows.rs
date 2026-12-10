@@ -63,6 +63,28 @@ const CAVEATS: &[&str] = &[
     "Job IOCP memory-limit notifications are best effort and may be missed under memory pressure, in which case a memory-limit failure may surface as abnormal_exit.",
 ];
 
+/// Counts the directory entries (hard links) that name the open file.
+pub fn link_count(file: &fs::File) -> io::Result<u64> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
+    };
+
+    let mut info = FILE_STANDARD_INFO::default();
+    // SAFETY: the File owns a valid handle and info gives the API a writable FILE_STANDARD_INFO
+    // buffer with exactly the supplied size for the duration of this call.
+    let success = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    (success != 0)
+        .then_some(u64::from(info.NumberOfLinks))
+        .ok_or_else(io::Error::last_os_error)
+}
+
 /// Opens `dir` without following reparse points and without delete sharing, verifies it is a
 /// real non-reparse directory, then opens `filename` relative to that verified directory handle
 /// via `NtCreateFile` without following reparse points and without delete sharing.

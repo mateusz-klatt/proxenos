@@ -358,6 +358,25 @@ pub fn open_provider_host_lock(name: &str, reached: impl FnOnce()) -> io::Result
         })
 }
 
+/// Opens `<state_dir>/<name>.holder`, the record a lock holder leaves for queued calls (#211),
+/// with the same private-directory and private-file checks as the lock beside it. Called only
+/// after the lock file was opened, so the directory already exists.
+///
+/// Fails with `NotFound` when no durable state directory is configured, and refuses a record whose
+/// link count is not one when opened, so an existing hard link never makes the write truncate
+/// another file; a link added after this check is not detected.
+pub fn open_provider_host_holder(name: &str) -> io::Result<fs::File> {
+    let state_dir = state_dir().ok_or(io::ErrorKind::NotFound)?;
+    let file = crate::platform::open_private_lock_in_dir(&state_dir, &format!("{name}.holder"))?;
+    if crate::platform::link_count(&file)? != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "provider host holder record has more than one link",
+        ));
+    }
+    Ok(file)
+}
+
 fn interpret_try_lock(result: Result<(), fs::TryLockError>) -> io::Result<bool> {
     match result {
         Ok(()) => Ok(true),

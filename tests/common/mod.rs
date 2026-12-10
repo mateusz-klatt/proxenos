@@ -280,6 +280,7 @@ impl Server {
                 Ok(_) => skipped += 1,
                 Err(error) => {
                     let elapsed = started.elapsed();
+                    let pid = self.pid();
                     let child = self.child.try_wait();
                     let stderr = self
                         .stderr
@@ -288,7 +289,7 @@ impl Server {
                         .ok()
                         .map(|state| (state.text.len(), state.eof));
                     return Err(format!(
-                        "MCP response {id} unavailable after {elapsed:?} and {skipped} other frames: {error}. Child status: {child:?}. Captured stderr (normalized bytes, reader finished): {stderr:?}."
+                        "MCP response {id} unavailable after {elapsed:?} and {skipped} other frames: {error}. Process ID: {pid}. Child status: {child:?}. Captured stderr (normalized bytes, reader finished): {stderr:?}."
                     ));
                 }
             }
@@ -408,6 +409,11 @@ impl Server {
 
     pub fn take_input(&mut self) -> ChildStdin {
         self.stdin.take().expect("stdin is open")
+    }
+
+    /// Returns the spawned process ID.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     /// Closes standard input and waits for the process to exit.

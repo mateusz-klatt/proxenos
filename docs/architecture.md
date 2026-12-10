@@ -117,7 +117,9 @@ three kinds of statement apart:
   the access mechanism Proxenos selected, the duration (plus `observed.queued_ms` when a
   provider's runs are serialised per host, recording milliseconds spent waiting for the per-host
   lock after discovery, including when timed out or cancelled while queued; omitted for other
-  providers and for calls rejected before queuing), the exit status, how much output there was
+  providers and for calls rejected before queuing; a call that times out or is cancelled while
+  queued also gets `observed.queue_holder`, this server's last observation of the lock holder or
+  `null`, and `observed.queue_waiting_here`, the other calls in this server still waiting), the exit status, how much output there was
   and when the last of it arrived, memory and CPU with the way they were measured (D18), and,
   where it could look, the commit before and after and the changed and untracked paths it saw,
   also after a timeout.
@@ -518,8 +520,25 @@ was queued at, as recorded by the wait itself (#229). From the moment a call res
 state directory and starts opening the lock file, it says that the Proxenos servers using the
 same state directory share the lock, whichever client each serves. Any earlier stop (queued
 behind another call in this server, or before the wait began) says only that the call had not
-reached any lock shared with other servers, with or without a durable state directory. The message does not name the
-holder or the number of waiting calls. If `<state_dir>` is unconfigured (missing, relative, or `..` state environment
+reached any lock shared with other servers, with or without a durable state directory. It then
+says what this server last observed of the queue (#211). A call that takes the file lock writes a
+holder record, `<state_dir>/antigravity.holder`, as one JSON line (`pid`, the server's `client`,
+`since_unix_ms`), opened with the same private-directory and private-file checks as
+`antigravity.lock`, and refused when its link count is not one at open, so an existing hard
+link never makes the write truncate another file (a link a same-user process adds between that
+check and the write is not detected). It writes inside the same guarded blocking probe that took the lock and while
+it holds the lock, so the record adds no blocking worker and a later holder's record is never
+overwritten by an earlier one. A call polling the file lock rereads the record in that probe when
+it first finds the lock taken and about once a second after that; a lock error returns before the
+record is touched. A call that takes the lock records itself in the server before writing the file
+and leaves the waiting count. With no durable state directory, or for a call queued behind another
+call in this server, the observation is the latest this server made: its own call taking the
+lock, or the record read by the call ahead of it while that call waited for the file lock. The
+failure gains one sentence naming the observed process, its client and how long ago it took the
+lock, or saying that no holder was recorded, and, when there are any, the number of other calls in
+this server still waiting; `observed.queue_holder` and `observed.queue_waiting_here` carry the same
+facts. A record that cannot be opened, read or parsed, or is longer than 4096 bytes, counts as no
+record and never changes the call's outcome. If `<state_dir>` is unconfigured (missing, relative, or `..` state environment
 variables), Proxenos logs a diagnostic to standard error and serialises Antigravity within the
 running server process only; if `<state_dir>` or `<state_dir>/antigravity.lock` is unsafe or
 obstructed (wrong mode or owner, symlink, reparse point, special file, or directory), Proxenos
@@ -546,7 +565,15 @@ exits at D4's shutdown bound while a Unix child could not be signalled or reaped
 its file descriptor and releases the advisory lock even if a surviving `agy` child or descendant
 is still running. Forwarding `SSH_*` unchanged means an `agy` process started by Proxenos under
 an SSH session uses the file store while a local non-SSH seat uses the keyring until fallback;
-Proxenos does not unify or inspect Antigravity's token stores.
+Proxenos does not unify or inspect Antigravity's token stores. The holder record is advice, not
+proof: the OS releases the lock of a holder that died, but its record stays until the next holder
+overwrites it; a write that fails before truncating leaves the previous holder's record in place, and one that
+fails after it leaves an empty or partial record, which reads as no record; nothing checks that
+the recorded process is alive, and its PID may have been reused. Record I/O runs in the lock's own
+blocking probe, so a state directory that stalls delays the record and the lock alike. The age is
+wall-clock time, so a clock step between the write and the read skews it. The waiting count covers
+only this server: calls queued in other servers on the host are not counted, and no tool reports
+the queue before a call gives up.
 
 For Claude Code, Proxenos runs `claude --print --output-format json --disable-slash-commands`
 with `--permission-mode plan --setting-sources user` for `read-only`, `--permission-mode

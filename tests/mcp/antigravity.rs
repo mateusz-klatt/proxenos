@@ -1057,6 +1057,25 @@ fn shared_state_server(fleet: &Fleet, client: &str, shared_root: &Path) -> Serve
     server
 }
 
+/// Removes `path`, retrying while another handle still denies its deletion.
+fn remove_when_released(path: &Path) {
+    let deadline = Instant::now() + WAIT;
+    while let Err(error) = fs::remove_file(path) {
+        assert!(Instant::now() < deadline, "{}: {error}", path.display());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The holder age a queued failure states, as written (#211).
+fn holder_age(result: &Value) -> String {
+    let message = result["observed"]["failure"]["message"].as_str().unwrap();
+    message
+        .split_once(", which took it ")
+        .and_then(|(_, rest)| rest.split_once(" s ago"))
+        .map(|(age, _)| age.to_owned())
+        .unwrap_or_else(|| panic!("no holder age in {message}"))
+}
+
 fn wait_until_path(path: &Path, what: &str) {
     let deadline = Instant::now() + WAIT;
     while !path.exists() {
@@ -1351,7 +1370,7 @@ fn queued_antigravity_call_times_out_within_its_deadline_without_starting_agy() 
     let fg_timed = call(
         &mut server2,
         "antigravity",
-        json!({"prompt": "fg queued timeout", "timeout_ms": 600}),
+        json!({"prompt": "fg queued timeout", "timeout_ms": 1_500}),
     );
     assert_observed_failure(
         &fg_timed,
@@ -1385,16 +1404,51 @@ fn queued_antigravity_call_times_out_within_its_deadline_without_starting_agy() 
         "{waited} vs {queued}: {fg_timed}"
     );
     assert!(
-        message.ends_with(
+        message.contains(
             "The Proxenos servers on this host that use the same state directory share this lock, whichever client each one serves."
         ),
         "{fg_timed}"
     );
+    // The holder wrote a record in the shared state directory while holding the lock, and the
+    // queued call read it. server2 took the lock for its warm-up, so a stale observation would
+    // name server2 (#211).
+    let holder_pid = server1.pid();
+    assert_eq!(
+        fg_timed["observed"]["queue_holder"]["pid"], holder_pid,
+        "{fg_timed}"
+    );
+    assert_eq!(fg_timed["observed"]["queue_holder"]["client"], "claude");
+    assert_eq!(fg_timed["observed"]["queue_waiting_here"], 0);
+    let age = holder_age(&fg_timed);
+    assert!(
+        (0.0..60.0).contains(&age.parse::<f64>().unwrap()),
+        "{fg_timed}"
+    );
+    assert!(
+        message.ends_with(&format!(
+            " This server last observed the lock held by process {holder_pid}, a Proxenos server for claude, which took it {age} s ago; that observation is not verified."
+        )),
+        "{fg_timed}"
+    );
+    // The record sits next to the lock, as private as the lock itself.
+    let record_path = state_dir_for(&fleet1).join("antigravity.holder");
+    let record_text = fs::read_to_string(&record_path).unwrap();
+    let record: Value = serde_json::from_str(&record_text).unwrap();
+    assert_eq!(record["pid"], holder_pid, "{record}");
+    assert_eq!(record["client"], "claude", "{record}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&record_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+    // A torn record is advice gone missing: the call still fails the same way, without a holder.
+    fs::write(&record_path, "{\"pid\": 12").unwrap();
 
     let bg_started = server2.call(
         20,
         "antigravity",
-        json!({"prompt": "bg queued timeout", "wait": false, "timeout_ms": 600}),
+        json!({"prompt": "bg queued timeout", "wait": false, "timeout_ms": 1_500}),
     );
     assert_ne!(bg_started["result"]["isError"], true, "{bg_started}");
     let bg_handle = serde_json::from_str::<Value>(text(&bg_started)).unwrap()["handle"]
@@ -1416,6 +1470,58 @@ fn queued_antigravity_call_times_out_within_its_deadline_without_starting_agy() 
     );
     assert_eq!(bg_timed["observed"]["attempts"], json!([]));
     assert!(bg_timed["observed"]["passed"].is_null());
+    assert!(bg_timed["observed"]["queue_holder"].is_null(), "{bg_timed}");
+    assert!(
+        bg_timed["observed"]["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("whichever client each one serves. No holder was recorded."),
+        "{bg_timed}"
+    );
+    // A record longer than the limit counts as none, even with a valid record at its start.
+    fs::write(&record_path, format!("{record_text}{}", " ".repeat(5000))).unwrap();
+    let oversized = call(
+        &mut server2,
+        "antigravity",
+        json!({"prompt": "oversized record", "timeout_ms": 1_500}),
+    );
+    assert_observed_failure(
+        &oversized,
+        "timeout",
+        "Waiting for another agy run on this host",
+    );
+    assert!(
+        oversized["observed"]["queue_holder"].is_null(),
+        "{oversized}"
+    );
+    // A valid record is observed again, then one that cannot be opened clears that observation.
+    fs::write(&record_path, &record_text).unwrap();
+    let restored = call(
+        &mut server2,
+        "antigravity",
+        json!({"prompt": "restored record", "timeout_ms": 1_500}),
+    );
+    assert_eq!(
+        restored["observed"]["queue_holder"]["pid"], holder_pid,
+        "{restored}"
+    );
+    // On Windows a probe still reading the record denies its deletion until it closes it.
+    remove_when_released(&record_path);
+    fs::create_dir(&record_path).unwrap();
+    let obstructed = call(
+        &mut server2,
+        "antigravity",
+        json!({"prompt": "obstructed record", "timeout_ms": 1_500}),
+    );
+    assert_observed_failure(
+        &obstructed,
+        "timeout",
+        "Waiting for another agy run on this host",
+    );
+    assert!(
+        obstructed["observed"]["queue_holder"].is_null(),
+        "{obstructed}"
+    );
     assert!(
         bg_timed["observed"]["queued_ms"].as_u64().unwrap() >= 50,
         "{bg_timed}"
@@ -1533,7 +1639,7 @@ fn queued_antigravity_delegation_can_be_cancelled_without_starting_agy() {
             "{waited} vs {queued}: {r_cross}"
         );
         assert!(
-            message.ends_with("share this lock, whichever client each one serves."),
+            message.contains("share this lock, whichever client each one serves."),
             "{r_cross}"
         );
     }
@@ -1808,7 +1914,22 @@ fn serializes_in_process_and_names_the_stage_of_a_queued_timeout(durable_state: 
         timed["observed"]["failure"]["message"]
             .as_str()
             .unwrap()
-            .ends_with("It had not reached any lock shared with other servers."),
+            .contains("It had not reached any lock shared with other servers."),
+        "{timed}"
+    );
+    // The holder is this server's first call, and the second call is still waiting (#211).
+    let pid = server.pid();
+    assert_eq!(timed["observed"]["queue_holder"]["pid"], pid, "{timed}");
+    assert_eq!(timed["observed"]["queue_holder"]["client"], "claude");
+    assert_eq!(timed["observed"]["queue_waiting_here"], 1, "{timed}");
+    assert!(
+        timed["observed"]["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!(
+                " This server last observed the lock held by process {pid}, a Proxenos server for claude, which took it {} s ago; that observation is not verified. Other calls in this server waiting too: 1.",
+                holder_age(&timed)
+            )),
         "{timed}"
     );
     assert_eq!(delegated(&fleet).len(), 1);
@@ -1989,6 +2110,60 @@ fn antigravity_captures_git_after_before_releasing_host_lock() {
     fleet2.assert_steps_remaining("agy", 0);
     assert!(server2.finish().0.success());
     assert!(server1.finish().0.success());
+}
+
+/// The holder record is advice (#211): one that cannot be opened leaves the call to run exactly
+/// as it would without it, and the lock beside it still works.
+#[test]
+fn antigravity_runs_when_the_holder_record_cannot_be_opened() {
+    let fleet = Fleet::new(&["agy"]);
+    fleet.script("agy", json!([turn("no record")]));
+    let state_dir = state_dir_for(&fleet);
+    fs::create_dir_all(state_dir.join("antigravity.holder")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut server = fleet.server("claude");
+    let done = call(&mut server, "antigravity", json!({"prompt": "no record"}));
+    assert_eq!(done["observed"]["state"], "finished", "{done}");
+    assert_eq!(done["reported"]["content"], "no record", "{done}");
+    assert!(done["observed"].get("queue_holder").is_none(), "{done}");
+    assert!(state_dir.join("antigravity.lock").is_file());
+    assert!(state_dir.join("antigravity.holder").is_dir());
+    fleet.assert_steps_remaining("agy", 0);
+    assert!(server.finish().0.success());
+}
+
+/// A holder record that another name also links to is refused, so writing the record never
+/// truncates that other file, and the call runs as it would without a record (#211).
+#[test]
+fn antigravity_never_writes_through_a_hard_linked_holder_record() {
+    let fleet = Fleet::new(&["agy"]);
+    fleet.script("agy", json!([turn("linked record")]));
+    let state_dir = state_dir_for(&fleet);
+    fs::create_dir_all(&state_dir).unwrap();
+    let other = state_dir.join("other-data");
+    fs::write(&other, "keep me").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fs::hard_link(&other, state_dir.join("antigravity.holder")).unwrap();
+    let mut server = fleet.server("claude");
+    let done = call(
+        &mut server,
+        "antigravity",
+        json!({"prompt": "linked record"}),
+    );
+    assert_eq!(done["observed"]["state"], "finished", "{done}");
+    assert_eq!(done["reported"]["content"], "linked record", "{done}");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "keep me");
+    fleet.assert_steps_remaining("agy", 0);
+    assert!(server.finish().0.success());
 }
 
 #[test]

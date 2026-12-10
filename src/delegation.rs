@@ -22,7 +22,7 @@ use crate::providers::{DEFAULT_TIMEOUT_MS, Provider, RememberedStart, Report, Tu
 use crate::sessions::{self, SaveOutcome, SessionLookup};
 use crate::supervise::cleanup::DirectoryLease;
 use crate::supervise::{self, CAPTURE_LIMIT, CaptureMode, Ending, Finished, Launch};
-use crate::tools::{Registry, StartEntry};
+use crate::tools::{HolderRecord, HostQueue, Registry, SeatShare, StartEntry};
 
 const DEPTH: &[&str] = &[
     "PROXENOS_DEPTH",
@@ -654,13 +654,18 @@ impl Registry {
             return Ok((None, false));
         };
         let queue_started = Instant::now();
-        let mutex = self.host_locks.for_provider(lock_key);
+        let queue = self.host_locks.for_provider(lock_key);
+        let client = self.client().name();
         let what = format!("Waiting for another {} run on this host", p.cli);
         // Set by the wait itself once it turns to the lock shared through the state directory,
         // so a call that gives up says which lock it was queued on.
         let at_file = Arc::new(AtomicBool::new(false));
         let outcome = await_bounded(
             async {
+                // The seat leaves the count once: when a probe takes the lock, or when a timeout
+                // or cancellation drops this future, even while a probe is still running.
+                let seat = queue.enter();
+                let mutex = Arc::clone(&queue.mutex);
                 let mut contended = false;
                 let in_process = match Arc::clone(&mutex).try_lock_owned() {
                     Ok(guard) => guard,
@@ -671,8 +676,15 @@ impl Registry {
                         mutex.lock_owned().await
                     }
                 };
+                let waiting = Waiting {
+                    lock_key,
+                    queue: &queue,
+                    client,
+                    at_file: Arc::clone(&at_file),
+                    seat: seat.share(),
+                };
                 let (in_process, file) =
-                    match lock_host_file(lock_key, in_process, &mut contended, Arc::clone(&at_file)).await {
+                    match lock_host_file(waiting, in_process, &mut contended).await {
                         Ok(acquired) => acquired,
                         Err(error) => {
                             self.diagnostics
@@ -720,18 +732,116 @@ impl Registry {
                     " It had waited {:.1} s. {shared}",
                     queued.as_secs_f64()
                 ));
+                let holder = queue.last_holder();
+                let others = queue.waiting();
+                failure.message.push_str(&queue_sentences(holder.as_ref(), others));
+                result.queue_seen(holder.as_ref(), others);
             }
             failure
         })
     }
 }
 
-async fn lock_host_file(
+/// What a call waiting for the file lock needs besides the lock itself.
+struct Waiting<'a> {
     lock_key: &'static str,
+    queue: &'a Arc<HostQueue>,
+    client: &'static str,
+    at_file: Arc<AtomicBool>,
+    /// This call's place in the waiting count; the probe retires it when the lock is taken.
+    seat: Arc<SeatShare>,
+}
+
+/// Every this many lock polls (about once a second), a waiting call rereads the holder record.
+const HOLDER_REFRESH_POLLS: u32 = 40;
+
+/// Largest holder record read; a longer file counts as no record.
+const HOLDER_RECORD_LIMIT: u64 = 4096;
+
+/// What one guarded probe of the file lock found.
+enum Probe {
+    /// The lock was taken, and the holder record written for this server.
+    Taken,
+    /// The lock is held elsewhere; the holder record was reread.
+    Seen(Option<HolderRecord>),
+    /// The lock is held elsewhere; no reread was due.
+    Held,
+}
+
+fn holder_record(client: &str) -> HolderRecord {
+    HolderRecord {
+        pid: std::process::id(),
+        client: client.to_owned(),
+        since_unix_ms: unix_ms_now(),
+    }
+}
+
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// The sentences a queued failure gains from this server's last observation of the holder
+/// (#211). The record is advice, so the sentence says so; a missing or unreadable record only
+/// changes the wording.
+fn queue_sentences(holder: Option<&HolderRecord>, others: usize) -> String {
+    let mut text = match holder {
+        Some(holder) => {
+            let age = unix_ms_now().saturating_sub(holder.since_unix_ms) as f64 / 1000.0;
+            format!(
+                " This server last observed the lock held by process {}, a Proxenos server for {}, which took it {age:.1} s ago; that observation is not verified.",
+                holder.pid, holder.client
+            )
+        }
+        None => " No holder was recorded.".to_owned(),
+    };
+    if others > 0 {
+        text.push_str(&format!(
+            " Other calls in this server waiting too: {others}."
+        ));
+    }
+    text
+}
+
+/// Writes this server's holder record. Runs only while the file lock is held, so a later holder's
+/// record is never overwritten by an earlier one; a record that cannot be written is left stale.
+fn write_holder(lock_key: &str, record: &HolderRecord) {
+    use std::io::{Seek, Write};
+    let line = serde_json::to_string(record).expect("a holder record serializes");
+    let _ = crate::state::open_provider_host_holder(lock_key).and_then(|mut file| {
+        file.set_len(0)?;
+        file.seek(io::SeekFrom::Start(0))?;
+        file.write_all(line.as_bytes())
+    });
+}
+
+/// Reads the holder record; anything that cannot be opened or read, is torn, or is longer than
+/// the limit counts as no record.
+fn read_holder(lock_key: &str) -> Option<HolderRecord> {
+    use std::io::Read;
+    let file = crate::state::open_provider_host_holder(lock_key).ok()?;
+    let mut text = String::new();
+    file.take(HOLDER_RECORD_LIMIT + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= HOLDER_RECORD_LIMIT)
+        .then(|| serde_json::from_str(text.trim()).ok())
+        .flatten()
+}
+
+async fn lock_host_file(
+    waiting: Waiting<'_>,
     in_process: tokio::sync::OwnedMutexGuard<()>,
     contended: &mut bool,
-    at_file: Arc<AtomicBool>,
 ) -> io::Result<(tokio::sync::OwnedMutexGuard<()>, Option<std::fs::File>)> {
+    let Waiting {
+        lock_key,
+        queue,
+        client,
+        at_file,
+        seat,
+    } = waiting;
     // Keep the in-process mutex inside each blocking filesystem call so even a stalled mount
     // cannot spawn more than one blocking worker per host-locked provider.
     let (mut in_process, opened) = tokio::task::spawn_blocking(move || {
@@ -743,21 +853,46 @@ async fn lock_host_file(
     .await
     .expect("provider host lock opener finished");
     let Some(mut file) = opened? else {
+        // Only this server shares the lock, so its own call is the holder.
+        queue.set_last_holder(Some(holder_record(client)));
         return Ok((in_process, None));
     };
     let mut marked = false;
+    let mut polls = 0u32;
     loop {
-        let (guard, handle, locked) = tokio::task::spawn_blocking(move || {
-            let locked = crate::state::try_lock_host_file(&file);
-            (in_process, file, locked)
+        // The holder record is read and written inside the same guarded probe as the lock, so
+        // it adds no blocking worker; a lock error returns before the record is touched.
+        let reread = polls.is_multiple_of(HOLDER_REFRESH_POLLS);
+        let holder_queue = Arc::clone(queue);
+        let place = Arc::clone(&seat);
+        let (guard, handle, probe) = tokio::task::spawn_blocking(move || {
+            let probe = crate::state::try_lock_host_file(&file).map(|locked| {
+                if locked {
+                    // Taken: this server observes itself and leaves the waiting count before
+                    // the record write, so a waiter that gives up meanwhile counts correctly.
+                    let record = holder_record(client);
+                    holder_queue.set_last_holder(Some(record.clone()));
+                    place.retire();
+                    write_holder(lock_key, &record);
+                    Probe::Taken
+                } else if reread {
+                    Probe::Seen(read_holder(lock_key))
+                } else {
+                    Probe::Held
+                }
+            });
+            (in_process, file, probe)
         })
         .await
         .expect("provider host lock probe finished");
         in_process = guard;
         file = handle;
-        if locked? {
-            return Ok((in_process, Some(file)));
+        match probe? {
+            Probe::Taken => return Ok((in_process, Some(file))),
+            Probe::Seen(seen) => queue.set_last_holder(seen),
+            Probe::Held => {}
         }
+        polls = polls.wrapping_add(1);
         *contended = true;
         if !marked {
             marked = true;
