@@ -434,11 +434,13 @@ fn stalled_git_lookup_holds_shutdown_until_watchdog_after_call_times_out() {
     let mut gated = GatedServer::new(&["agy"]);
     // This server is cold, so the call's deadline also covers the `agy --version` probe. A
     // loaded Windows host has spent more than 500 ms on that spawn alone, so the call gets room
-    // for the probe, and the timeout is proved to come from the stalled Git lookup.
+    // for the probe. The deadline stays at the Git lookup's own 2 s cap: the lookup starts after
+    // the probe, so the call's deadline always ends its wait first, and the event below proves
+    // that the timeout came from the stalled Git lookup.
     let timed = call(
         &mut gated.server,
         "antigravity",
-        json!({"prompt": "timeout", "timeout_ms": 3_000}),
+        json!({"prompt": "timeout", "timeout_ms": 2_000}),
     );
     gated.server.wait_for_stderr(GATE_WAIT);
     gated
