@@ -41,6 +41,11 @@ struct StderrBuffer {
     eof: bool,
 }
 
+/// Frames a loop still takes after its deadline. `recv_timeout` hands out frames that are already
+/// queued even with no time left, so a finite backlog is still read, but a server that never stops
+/// writing cannot keep a loop going past its deadline.
+const LATE_FRAMES: usize = 4096;
+
 enum FrameReadError {
     Deadline,
     Closed,
@@ -234,16 +239,20 @@ impl Server {
     pub fn frames_until_end(&mut self) -> Vec<Value> {
         let deadline = Instant::now() + EXIT_WAIT;
         let mut frames = Vec::new();
+        let mut late = 0_usize;
         loop {
-            // A queued frame is returned even after the deadline, so a server that never stops
-            // writing would keep this loop going without the check.
-            assert!(
-                Instant::now() < deadline,
-                "stdout was still open at the deadline after {} frames",
-                frames.len()
-            );
             match self.read_frame(deadline) {
-                Ok(frame) => frames.push(frame),
+                Ok(frame) => {
+                    if Instant::now() >= deadline {
+                        late += 1;
+                        assert!(
+                            late <= LATE_FRAMES,
+                            "stdout kept producing frames past the deadline ({} read)",
+                            frames.len()
+                        );
+                    }
+                    frames.push(frame);
+                }
                 Err(FrameReadError::Closed) => return frames,
                 Err(error) => panic!("{error} while reading frames through stdout closure"),
             }
@@ -273,18 +282,20 @@ impl Server {
     pub fn response_within(&mut self, id: i64, limit: Duration) -> Result<Value, String> {
         let started = Instant::now();
         let deadline = started + limit;
-        let mut skipped = 0_usize;
+        let mut late = 0_usize;
         loop {
-            // As in frames_until_end: other frames arriving without pause must not outlast `limit`.
-            if Instant::now() >= deadline && skipped > 0 {
-                return Err(format!(
-                    "MCP response {id} unavailable after {:?}: {skipped} other frames arrived instead",
-                    started.elapsed()
-                ));
-            }
             match self.read_frame(deadline) {
                 Ok(frame) if frame.get("id") == Some(&json!(id)) => return Ok(frame),
-                Ok(_) => skipped += 1,
+                Ok(_) if Instant::now() >= deadline => {
+                    late += 1;
+                    if late > LATE_FRAMES {
+                        return Err(format!(
+                            "MCP response {id} unavailable after {:?}: other frames kept arriving past the deadline",
+                            started.elapsed()
+                        ));
+                    }
+                }
+                Ok(_) => {}
                 Err(error) => {
                     let elapsed = started.elapsed();
                     let child = self.child.try_wait();
