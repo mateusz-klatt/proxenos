@@ -714,7 +714,7 @@ impl Registry {
                 let shared = if at_file.load(Ordering::Relaxed) {
                     "The Proxenos servers on this host that use the same state directory share this lock, whichever client each one serves."
                 } else {
-                    "It was still waiting for another call in this server and had not reached any lock shared with other servers."
+                    "It had not reached any lock shared with other servers."
                 };
                 failure.message.push_str(&format!(
                     " It had waited {:.1} s. {shared}",

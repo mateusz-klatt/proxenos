@@ -1802,13 +1802,13 @@ fn serializes_in_process_and_names_the_stage_of_a_queued_timeout(durable_state: 
         "timeout",
         "Waiting for another agy run on this host",
     );
+    // The timed call itself queued behind this server's first call, like the second one.
+    server.wait_for_stderr_count("proxenos test host lock: waiting for in-process lock", 2);
     assert!(
         timed["observed"]["failure"]["message"]
             .as_str()
             .unwrap()
-            .ends_with(
-                "It was still waiting for another call in this server and had not reached any lock shared with other servers."
-            ),
+            .ends_with("It had not reached any lock shared with other servers."),
         "{timed}"
     );
     assert_eq!(delegated(&fleet).len(), 1);
