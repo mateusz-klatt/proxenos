@@ -337,11 +337,14 @@ fn open_integration_lock(path: &Path) -> io::Result<fs::File> {
 /// Verifies or creates `<state_dir>` as a private directory (D19) and opens
 /// `<state_dir>/<name>.lock` without blocking on the advisory lock.
 ///
-/// Returns `Ok(None)` when no durable state directory is configured.
-pub fn open_provider_host_lock(name: &str) -> io::Result<Option<fs::File>> {
+/// Returns `Ok(None)` when no durable state directory is configured. Otherwise it calls
+/// `reached` before touching the filesystem, so a caller that gives up later knows it was
+/// queued on the lock that servers sharing this state directory share.
+pub fn open_provider_host_lock(name: &str, reached: impl FnOnce()) -> io::Result<Option<fs::File>> {
     let Some(state_dir) = state_dir() else {
         return Ok(None);
     };
+    reached();
     let base = state_dir.parent().expect("state directory has a parent");
     fs::create_dir_all(base)?;
     let create_error = create_private_dir(&state_dir).err();

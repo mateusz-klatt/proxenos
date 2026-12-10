@@ -1725,6 +1725,18 @@ fn antigravity_host_lock_held_by_reaper_until_child_exit_confirmed() {
 
 #[test]
 fn antigravity_serializes_in_process_when_state_dir_is_unconfigured() {
+    serializes_in_process_and_names_the_stage_of_a_queued_timeout(false);
+}
+
+/// A call queued behind another call in the same server times out before it reaches the lock
+/// file, so it says so, even though a durable state directory would let other servers share the
+/// file lock (#229).
+#[test]
+fn antigravity_queued_timeout_at_the_in_process_stage_does_not_claim_the_shared_lock() {
+    serializes_in_process_and_names_the_stage_of_a_queued_timeout(true);
+}
+
+fn serializes_in_process_and_names_the_stage_of_a_queued_timeout(durable_state: bool) {
     let fleet = Fleet::new(&["agy"]);
     let lock_a = fleet.root.join("unconf-a.lock");
     let lock_a_ready = fleet.root.join("unconf-a.lock.ready");
@@ -1740,11 +1752,13 @@ fn antigravity_serializes_in_process_when_state_dir_is_unconfigured() {
     fleet.script("agy", json!([step_a, step_b]));
 
     let mut command = fleet.command("claude");
-    command
-        .env("HOME", "relative-home")
-        .env("XDG_STATE_HOME", "relative-state")
-        .env("LOCALAPPDATA", "relative-local")
-        .env("PROXENOS_TEST_HOST_LOCK_MARKERS", "1");
+    command.env("PROXENOS_TEST_HOST_LOCK_MARKERS", "1");
+    if !durable_state {
+        command
+            .env("HOME", "relative-home")
+            .env("XDG_STATE_HOME", "relative-state")
+            .env("LOCALAPPDATA", "relative-local");
+    }
     let mut server = Server::start_command(command);
     server.initialize("2025-11-25");
 
@@ -1757,10 +1771,11 @@ fn antigravity_serializes_in_process_when_state_dir_is_unconfigured() {
         .as_str()
         .unwrap()
         .to_owned();
-    wait_until_path(&lock_a_ready, "unconfigured first agy stub did not start");
-    server.wait_for_stderr(
-        "antigravity host lock unavailable because no durable state directory is configured; serializing within this process only.",
-    );
+    wait_until_path(&lock_a_ready, "first agy stub did not start");
+    let in_process_only = "antigravity host lock unavailable because no durable state directory is configured; serializing within this process only.";
+    if !durable_state {
+        server.wait_for_stderr(in_process_only);
+    }
 
     let hb = serde_json::from_str::<Value>(text(&server.call(
         2,
@@ -1775,7 +1790,8 @@ fn antigravity_serializes_in_process_when_state_dir_is_unconfigured() {
     assert!(!second_started.exists());
     assert_eq!(delegated(&fleet).len(), 1);
 
-    // A queued call that gives up does not claim a lock shared with other servers.
+    // A call that gives up while queued behind this server's own call does not claim a lock
+    // shared with other servers, with or without a durable state directory.
     let timed = call(
         &mut server,
         "antigravity",
@@ -1786,13 +1802,13 @@ fn antigravity_serializes_in_process_when_state_dir_is_unconfigured() {
         "timeout",
         "Waiting for another agy run on this host",
     );
+    // The timed call itself queued behind this server's first call, like the second one.
+    server.wait_for_stderr_count("proxenos test host lock: waiting for in-process lock", 2);
     assert!(
         timed["observed"]["failure"]["message"]
             .as_str()
             .unwrap()
-            .ends_with(
-                "No durable state directory is configured, so only calls in this server share this lock."
-            ),
+            .ends_with("It had not reached any lock shared with other servers."),
         "{timed}"
     );
     assert_eq!(delegated(&fleet).len(), 1);
@@ -1813,6 +1829,13 @@ fn antigravity_serializes_in_process_when_state_dir_is_unconfigured() {
     assert!(second_started.exists());
     fleet.assert_steps_remaining("agy", 0);
     assert!(server.finish().0.success());
+    // With a durable state directory the first call took the shared lock file.
+    assert_eq!(
+        server.stderr().contains(in_process_only),
+        !durable_state,
+        "{}",
+        server.stderr()
+    );
 }
 
 #[test]

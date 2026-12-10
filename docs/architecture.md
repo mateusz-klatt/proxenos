@@ -513,10 +513,13 @@ in-process mutex. A queued call waits within its own `timeout_ms` deadline and o
 (`cancel`, request cancellation, or connection close): if the deadline expires or cancellation
 arrives while queued, Proxenos records `observed.queued_ms` and fails with observed `timeout` or
 `cancellation` without starting an `agy` turn. Its diagnostic names the wait for another `agy` run
-on this host, says how long the call waited, and says that the Proxenos servers using the same
-state directory share the lock whichever client each serves, or, with no durable state
-directory, that only calls in this server share it (#211). It does not name the holder
-or the number of waiting calls. If `<state_dir>` is unconfigured (missing, relative, or `..` state environment
+on this host and says how long the call waited (#211). The last sentence names the stage the call
+was queued at, as recorded by the wait itself (#229). From the moment a call resolves a durable
+state directory and starts opening the lock file, it says that the Proxenos servers using the
+same state directory share the lock, whichever client each serves. Any earlier stop (queued
+behind another call in this server, or before the wait began) says only that the call had not
+reached any lock shared with other servers, with or without a durable state directory. The message does not name the
+holder or the number of waiting calls. If `<state_dir>` is unconfigured (missing, relative, or `..` state environment
 variables), Proxenos logs a diagnostic to standard error and serialises Antigravity within the
 running server process only; if `<state_dir>` or `<state_dir>/antigravity.lock` is unsafe or
 obstructed (wrong mode or owner, symlink, reparse point, special file, or directory), Proxenos
