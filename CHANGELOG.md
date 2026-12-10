@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Changed: a background result is kept until an `await` returns it, for at most four hours from completion, and then for 30 minutes after that first read. Over the count or byte limit, results already read are evicted first. A tombstone with `reason: "age"` also carries `age_rule`, `read` or `unread`, and a `wait: false` handoff also returns `read_result_retention_ms`; `result_retention_ms` grows to four hours ([ADR 011](docs/adr/011-background-results-are-kept-until-read.md), [#199](https://github.com/mateusz-klatt/proxenos/issues/199), [#226](https://github.com/mateusz-klatt/proxenos/issues/226)).
+
 ## [v1.2.0](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.2.0) (2026-12-06)
 
 - Added: `usage` reads the weekly plan window of Grok Unified 2.0.13 through `grok usage --json`, as `source: "grok_usage_json"`. Other Unified builds report that their usage is unmeasured ([#104](https://github.com/mateusz-klatt/proxenos/issues/104), [#217](https://github.com/mateusz-klatt/proxenos/pull/217)).

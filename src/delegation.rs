@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
-use crate::background::{BackgroundTask, MAX_CONCURRENT, RETENTION_TTL};
+use crate::background::{BackgroundTask, MAX_CONCURRENT, READ_TTL, UNREAD_TTL};
 use crate::discovery::{Executable, exit_description};
 use crate::envelope::{Envelope, Failure, FailureKind};
 use crate::mcp::{Activity, ToolOutcome};
@@ -900,8 +900,10 @@ fn running_handle(provider: &str, handle: &str, wait_limit: Option<Duration>) ->
         "handle": handle,
         "state": "running",
         "provider": provider,
-        // Collect the result within this time of completion; capacity can shorten it (#176).
-        "result_retention_ms": RETENTION_TTL.as_millis(),
+        // Collect the result within this time of completion, and read it again within the second
+        // time of the first read; capacity can shorten both (ADR 011).
+        "result_retention_ms": UNREAD_TTL.as_millis(),
+        "read_result_retention_ms": READ_TTL.as_millis(),
     });
     if let Some(limit) = wait_limit {
         response["wait_limit_ms"] = json!(limit.as_millis());

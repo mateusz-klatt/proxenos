@@ -43,13 +43,18 @@ fn raw_call(server: &mut Server, id: i64, name: &str, args: Value) -> (Value, bo
     (body, is_error)
 }
 
-const BODY_TTL_MS: u64 = 30 * 60 * 1000;
+/// How long a result stays readable after the first `await` returned it.
+const READ_TTL_MS: u64 = 30 * 60 * 1000;
+/// How long a result nobody has read is kept, from completion.
+const UNREAD_TTL_MS: u64 = 4 * 60 * 60 * 1000;
 const TOMBSTONE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const TEST_EPOCH_MS: u64 = 1_800_000_000_000;
 
 fn retention_server(fleet: &Fleet, small_limits: bool) -> Server {
     let mut command = fleet.command("claude");
-    command.env("PROXENOS_TEST_BACKGROUND_CLOCK", "1");
+    command
+        .env("PROXENOS_TEST_BACKGROUND_CLOCK", "1")
+        .env("PROXENOS_TEST_BACKGROUND_COMPLETED", "1");
     if small_limits {
         command.env("PROXENOS_TEST_BACKGROUND_SMALL_LIMITS", "1");
     }
@@ -390,7 +395,7 @@ fn wait_false_await_before_and_after_completion_and_cancel() {
         "observed"
     );
 
-    advance_retention(&mut server, 23, BODY_TTL_MS, BODY_TTL_MS);
+    advance_retention(&mut server, 23, READ_TTL_MS, READ_TTL_MS);
     let expired = await_background(&mut server, 24, &[&handle_b, &handle_c]);
     assert_eq!(expired["results"][0]["state"], "expired", "{expired}");
     let cancelled = &expired["results"][0]["tombstone"];
@@ -671,12 +676,13 @@ fn retained_background_results_are_bounded_and_evict_the_oldest() {
     server.wait_for_stderr(&format!(
         "proxenos test await: waiting for update {handles_at_boundary:?}"
     ));
-    advance_retention(&mut server, 303, BODY_TTL_MS, BODY_TTL_MS);
+    advance_retention(&mut server, 303, READ_TTL_MS, READ_TTL_MS);
     fs::write(release, []).unwrap();
     let result: Value = serde_json::from_str(text(&server.response(302))).unwrap();
     assert_eq!(result["results"][0]["state"], "finished", "{result}");
     assert_eq!(result["results"][1]["state"], "expired", "{result}");
     assert_eq!(result["results"][1]["tombstone"]["reason"], "age");
+    assert_eq!(result["results"][1]["tombstone"]["age_rule"], "read");
     let original = await_background(&mut server, 304, &[&handles[0]]);
     assert_eq!(original["results"][0]["tombstone"]["reason"], "capacity");
 }
@@ -766,13 +772,13 @@ fn expired_result_keeps_its_thread_id_and_counts_as_done() {
     advance_retention(&mut server, 1, 123, 123);
     let first = start_background(&mut server, 2);
     await_background(&mut server, 3, &[&first]);
-    advance_retention(&mut server, 4, BODY_TTL_MS - 1, 123 + BODY_TTL_MS - 1);
+    advance_retention(&mut server, 4, READ_TTL_MS - 1, 123 + READ_TTL_MS - 1);
     let retained = await_background(&mut server, 5, &[&first]);
     assert_eq!(
         retained["results"][0]["result"]["reported"]["content"],
         "original answer"
     );
-    advance_retention(&mut server, 6, 1, 123 + BODY_TTL_MS);
+    advance_retention(&mut server, 6, 1, 123 + READ_TTL_MS);
 
     let (cancelled, is_error) = raw_call(&mut server, 7, "cancel", json!({"handle": first}));
     assert!(!is_error, "{cancelled}");
@@ -801,7 +807,8 @@ fn expired_result_keeps_its_thread_id_and_counts_as_done() {
                     "failure_reason": null,
                     "finished_at_ms": TEST_EPOCH_MS + 123,
                     "thread_id": "session",
-                    "reason": "age"
+                    "reason": "age",
+                    "age_rule": "read"
                 }
             }]
         })
@@ -853,7 +860,7 @@ fn expired_result_keeps_its_thread_id_and_counts_as_done() {
 #[test]
 fn the_advertised_result_retention_is_the_one_applied() {
     let fleet = Fleet::new(&["agy"]);
-    fleet.script("agy", json!([turn("kept answer")]));
+    fleet.script("agy", json!([turn("kept answer"), turn("unread answer")]));
     let mut server = retention_server(&fleet, false);
     let list = server.request(1, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
@@ -863,8 +870,13 @@ fn the_advertised_result_retention_is_the_one_applied() {
         .and_then(|tool| tool["description"].as_str())
         .unwrap();
     assert!(
-        description.contains("kept for 30 minutes from completion")
-            && description.contains("more than 16 results or 1024 KiB"),
+        description.contains("kept until an await returns it, for at most 4 hours from completion")
+            && description.contains("30 minutes after that first read")
+            && description.contains("more than 16 results or 1024 KiB")
+            && description.contains("reason is age, with age_rule read or unread, or capacity")
+            && description.contains("even if the answer never reaches the caller")
+            && description.contains("the newest result is kept even if it alone is larger")
+            && description.contains("do not survive its restart"),
         "{description}"
     );
 
@@ -875,20 +887,238 @@ fn the_advertised_result_retention_is_the_one_applied() {
         json!({"prompt": "background work", "wait": false}),
     );
     assert!(!is_error, "{body}");
-    assert_eq!(body["result_retention_ms"], BODY_TTL_MS, "{body}");
-    let handle = body["handle"].as_str().unwrap().to_owned();
-    let finished = await_background(&mut server, 3, &[&handle]);
+    assert_eq!(body["result_retention_ms"], UNREAD_TTL_MS, "{body}");
+    assert_eq!(body["read_result_retention_ms"], READ_TTL_MS, "{body}");
+    let read = body["handle"].as_str().unwrap().to_owned();
+    let finished = await_background(&mut server, 3, &[&read]);
     assert_eq!(finished["results"][0]["state"], "finished", "{finished}");
-    // The result survives until the advertised time has passed since completion.
-    advance_retention(&mut server, 4, BODY_TTL_MS - 1, BODY_TTL_MS - 1);
-    let kept = await_background(&mut server, 5, &[&handle]);
+    // The second finishes and is not read.
+    let unread = start_background(&mut server, 4);
+    server.wait_for_stderr(&format!("proxenos test background: completed {unread}"));
+
+    // A read result stays readable until the advertised time has passed since its first read,
+    // and reading it again does not extend that.
+    advance_retention(&mut server, 7, READ_TTL_MS - 1, READ_TTL_MS - 1);
+    let kept = await_background(&mut server, 8, &[&read]);
     assert_eq!(kept["results"][0]["state"], "finished", "{kept}");
-    advance_retention(&mut server, 6, 1, BODY_TTL_MS);
-    let expired = await_background(&mut server, 7, &[&handle]);
+    advance_retention(&mut server, 9, 1, READ_TTL_MS);
+    let expired = await_background(&mut server, 10, &[&read]);
     assert_eq!(expired["results"][0]["state"], "expired", "{expired}");
     assert_eq!(
         expired["results"][0]["tombstone"]["reason"], "age",
         "{expired}"
+    );
+    assert_eq!(expired["results"][0]["tombstone"]["age_rule"], "read");
+
+    // An unread result outlives the read one, up to the advertised time since completion.
+    let (still, _) = raw_call(&mut server, 11, "cancel", json!({"handle": unread}));
+    assert_eq!(still["state"], "finished", "{still}");
+    advance_retention(
+        &mut server,
+        12,
+        UNREAD_TTL_MS - READ_TTL_MS - 1,
+        UNREAD_TTL_MS - 1,
+    );
+    let (still, _) = raw_call(&mut server, 13, "cancel", json!({"handle": unread}));
+    assert_eq!(still["state"], "finished", "{still}");
+    advance_retention(&mut server, 14, 1, UNREAD_TTL_MS);
+    let expired = await_background(&mut server, 15, &[&unread]);
+    assert_eq!(expired["results"][0]["state"], "expired", "{expired}");
+    assert_eq!(
+        expired["results"][0]["tombstone"]["reason"], "age",
+        "{expired}"
+    );
+    assert_eq!(expired["results"][0]["tombstone"]["age_rule"], "unread");
+}
+
+#[test]
+fn a_first_read_late_in_the_unread_window_still_gets_its_read_time() {
+    let fleet = Fleet::new(&["agy"]);
+    fleet.script("agy", json!([turn("late answer")]));
+    let mut server = retention_server(&fleet, false);
+    let handle = start_background(&mut server, 1);
+    server.wait_for_stderr(&format!("proxenos test background: completed {handle}"));
+    advance_retention(&mut server, 3, UNREAD_TTL_MS - 1, UNREAD_TTL_MS - 1);
+    let first = await_background(&mut server, 4, &[&handle]);
+    assert_eq!(
+        first["results"][0]["result"]["reported"]["content"],
+        "late answer"
+    );
+    // Past four hours from completion, but within the read retention of its first read.
+    advance_retention(
+        &mut server,
+        5,
+        READ_TTL_MS - 1,
+        UNREAD_TTL_MS + READ_TTL_MS - 2,
+    );
+    let again = await_background(&mut server, 6, &[&handle]);
+    assert_eq!(again["results"][0]["state"], "finished", "{again}");
+    advance_retention(&mut server, 7, 1, UNREAD_TTL_MS + READ_TTL_MS - 1);
+    let expired = await_background(&mut server, 8, &[&handle]);
+    assert_eq!(
+        expired["results"][0]["tombstone"]["reason"], "age",
+        "{expired}"
+    );
+    assert_eq!(expired["results"][0]["tombstone"]["age_rule"], "read");
+}
+
+#[test]
+fn with_every_result_unread_the_count_limit_evicts_the_oldest() {
+    let fleet = Fleet::new(&["agy"]);
+    let steps: Vec<Value> = (0..17).map(|i| turn(&format!("answer-{i}"))).collect();
+    fleet.script("agy", Value::Array(steps));
+    let mut server = retention_server(&fleet, false);
+    let mut handles = Vec::new();
+    for i in 0..17 {
+        let handle = start_background(&mut server, 100 + i);
+        server.wait_for_stderr(&format!("proxenos test background: completed {handle}"));
+        handles.push(handle);
+    }
+    let checked = await_background(&mut server, 200, &[&handles[0], &handles[1]]);
+    assert_eq!(checked["results"][0]["state"], "expired", "{checked}");
+    assert_eq!(
+        checked["results"][0]["tombstone"]["reason"], "capacity",
+        "{checked}"
+    );
+    assert_eq!(
+        checked["results"][0]["tombstone"].get("age_rule"),
+        Some(&Value::Null),
+        "{checked}"
+    );
+    assert_eq!(
+        checked["results"][1]["result"]["reported"]["content"], "answer-1",
+        "{checked}"
+    );
+}
+
+#[test]
+fn tombstones_age_out_by_completion_even_when_results_left_out_of_order() {
+    let fleet = Fleet::new(&["agy"]);
+    fleet.script("agy", json!([turn("older answer"), turn("newer answer")]));
+    let mut server = retention_server(&fleet, false);
+    // The older result finishes at 0 and is never read; the newer finishes an hour later and is
+    // read at once, so it is evicted first, three and a half hours before the older one.
+    let older = start_background(&mut server, 1);
+    server.wait_for_stderr(&format!("proxenos test background: completed {older}"));
+    const HOUR_MS: u64 = 60 * 60 * 1000;
+    advance_retention(&mut server, 2, HOUR_MS, HOUR_MS);
+    let newer = start_background(&mut server, 3);
+    await_background(&mut server, 4, &[&newer]);
+    advance_retention(&mut server, 5, READ_TTL_MS, HOUR_MS + READ_TTL_MS);
+    // Looking the newer one up now evicts it, while the older one is still kept.
+    let newer_gone = await_background(&mut server, 50, &[&newer]);
+    assert_eq!(
+        newer_gone["results"][0]["tombstone"]["age_rule"], "read",
+        "{newer_gone}"
+    );
+    advance_retention(
+        &mut server,
+        6,
+        UNREAD_TTL_MS - HOUR_MS - READ_TTL_MS,
+        UNREAD_TTL_MS,
+    );
+    let both = await_background(&mut server, 7, &[&older, &newer]);
+    assert_eq!(
+        both["results"][0]["tombstone"]["age_rule"], "unread",
+        "{both}"
+    );
+    assert_eq!(
+        both["results"][1]["tombstone"]["age_rule"], "read",
+        "{both}"
+    );
+
+    // Each tombstone lasts 24 hours from its own completion, whatever order the results left in.
+    advance_retention(
+        &mut server,
+        8,
+        TOMBSTONE_TTL_MS - UNREAD_TTL_MS,
+        TOMBSTONE_TTL_MS,
+    );
+    let aged = await_background(&mut server, 9, &[&older, &newer]);
+    assert_eq!(aged["results"][0]["tombstone"], Value::Null, "{aged}");
+    assert_eq!(
+        aged["results"][1]["tombstone"]["finished_at_ms"],
+        TEST_EPOCH_MS + HOUR_MS,
+        "{aged}"
+    );
+}
+
+#[test]
+fn an_await_still_waiting_does_not_read_and_its_answer_does() {
+    let fleet = Fleet::new(&["agy"]);
+    let release = fleet.root.join("release");
+    let mut held = turn("held answer");
+    held["wait_for"] = json!(release);
+    fleet.script("agy", json!([turn("finished answer"), held]));
+    let mut command = fleet.command("claude");
+    command
+        .env("PROXENOS_TEST_BACKGROUND_CLOCK", "1")
+        .env("PROXENOS_TEST_BACKGROUND_COMPLETED", "1")
+        .env("PROXENOS_TEST_AWAIT_WAITING", "1");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+    let finished = start_background(&mut server, 1);
+    server.wait_for_stderr(&format!("proxenos test background: completed {finished}"));
+    let held = start_background(&mut server, 2);
+
+    // The pending await sees the finished body while it waits, but has not returned it.
+    let handles = [finished.clone(), held.clone()];
+    server.start_call(3, "await", json!({"handles": handles, "condition": "all"}));
+    server.wait_for_stderr(&format!(
+        "proxenos test await: waiting for update {handles:?}"
+    ));
+    advance_retention(&mut server, 4, READ_TTL_MS, READ_TTL_MS);
+    let (state, _) = raw_call(&mut server, 5, "cancel", json!({"handle": finished}));
+    assert_eq!(state["state"], "finished", "{state}");
+
+    // Its answer returns the body, which starts the read retention there.
+    fs::write(release, []).unwrap();
+    let answer = server.response(3);
+    let answered: Value = serde_json::from_str(text(&answer)).unwrap();
+    assert_eq!(
+        answered["results"][0]["result"]["reported"]["content"], "finished answer",
+        "{answered}"
+    );
+    advance_retention(&mut server, 6, READ_TTL_MS - 1, 2 * READ_TTL_MS - 1);
+    let (state, _) = raw_call(&mut server, 7, "cancel", json!({"handle": finished}));
+    assert_eq!(state["state"], "finished", "{state}");
+    advance_retention(&mut server, 8, 1, 2 * READ_TTL_MS);
+    let gone = await_background(&mut server, 9, &[&finished]);
+    assert_eq!(
+        gone["results"][0]["tombstone"]["age_rule"], "read",
+        "{gone}"
+    );
+}
+
+#[test]
+fn under_the_count_limit_results_already_read_are_evicted_before_unread_ones() {
+    let fleet = Fleet::new(&["agy"]);
+    let steps: Vec<Value> = (0..17).map(|i| turn(&format!("answer-{i}"))).collect();
+    fleet.script("agy", Value::Array(steps));
+    let mut server = retention_server(&fleet, false);
+    let mut handles = Vec::new();
+    for i in 0..16 {
+        let handle = start_background(&mut server, 100 + i);
+        server.wait_for_stderr(&format!("proxenos test background: completed {handle}"));
+        handles.push(handle);
+    }
+    // Read only the newest; the fifteen older ones stay unread.
+    let read = await_background(&mut server, 300, &[&handles[15]]);
+    assert_eq!(read["results"][0]["state"], "finished", "{read}");
+
+    // The seventeenth result pushes the count over the limit.
+    let newest = start_background(&mut server, 301);
+    let checked = await_background(&mut server, 302, &[&newest, &handles[15], &handles[0]]);
+    assert_eq!(checked["results"][0]["state"], "finished", "{checked}");
+    assert_eq!(checked["results"][1]["state"], "expired", "{checked}");
+    assert_eq!(
+        checked["results"][1]["tombstone"]["reason"], "capacity",
+        "{checked}"
+    );
+    // The oldest result was never read, so it is still there.
+    assert_eq!(
+        checked["results"][2]["result"]["reported"]["content"], "answer-0",
+        "{checked}"
     );
 }
 
@@ -916,7 +1146,7 @@ fn expired_failure_keeps_the_primary_kind_until_the_tombstone_ages_out() {
             "handle": handle, "state": "expired", "tombstone": {
                 "provider": "antigravity", "terminal_state": "failed", "failure_kind": "quota",
                 "failure_reason": null,
-                "finished_at_ms": TEST_EPOCH_MS, "thread_id": null, "reason": "age"
+                "finished_at_ms": TEST_EPOCH_MS, "thread_id": null, "reason": "age", "age_rule": "read"
             }
         })
     );
@@ -968,7 +1198,7 @@ fn expired_codex_failures_keep_a_reason_code_and_no_provider_text() {
         await_background(&mut server, 2 * index + 2, &[&handle]);
         handles.push(handle);
     }
-    advance_retention(&mut server, 10, BODY_TTL_MS, BODY_TTL_MS);
+    advance_retention(&mut server, 10, READ_TTL_MS, READ_TTL_MS);
     let requested: Vec<&str> = handles.iter().map(String::as_str).collect();
     let expired = await_background(&mut server, 11, &requested);
     let tombstones: Vec<_> = expired["results"]
@@ -1017,7 +1247,7 @@ fn tombstone_count_and_thread_id_bytes_are_bounded_independently() {
             await_background(&mut server, 2 * index + 2, &[&handle]);
             handles.push(handle);
         }
-        advance_retention(&mut server, 10, BODY_TTL_MS, BODY_TTL_MS);
+        advance_retention(&mut server, 10, READ_TTL_MS, READ_TTL_MS);
         let requested: Vec<&str> = handles.iter().map(String::as_str).collect();
         let expired = await_background(&mut server, 11, &requested);
         assert_eq!(
@@ -1216,7 +1446,7 @@ fn a_background_panic_carrying_sign_in_material_is_withheld() {
         !awaited.to_string().contains("login.example.invalid"),
         "{awaited}"
     );
-    advance_retention(&mut server, 3, BODY_TTL_MS, BODY_TTL_MS);
+    advance_retention(&mut server, 3, READ_TTL_MS, READ_TTL_MS);
     let expired = await_background(&mut server, 4, &[&handle]);
     assert_eq!(
         expired["results"][0],
@@ -1224,7 +1454,7 @@ fn a_background_panic_carrying_sign_in_material_is_withheld() {
             "handle": handle, "state": "expired", "tombstone": {
                 "provider": "test", "terminal_state": "failed", "failure_kind": "unknown",
                 "failure_reason": null,
-                "finished_at_ms": TEST_EPOCH_MS, "thread_id": null, "reason": "age"
+                "finished_at_ms": TEST_EPOCH_MS, "thread_id": null, "reason": "age", "age_rule": "read"
             }
         })
     );
@@ -1979,7 +2209,11 @@ fn antigravity_wait_bound_hands_off_a_pending_delegation() {
     assert_eq!(handoff["state"], "running", "{handoff}");
     assert_eq!(handoff["provider"], "kimi", "{handoff}");
     assert_eq!(handoff["wait_limit_ms"], WAIT_LIMIT_MS, "{handoff}");
-    assert_eq!(handoff["result_retention_ms"], BODY_TTL_MS, "{handoff}");
+    assert_eq!(handoff["result_retention_ms"], UNREAD_TTL_MS, "{handoff}");
+    assert_eq!(
+        handoff["read_result_retention_ms"], READ_TTL_MS,
+        "{handoff}"
+    );
     let reason = handoff["reason"].as_str().unwrap();
     assert!(
         reason.contains("3-minute") && reason.contains("await"),
@@ -2032,7 +2266,7 @@ fn antigravity_wait_bound_hands_off_a_pending_delegation() {
         "{reply_handoff}"
     );
     assert_eq!(
-        reply_handoff["result_retention_ms"], BODY_TTL_MS,
+        reply_handoff["result_retention_ms"], UNREAD_TTL_MS,
         "{reply_handoff}"
     );
     let reply_handle = reply_handoff["handle"].as_str().unwrap().to_owned();

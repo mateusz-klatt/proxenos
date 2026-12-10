@@ -67,9 +67,12 @@ Call `await` with `handles` on the same connection. It waits up to 20 seconds. R
 delegation is still `running`, and collect the returned result when it finishes. To stop a running
 delegation, call `cancel` with `handle`. Cancelling a wait only stops the current `await` call.
 
-Collect results promptly. The server retains completed bodies for up to 30 minutes subject to
-capacity. The handoff's `result_retention_ms` gives that 30-minute bound; capacity can still
-shorten it. An `expired` result may include a `tombstone` with the terminal state and thread ID.
+A finished result is kept until an `await` returns it, for at most four hours from completion
+(`result_retention_ms`). After that first read it stays readable for 30 minutes
+(`read_result_retention_ms`), so a second `await` still works. Capacity can shorten both, and
+results already read are evicted first. An `expired` result may include a `tombstone` with the
+terminal state, the thread ID, a `reason` of `age` or `capacity`, and for `age` an `age_rule`
+of `read` or `unread`. Any `await` that returns a result counts as its read, even a cancelled one.
 After reconnecting to a new server process, old handles are `unknown`.
 
 Use `reported.thread_id` with the same provider's `-reply` tool. A handle is for collecting the

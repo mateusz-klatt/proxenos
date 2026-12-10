@@ -19,7 +19,10 @@ pub const AWAIT_LIMIT: Duration = Duration::from_secs(20);
 const MAX_AWAIT_HANDLES: usize = 16;
 const MAX_RETAINED_RESULTS: usize = 16;
 const MAX_RETAINED_BYTES: usize = 1 << 20;
-pub(crate) const RETENTION_TTL: Duration = Duration::from_secs(30 * 60);
+/// How long a finished result nobody has read yet is kept, from completion (ADR 011).
+pub(crate) const UNREAD_TTL: Duration = Duration::from_secs(4 * 60 * 60);
+/// How long a result stays readable after the first `await` returned it (ADR 011).
+pub(crate) const READ_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_TOMBSTONES: usize = 4096;
 const MAX_TOMBSTONE_THREAD_BYTES: usize = 256 << 10;
 const TOMBSTONE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -55,6 +58,8 @@ struct Running {
 
 struct Retained {
     retention: Retention,
+    /// When an `await` first returned this result, on the retention clock.
+    read_at: Option<Duration>,
     provider: &'static str,
     finished_at_ms: u64,
     result: FinalizedEnvelope,
@@ -74,12 +79,39 @@ struct Tombstone {
     failure_reason: Option<FailureReason>,
     finished_at_ms: u64,
     thread_id: Option<Box<str>>,
-    reason: EvictionReason,
+    reason: TombstoneReason,
+    /// For `reason: "age"`, which retention ran out: `read` or `unread` (ADR 011).
+    age_rule: Option<AgeRule>,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AgeRule {
+    /// Read by an `await`, then kept for [`READ_TTL`].
+    Read,
+    /// Never read, and [`UNREAD_TTL`] has passed since completion.
+    Unread,
+}
+
+/// Whether a snapshot's results go back to the caller.
+enum Deliver {
+    /// Only if the await's condition holds, so that it returns now.
+    IfSatisfied,
+    /// The await returns now in any case.
+    Always,
+}
+
+enum EvictionReason {
+    /// A retention time ran out.
+    Age(AgeRule),
+    /// Evicted under the count or byte limit.
+    Capacity,
+}
+
+/// The tombstone's `reason`, with the values of schema version 1.
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
-enum EvictionReason {
+enum TombstoneReason {
     Age,
     Capacity,
 }
@@ -339,11 +371,22 @@ impl Background {
                 finished_at: now,
                 bytes,
             },
+            read_at: None,
             provider,
             finished_at_ms,
             result,
         });
         state.prune(now, &self.limits);
+        #[cfg(feature = "test-tools")]
+        if std::env::var_os("PROXENOS_TEST_BACKGROUND_COMPLETED").is_some() {
+            // Lets a test wait for a completion without an await, which would read the result.
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "proxenos test background: completed {}",
+                self.format_handle(sequence)
+            );
+        }
         // A snapshot that sees this completion must also see its notification as published.
         self.notify();
     }
@@ -384,8 +427,7 @@ impl Background {
         tokio::pin!(deadline);
         let timed_out = loop {
             updates.mark_unchanged();
-            let (results, satisfied) = self.snapshot(&handles, condition);
-            if satisfied {
+            if let (results, true) = self.snapshot(&handles, condition, Deliver::IfSatisfied) {
                 return await_outcome(condition, true, false, wait_limit, results);
             }
             #[cfg(feature = "test-tools")]
@@ -412,7 +454,9 @@ impl Background {
                 _ = updates.changed() => {}
             }
         };
-        let (results, satisfied) = self.snapshot(&handles, condition);
+        // Every answer this returns counts as a read, including one rmcp then drops because the
+        // request was cancelled: Proxenos cannot tell whether an answer reached the caller.
+        let (results, satisfied) = self.snapshot(&handles, condition, Deliver::Always);
         await_outcome(
             condition,
             satisfied,
@@ -462,13 +506,21 @@ impl Background {
         }
     }
 
-    fn snapshot(&self, handles: &[String], condition: Condition) -> (Vec<Value>, bool) {
+    /// Each handle's state, and whether `condition` holds, under one lock. Results that `deliver`
+    /// sends back to the caller start their [`READ_TTL`] if nobody had read them yet.
+    fn snapshot(
+        &self,
+        handles: &[String],
+        condition: Condition,
+        deliver: Deliver,
+    ) -> (Vec<Value>, bool) {
         let mut state = lock(&self.state);
         let now = state.clock.elapsed();
         state.prune(now, &self.limits);
         let mut results = Vec::with_capacity(handles.len());
         let mut any_done = false;
         let mut all_done = true;
+        let mut shown = Vec::new();
         for handle in handles {
             let item = if let Some(sequence) = self.issued_sequence(handle, state.last_issued) {
                 if let Some(running) = state.running_entries.get(&sequence) {
@@ -482,6 +534,7 @@ impl Background {
                 } else {
                     any_done = true;
                     if let Some(retained) = state.retained(sequence) {
+                        shown.push(sequence);
                         json!({
                             "handle": handle,
                             "state": retained.result.state.as_str(),
@@ -506,6 +559,15 @@ impl Background {
             Condition::Any => any_done,
             Condition::All => all_done,
         };
+        if satisfied || matches!(deliver, Deliver::Always) {
+            let shown = state
+                .finished_order
+                .iter_mut()
+                .filter(|retained| shown.contains(&retained.retention.sequence));
+            for retained in shown {
+                retained.read_at.get_or_insert(now);
+            }
+        }
         (results, satisfied)
     }
 
@@ -522,39 +584,32 @@ impl State {
     }
 
     fn prune(&mut self, now: Duration, limits: &Limits) {
-        while let Some(oldest) = self.finished_order.front() {
-            let expired = now.saturating_sub(oldest.retention.finished_at) >= RETENTION_TTL;
-            let too_many = self.finished_order.len() > MAX_RETAINED_RESULTS;
-            let too_large =
-                self.retained_bytes > MAX_RETAINED_BYTES && self.finished_order.len() > 1;
-            let reason = if expired {
-                EvictionReason::Age
-            } else if too_many || too_large {
-                EvictionReason::Capacity
-            } else {
-                break;
+        let mut index = 0;
+        while let Some(retained) = self.finished_order.get(index) {
+            let reason = match retained.read_at {
+                Some(read_at) if now.saturating_sub(read_at) >= READ_TTL => {
+                    EvictionReason::Age(AgeRule::Read)
+                }
+                None if now.saturating_sub(retained.retention.finished_at) >= UNREAD_TTL => {
+                    EvictionReason::Age(AgeRule::Unread)
+                }
+                _ => {
+                    index += 1;
+                    continue;
+                }
             };
-            let evicted = self.finished_order.pop_front().unwrap();
-            self.retained_bytes -= evicted.retention.bytes;
-            let thread_id = evicted.result.value["reported"]["thread_id"].as_str();
-            let thread_bytes = thread_id.map_or(0, str::len);
-            self.tombstone_thread_bytes += thread_bytes;
-            self.tombstones.insert(
-                evicted.retention.sequence,
-                Tombstone {
-                    provider: evicted.provider,
-                    terminal_state: evicted.result.state.as_str(),
-                    failure_kind: evicted.result.failure_kind,
-                    failure_reason: evicted.result.failure_reason,
-                    finished_at_ms: evicted.finished_at_ms,
-                    thread_id: thread_id.map(Box::from),
-                    reason,
-                },
-            );
-            self.tombstone_order.push_back(Retention {
-                bytes: thread_bytes,
-                ..evicted.retention
-            });
+            self.evict(index, reason);
+        }
+        // Read results go first, oldest first; an unread one only once none is left.
+        while self.finished_order.len() > MAX_RETAINED_RESULTS
+            || (self.retained_bytes > MAX_RETAINED_BYTES && self.finished_order.len() > 1)
+        {
+            let index = self
+                .finished_order
+                .iter()
+                .position(|retained| retained.read_at.is_some())
+                .unwrap_or(0);
+            self.evict(index, EvictionReason::Capacity);
         }
         while let Some(oldest) = self.tombstone_order.front() {
             let expired = now.saturating_sub(oldest.finished_at) >= TOMBSTONE_TTL;
@@ -567,6 +622,45 @@ impl State {
             self.tombstone_thread_bytes -= evicted.bytes;
             self.tombstones.remove(&evicted.sequence);
         }
+    }
+
+    fn evict(&mut self, index: usize, reason: EvictionReason) {
+        let evicted = self.finished_order.remove(index).unwrap();
+        self.retained_bytes -= evicted.retention.bytes;
+        let thread_id = evicted.result.value["reported"]["thread_id"].as_str();
+        let thread_bytes = thread_id.map_or(0, str::len);
+        self.tombstone_thread_bytes += thread_bytes;
+        self.tombstones.insert(
+            evicted.retention.sequence,
+            Tombstone {
+                provider: evicted.provider,
+                terminal_state: evicted.result.state.as_str(),
+                failure_kind: evicted.result.failure_kind,
+                failure_reason: evicted.result.failure_reason,
+                finished_at_ms: evicted.finished_at_ms,
+                thread_id: thread_id.map(Box::from),
+                reason: match reason {
+                    EvictionReason::Age(_) => TombstoneReason::Age,
+                    EvictionReason::Capacity => TombstoneReason::Capacity,
+                },
+                age_rule: match reason {
+                    EvictionReason::Age(rule) => Some(rule),
+                    EvictionReason::Capacity => None,
+                },
+            },
+        );
+        // Results no longer leave in completion order, so keep tombstones in it: their age limit
+        // is measured from completion and checked at the front.
+        let at = self
+            .tombstone_order
+            .partition_point(|tombstone| tombstone.finished_at <= evicted.retention.finished_at);
+        self.tombstone_order.insert(
+            at,
+            Retention {
+                bytes: thread_bytes,
+                ..evicted.retention
+            },
+        );
     }
 }
 
@@ -606,8 +700,9 @@ pub fn tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "await".into(),
             description: format!(
-                "Wait up to 20 seconds for background delegations to finish and report each handle's state and result. A finished result is kept for {} minutes from completion, or less once this server holds more than {MAX_RETAINED_RESULTS} results or {} KiB of them, oldest first. After that the handle is expired and reports a tombstone, which can include the provider thread ID for its reply tool, while that metadata is retained. Reading a result does not consume it. Unfinished delegations keep running when the wait expires. Results contain untrusted provider output.",
-                RETENTION_TTL.as_secs() / 60,
+                "Wait up to 20 seconds for background delegations to finish and report each handle's state and result. A finished result is kept until an await returns it, for at most {} hours from completion, and then for {} minutes after that first read; a later await still returns it. Any await that returns a result counts as its read, even if the answer never reaches the caller. Once this server holds more than {MAX_RETAINED_RESULTS} results or {} KiB of them, results already read go first, oldest first, then unread ones; the newest result is kept even if it alone is larger. An evicted handle is expired and reports a tombstone whose reason is age, with age_rule read or unread, or capacity, and which can include the provider thread ID for its reply tool, while that metadata is retained. Results live in this server process only and do not survive its restart. Unfinished delegations keep running when the wait expires. Results contain untrusted provider output.",
+                UNREAD_TTL.as_secs() / 3600,
+                READ_TTL.as_secs() / 60,
                 MAX_RETAINED_BYTES >> 10,
             ),
             input_schema: await_schema.as_object().unwrap().clone(),
