@@ -563,6 +563,28 @@ fn input_that_cannot_be_read_makes_serving_fail() {
 }
 
 #[test]
+fn a_notification_before_initialize_is_dropped_and_the_session_still_opens() {
+    let mut server = Server::mcp();
+    server.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 7 }
+    }));
+    let answer = server.initialize("2025-11-25");
+    assert_eq!(answer["result"]["protocolVersion"], "2025-11-25");
+    let listed = server.request(1, "tools/list", json!({}));
+    assert!(
+        listed["result"]["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty()),
+        "{listed}"
+    );
+    let (status, _) = server.finish();
+    assert!(status.success());
+}
+
+#[test]
 fn input_that_ends_before_any_request_is_a_clean_exit() {
     let mut server = Server::mcp();
     let (status, _) = server.finish();
@@ -571,9 +593,10 @@ fn input_that_ends_before_any_request_is_a_clean_exit() {
 
 #[test]
 fn a_connection_that_cannot_be_served_is_a_failure() {
-    // A notification as the very first frame leaves no lifecycle to select.
+    // A response to nothing that was asked, as the very first frame, leaves no lifecycle to select.
+    // A notification would not do: it is dropped while the server waits for initialize.
     let mut server = Server::mcp();
-    server.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    server.send(&json!({ "jsonrpc": "2.0", "id": 1, "result": {} }));
     let (status, _) = server.finish();
     assert_eq!(status.code(), Some(1));
     let stderr = server.stderr();
@@ -589,9 +612,10 @@ fn a_failed_handshake_is_reported_while_output_is_blocked() {
     let stdin = server.take_input();
     // On its own thread, so that the wait below is bounded even if the server stops reading.
     let writing = std::thread::spawn(move || {
-        // Answers to pings before initialize, more than a pipe holds and none of them read.
+        // Answers to pings before initialize, more than a pipe holds and none of them read, then a
+        // response to nothing that was asked.
         let pings = (0..20_000).map(|id| json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }));
-        let wrong = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        let wrong = json!({ "jsonrpc": "2.0", "id": "unasked", "result": {} });
         let mut input = std::io::BufWriter::new(stdin);
         for frame in pings.chain([wrong]) {
             if writeln!(input, "{frame}").is_err() {
