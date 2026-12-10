@@ -1,8 +1,13 @@
 # Changelog
 
-## Unreleased
+## [v1.3.0](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.3.0) (2026-12-10)
 
 - Changed: a background result is kept until an `await` returns it, for at most four hours from completion, and then for 30 minutes after that first read. Over the count or byte limit, results already read are evicted first. A tombstone with `reason: "age"` also carries `age_rule`, `read` or `unread`, and a `wait: false` handoff also returns `read_result_retention_ms`; `result_retention_ms` grows to four hours ([ADR 011](docs/adr/011-background-results-are-kept-until-read.md), [#199](https://github.com/mateusz-klatt/proxenos/issues/199), [#226](https://github.com/mateusz-klatt/proxenos/issues/226)).
+- Added: an Antigravity call that times out or is cancelled while queued for the host lock names the holder this server last observed (process ID, client and since when) and how many other calls in this server were still waiting, also as `observed.queue_holder` and `observed.queue_waiting_here`. The holder record is advice: it can be stale, its process ID may be reused, its age uses the wall clock, and the count covers this server only. A record that cannot be read never changes the outcome ([#211](https://github.com/mateusz-klatt/proxenos/issues/211), [#246](https://github.com/mateusz-klatt/proxenos/pull/246)).
+- Fixed: the closing sentence of a queued Antigravity failure follows the lock the call actually reached, so a call still queued behind another call in the same server is no longer told that it shared a lock with other servers ([#229](https://github.com/mateusz-klatt/proxenos/issues/229), [#239](https://github.com/mateusz-klatt/proxenos/pull/239)).
+- Changed: the MCP SDK (`rmcp`) is updated to 3.12.1. A notification that arrives before `initialize` is now dropped while the server keeps waiting, where it used to end the connection as a failure. A request line over 16 MiB is skipped and serving continues; it is refused by ID when its ID and method fall within the first 8 KiB (D4, [#236](https://github.com/mateusz-klatt/proxenos/pull/236), [#242](https://github.com/mateusz-klatt/proxenos/pull/242)).
+- Changed: `windows-sys` is updated to 0.101 and `sha2` to 0.11.3 ([#237](https://github.com/mateusz-klatt/proxenos/pull/237), [#235](https://github.com/mateusz-klatt/proxenos/pull/235)).
+- Tests: the cold Git watchdog test and the test harness's frame loops keep to their deadlines under load ([#238](https://github.com/mateusz-klatt/proxenos/pull/238), [#244](https://github.com/mateusz-klatt/proxenos/pull/244)).
 
 ## [v1.2.0](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.2.0) (2026-12-06)
 
