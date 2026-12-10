@@ -51,8 +51,11 @@ can take many minutes. Without a durable state directory, only the calls in one 
 `agy` runs that Proxenos did not start do not take the lock. A queued call spends its own `timeout_ms` waiting. If that runs out, it fails with
 `timeout` and a message that says how long it waited, without starting `agy`. `observed.queued_ms`
 reports the wait of each Antigravity call that reached the queue. Allow for the queue in
-`timeout_ms`, or choose another provider when the wait matters. The message does not say which
-call holds the lock.
+`timeout_ms`, or choose another provider when the wait matters. The message also says what this
+server last observed: the process holding the lock, its client and how long ago it took it
+(`observed.queue_holder`, or "No holder was recorded"), and, if any, how many other calls in this
+server were still waiting (`observed.queue_waiting_here`). The observation is advice: it can be
+stale or name a process that has since exited, and calls waiting in other servers are not counted.
 
 `memory_limit_bytes` is optional, and no limit applies without it.
 - On Linux and macOS, Proxenos samples the process group every 50 ms and stops it after a sample

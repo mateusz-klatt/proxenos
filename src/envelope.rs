@@ -296,6 +296,13 @@ impl Envelope {
         self.observed["queued_ms"] = json!(duration.as_millis());
     }
 
+    /// Records what a queued call last saw of the host lock's holder and of the calls waiting
+    /// with it in this server (#211). The holder record is advice, not a verified fact.
+    pub fn queue_seen(&mut self, holder: Option<&crate::tools::HolderRecord>, others: usize) {
+        self.observed["queue_holder"] = json!(holder);
+        self.observed["queue_waiting_here"] = json!(others);
+    }
+
     pub fn session_save_failure(&mut self, mut failure: Failure) -> String {
         if redact::redact_session_save_failure(&mut failure) {
             self.redacted = true;

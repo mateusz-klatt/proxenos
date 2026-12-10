@@ -30,7 +30,7 @@ mod session;
 mod unix;
 #[cfg(unix)]
 pub use unix::{
-    Child, current_uid, empty_accounting, exit_signal, open_private_lock_in_dir,
+    Child, current_uid, empty_accounting, exit_signal, link_count, open_private_lock_in_dir,
     open_readonly_regular_in_dir, same_open_file, spawn,
 };
 
@@ -38,6 +38,6 @@ pub use unix::{
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    Child, empty_accounting, exit_signal, open_private_lock_in_dir, open_readonly_regular_in_dir,
-    same_open_file, spawn,
+    Child, empty_accounting, exit_signal, link_count, open_private_lock_in_dir,
+    open_readonly_regular_in_dir, same_open_file, spawn,
 };

@@ -68,6 +68,11 @@ pub fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Counts the directory entries that name the open file.
+pub fn link_count(file: &fs::File) -> io::Result<u64> {
+    Ok(file.metadata()?.nlink())
+}
+
 /// Opens `dir` without following a leaf symlink, verifies via `fstat` that it is a private
 /// directory owned by the current effective UID with mode `0700`, then opens `filename`
 /// relative to that directory handle via `openat` without following symlinks and verifies via

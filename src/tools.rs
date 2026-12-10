@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
@@ -140,21 +141,96 @@ impl SessionLocks {
     }
 }
 
-type HostLock = tokio::sync::Mutex<()>;
+/// What a provider host lock holder records for calls queued behind it (#211). The record is
+/// advice: nothing verifies that the process is still alive or still holds the lock.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HolderRecord {
+    pub pid: u32,
+    pub client: String,
+    pub since_unix_ms: u64,
+}
+
+/// One provider's host-lock queue inside the running server process: the in-process mutex, the
+/// number of calls in this server waiting for or entering the lock, and the latest holder record
+/// this server has seen.
+#[derive(Default)]
+pub struct HostQueue {
+    pub mutex: Arc<tokio::sync::Mutex<()>>,
+    waiting: AtomicUsize,
+    last_holder: Mutex<Option<HolderRecord>>,
+}
+
+impl HostQueue {
+    /// Counts the caller as waiting until the seat is retired or the returned guard drops.
+    pub fn enter(self: &Arc<Self>) -> QueueSeat {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        QueueSeat(Arc::new(SeatShare {
+            queue: Arc::clone(self),
+            retired: AtomicBool::new(false),
+        }))
+    }
+
+    /// Calls in this server still waiting for the lock.
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    pub fn last_holder(&self) -> Option<HolderRecord> {
+        self.last_holder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub fn set_last_holder(&self, record: Option<HolderRecord>) {
+        *self
+            .last_holder
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = record;
+    }
+}
+
+/// A call's place in a [`HostQueue`]; dropping it leaves the queue.
+pub struct QueueSeat(Arc<SeatShare>);
+
+impl QueueSeat {
+    /// A handle a blocking probe can use to leave the queue the moment it takes the lock, while
+    /// the call keeps the seat itself so a cancelled call leaves the queue even mid-probe.
+    pub fn share(&self) -> Arc<SeatShare> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl Drop for QueueSeat {
+    fn drop(&mut self) {
+        self.0.retire();
+    }
+}
+
+/// The shared state of one seat; whichever side retires it first leaves the queue, once.
+pub struct SeatShare {
+    queue: Arc<HostQueue>,
+    retired: AtomicBool,
+}
+
+impl SeatShare {
+    pub fn retire(&self) {
+        if !self.retired.swap(true, Ordering::SeqCst) {
+            self.queue.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
 
 /// Serialises host-locked provider attempts inside the running server process.
 #[derive(Default)]
 pub struct HostLocks {
-    locks: Mutex<HashMap<&'static str, Arc<HostLock>>>,
+    locks: Mutex<HashMap<&'static str, Arc<HostQueue>>>,
 }
 
 impl HostLocks {
-    pub fn for_provider(&self, key: &'static str) -> Arc<HostLock> {
+    pub fn for_provider(&self, key: &'static str) -> Arc<HostQueue> {
         let mut map = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(
-            map.entry(key)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
+        Arc::clone(map.entry(key).or_default())
     }
 }
 
