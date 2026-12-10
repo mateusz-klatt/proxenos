@@ -432,15 +432,21 @@ fn stalled_git_lookup_can_be_cancelled_or_timed_out_and_is_reused_after_release(
 #[test]
 fn stalled_git_lookup_holds_shutdown_until_watchdog_after_call_times_out() {
     let mut gated = GatedServer::new(&["agy"]);
+    // This server is cold, so the call's deadline also covers the `agy --version` probe. A
+    // loaded Windows host has spent more than 500 ms on that spawn alone, so the call gets room
+    // for the probe, and the timeout is proved to come from the stalled Git lookup.
     let timed = call(
         &mut gated.server,
         "antigravity",
-        json!({"prompt": "timeout", "timeout_ms": 500}),
+        json!({"prompt": "timeout", "timeout_ms": 3_000}),
     );
+    gated.server.wait_for_stderr(GATE_WAIT);
+    gated
+        .server
+        .wait_for_stderr("proxenos test git lookup: call deadline elapsed_ms=");
     assert_observed_failure(&timed, "timeout", "deadline");
     assert_no_dispatch_or_git(&timed);
     assert_only_version_probe(&gated.fleet);
-    gated.server.wait_for_stderr(GATE_WAIT);
 
     let closed = Instant::now();
     gated.server.close_input();
