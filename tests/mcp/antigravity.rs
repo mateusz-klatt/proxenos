@@ -1773,9 +1773,7 @@ fn serializes_in_process_and_names_the_stage_of_a_queued_timeout(durable_state: 
         .to_owned();
     wait_until_path(&lock_a_ready, "first agy stub did not start");
     let in_process_only = "antigravity host lock unavailable because no durable state directory is configured; serializing within this process only.";
-    if durable_state {
-        assert!(!server.stderr().contains(in_process_only));
-    } else {
+    if !durable_state {
         server.wait_for_stderr(in_process_only);
     }
 
@@ -1809,7 +1807,7 @@ fn serializes_in_process_and_names_the_stage_of_a_queued_timeout(durable_state: 
             .as_str()
             .unwrap()
             .ends_with(
-                "It was still waiting for another call in this server, before any lock shared with other servers."
+                "It was still waiting for another call in this server and had not reached any lock shared with other servers."
             ),
         "{timed}"
     );
@@ -1831,6 +1829,13 @@ fn serializes_in_process_and_names_the_stage_of_a_queued_timeout(durable_state: 
     assert!(second_started.exists());
     fleet.assert_steps_remaining("agy", 0);
     assert!(server.finish().0.success());
+    // With a durable state directory the first call took the shared lock file.
+    assert_eq!(
+        server.stderr().contains(in_process_only),
+        !durable_state,
+        "{}",
+        server.stderr()
+    );
 }
 
 #[test]

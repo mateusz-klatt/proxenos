@@ -509,10 +509,11 @@ arrives while queued, Proxenos records `observed.queued_ms` and fails with obser
 `cancellation` without starting an `agy` turn. Its diagnostic names the wait for another `agy` run
 on this host and says how long the call waited (#211). The last sentence names the stage the call
 was queued at, as recorded by the wait itself (#229). A call still queued behind another call in
-this server says so, and makes no claim about a lock shared with other servers. This holds with
-or without a durable state directory. A call that reached the lock file says that the Proxenos
-servers using the same state directory share the lock, whichever client each serves. It does not name the holder
-or the number of waiting calls. If `<state_dir>` is unconfigured (missing, relative, or `..` state environment
+this server says so, and says that it had not reached any lock shared with other servers. This
+holds with or without a durable state directory. From the moment a call resolves a durable state
+directory and starts opening the lock file, it says instead that the Proxenos servers using the
+same state directory share the lock, whichever client each serves. The message does not name the
+holder or the number of waiting calls. If `<state_dir>` is unconfigured (missing, relative, or `..` state environment
 variables), Proxenos logs a diagnostic to standard error and serialises Antigravity within the
 running server process only; if `<state_dir>` or `<state_dir>/antigravity.lock` is unsafe or
 obstructed (wrong mode or owner, symlink, reparse point, special file, or directory), Proxenos

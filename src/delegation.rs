@@ -656,8 +656,9 @@ impl Registry {
         let queue_started = Instant::now();
         let mutex = self.host_locks.for_provider(lock_key);
         let what = format!("Waiting for another {} run on this host", p.cli);
-        // Set by the wait itself, so a call that gives up says which lock it was queued on.
-        let at_file = AtomicBool::new(false);
+        // Set by the wait itself once it turns to the lock shared through the state directory,
+        // so a call that gives up says which lock it was queued on.
+        let at_file = Arc::new(AtomicBool::new(false));
         let outcome = await_bounded(
             async {
                 let mut contended = false;
@@ -671,7 +672,7 @@ impl Registry {
                     }
                 };
                 let (in_process, file) =
-                    match lock_host_file(lock_key, in_process, &mut contended, &at_file).await {
+                    match lock_host_file(lock_key, in_process, &mut contended, Arc::clone(&at_file)).await {
                         Ok(acquired) => acquired,
                         Err(error) => {
                             self.diagnostics
@@ -713,7 +714,7 @@ impl Registry {
                 let shared = if at_file.load(Ordering::Relaxed) {
                     "The Proxenos servers on this host that use the same state directory share this lock, whichever client each one serves."
                 } else {
-                    "It was still waiting for another call in this server, before any lock shared with other servers."
+                    "It was still waiting for another call in this server and had not reached any lock shared with other servers."
                 };
                 failure.message.push_str(&format!(
                     " It had waited {:.1} s. {shared}",
@@ -729,12 +730,14 @@ async fn lock_host_file(
     lock_key: &'static str,
     in_process: tokio::sync::OwnedMutexGuard<()>,
     contended: &mut bool,
-    at_file: &AtomicBool,
+    at_file: Arc<AtomicBool>,
 ) -> io::Result<(tokio::sync::OwnedMutexGuard<()>, Option<std::fs::File>)> {
     // Keep the in-process mutex inside each blocking filesystem call so even a stalled mount
     // cannot spawn more than one blocking worker per host-locked provider.
     let (mut in_process, opened) = tokio::task::spawn_blocking(move || {
-        let opened = crate::state::open_provider_host_lock(lock_key);
+        let opened = crate::state::open_provider_host_lock(lock_key, || {
+            at_file.store(true, Ordering::Relaxed);
+        });
         (in_process, opened)
     })
     .await
@@ -742,7 +745,6 @@ async fn lock_host_file(
     let Some(mut file) = opened? else {
         return Ok((in_process, None));
     };
-    at_file.store(true, Ordering::Relaxed);
     let mut marked = false;
     loop {
         let (guard, handle, locked) = tokio::task::spawn_blocking(move || {
