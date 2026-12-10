@@ -41,13 +41,10 @@ struct StderrBuffer {
     eof: bool,
 }
 
-/// Frames a loop still takes after its deadline. `recv_timeout` hands out frames that are already
-/// queued even with no time left, so a finite backlog is still read, but a server that never stops
-/// writing cannot keep a loop going past its deadline.
-const LATE_FRAMES: usize = 4096;
-
 enum FrameReadError {
     Deadline,
+    /// A frame was queued only after the deadline, so output was still arriving then.
+    Late,
     Closed,
     Read(io::Error),
 }
@@ -56,6 +53,7 @@ impl fmt::Display for FrameReadError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Deadline => out.write_str("stdout deadline expired"),
+            Self::Late => out.write_str("stdout was still producing frames at the deadline"),
             Self::Closed => out.write_str("stdout closed"),
             Self::Read(error) => write!(
                 out,
@@ -70,7 +68,8 @@ impl fmt::Display for FrameReadError {
 pub struct Server {
     child: Child,
     stdin: Option<ChildStdin>,
-    lines: Receiver<io::Result<String>>,
+    /// Each stdout line with the time the reader thread queued it.
+    lines: Receiver<(Instant, io::Result<String>)>,
     stderr: Arc<(Mutex<StderrBuffer>, Condvar)>,
 }
 
@@ -118,7 +117,7 @@ impl Server {
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let failed = line.is_err();
-                if sender.send(line).is_err() || failed {
+                if sender.send((Instant::now(), line)).is_err() || failed {
                     break;
                 }
             }
@@ -132,7 +131,7 @@ impl Server {
         (server, stdout)
     }
 
-    fn spawn(mut command: Command) -> (Self, ChildStdout, Sender<io::Result<String>>) {
+    fn spawn(mut command: Command) -> (Self, ChildStdout, Sender<(Instant, io::Result<String>)>) {
         let spawning = spawning();
         let mut child = command
             .stdin(Stdio::piped())
@@ -239,20 +238,9 @@ impl Server {
     pub fn frames_until_end(&mut self) -> Vec<Value> {
         let deadline = Instant::now() + EXIT_WAIT;
         let mut frames = Vec::new();
-        let mut late = 0_usize;
         loop {
-            match self.read_frame(deadline) {
-                Ok(frame) => {
-                    if Instant::now() >= deadline {
-                        late += 1;
-                        assert!(
-                            late <= LATE_FRAMES,
-                            "stdout kept producing frames past the deadline ({} read)",
-                            frames.len()
-                        );
-                    }
-                    frames.push(frame);
-                }
+            match self.read_frame_queued_by(deadline) {
+                Ok(frame) => frames.push(frame),
                 Err(FrameReadError::Closed) => return frames,
                 Err(error) => panic!("{error} while reading frames through stdout closure"),
             }
@@ -282,19 +270,9 @@ impl Server {
     pub fn response_within(&mut self, id: i64, limit: Duration) -> Result<Value, String> {
         let started = Instant::now();
         let deadline = started + limit;
-        let mut late = 0_usize;
         loop {
-            match self.read_frame(deadline) {
+            match self.read_frame_queued_by(deadline) {
                 Ok(frame) if frame.get("id") == Some(&json!(id)) => return Ok(frame),
-                Ok(_) if Instant::now() >= deadline => {
-                    late += 1;
-                    if late > LATE_FRAMES {
-                        return Err(format!(
-                            "MCP response {id} unavailable after {:?}: other frames kept arriving past the deadline",
-                            started.elapsed()
-                        ));
-                    }
-                }
                 Ok(_) => {}
                 Err(error) => {
                     let elapsed = started.elapsed();
@@ -319,10 +297,27 @@ impl Server {
     }
 
     fn read_frame(&self, deadline: Instant) -> Result<Value, FrameReadError> {
+        self.read_timed_frame(deadline).map(|(_, frame)| frame)
+    }
+
+    /// Like [`Self::read_frame`], but a frame queued after `deadline` is an error. A loop that
+    /// reads on until something happens stops at the deadline even while frames keep arriving,
+    /// and a backlog queued in time is still read however long reading it takes.
+    fn read_frame_queued_by(&self, deadline: Instant) -> Result<Value, FrameReadError> {
+        match self.read_timed_frame(deadline)? {
+            (queued, _) if queued >= deadline => Err(FrameReadError::Late),
+            (_, frame) => Ok(frame),
+        }
+    }
+
+    fn read_timed_frame(&self, deadline: Instant) -> Result<(Instant, Value), FrameReadError> {
         let left = deadline.saturating_duration_since(Instant::now());
         match self.lines.recv_timeout(left) {
-            Ok(Ok(line)) => Ok(serde_json::from_str(&line).expect("every output line is JSON")),
-            Ok(Err(error)) => Err(FrameReadError::Read(error)),
+            Ok((queued, Ok(line))) => Ok((
+                queued,
+                serde_json::from_str(&line).expect("every output line is JSON"),
+            )),
+            Ok((_, Err(error))) => Err(FrameReadError::Read(error)),
             Err(RecvTimeoutError::Timeout) => Err(FrameReadError::Deadline),
             Err(RecvTimeoutError::Disconnected) => Err(FrameReadError::Closed),
         }
