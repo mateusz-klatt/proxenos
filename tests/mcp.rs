@@ -646,6 +646,30 @@ fn an_oversized_request_is_refused_by_id_and_the_next_one_is_served() {
 }
 
 #[test]
+fn an_unidentified_oversized_line_is_skipped_and_the_next_request_is_served() {
+    let (mut server, _) = Server::initialized("2025-11-25");
+    // Keep the ID and method beyond rmcp's first 8 KiB by writing the padded params first.
+    let padding = "x".repeat(16 * 1024 * 1024 + 1);
+    let oversized = [
+        r#"{"jsonrpc":"2.0","params":{"name":"test_echo","arguments":{"padding":""#,
+        &padding,
+        r#""}},"id":5,"method":"tools/call"}"#,
+    ]
+    .concat();
+    server.send_raw(&oversized);
+    server.start_call(6, "test_echo", json!({ "x": true }));
+    let called = server.exact_next_frame();
+    assert_eq!(called["id"], 6, "{called}");
+    assert_ne!(called["result"]["isError"], true, "{called}");
+    assert_eq!(text(&called), r#"{"x":true}"#);
+    // Nothing answers the skipped line later either.
+    server.close_input();
+    assert_eq!(server.frames_until_end(), Vec::<serde_json::Value>::new());
+    let (status, _) = server.finish();
+    assert!(status.success());
+}
+
+#[test]
 fn input_that_ends_before_any_request_is_a_clean_exit() {
     let mut server = Server::mcp();
     let (status, _) = server.finish();
