@@ -442,6 +442,14 @@ fn stalled_git_lookup_holds_shutdown_until_watchdog_after_call_times_out() {
         "antigravity",
         json!({"prompt": "timeout", "timeout_ms": 2_000}),
     );
+    // A probe that still used up the call's deadline fails here, with the call's own envelope.
+    assert!(
+        !timed["observed"]["failure"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Version check"),
+        "{timed}"
+    );
     gated.server.wait_for_stderr(GATE_WAIT);
     gated
         .server
