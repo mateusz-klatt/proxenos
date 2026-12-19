@@ -1155,14 +1155,21 @@ fn a_lone_result_over_the_byte_limit_is_kept() {
         "expected lone result > {BYTE_LIMIT} bytes, got {lone_bytes}"
     );
 
-    // 2. A small follow-up evicts the oversized read result under capacity.
+    // 2. A small follow-up evicts the oversized read result under capacity while remaining
+    // retained itself (checked via cancel so it stays unread).
     let older = start_background(&mut server, 4);
     server.wait_for_stderr(&format!("proxenos test background: completed {older}"));
+    let (lone_after_older, is_error) = raw_call(&mut server, 5, "cancel", json!({"handle": &lone}));
+    assert!(!is_error, "{lone_after_older}");
+    assert_eq!(lone_after_older["state"], "expired", "{lone_after_older}");
+    let (older_retained, is_error) = raw_call(&mut server, 6, "cancel", json!({"handle": &older}));
+    assert!(!is_error, "{older_retained}");
+    assert_eq!(older_retained["state"], "finished", "{older_retained}");
 
     // 3. A newer oversized result evicts the unread older one and is still kept alone.
-    let newest = start_background(&mut server, 5);
+    let newest = start_background(&mut server, 7);
     server.wait_for_stderr(&format!("proxenos test background: completed {newest}"));
-    let checked = await_background(&mut server, 6, &[&lone, &older, &newest]);
+    let checked = await_background(&mut server, 8, &[&lone, &older, &newest]);
     for index in [0, 1] {
         assert_eq!(checked["results"][index]["state"], "expired");
         assert_eq!(
@@ -1401,21 +1408,37 @@ fn a_cancelled_await_all_counts_as_a_read_of_a_finished_sibling() {
         "proxenos test await: snapshot complete {handles:?}"
     ));
 
-    server.start_call(5, "test_echo", json!({"still_alive": true}));
-    let echo = server.exact_next_frame();
-    assert_eq!(echo["id"], 5, "{echo}");
-    assert_eq!(text(&echo), r#"{"still_alive":true}"#);
+    let mut exact_call = |id: i64, name: &str, args: Value| -> Value {
+        server.start_call(id, name, args);
+        let frame = server.exact_next_frame();
+        assert_eq!(frame["id"], id, "{frame}");
+        assert_ne!(frame["result"]["isError"], true, "{frame}");
+        serde_json::from_str(text(&frame)).unwrap()
+    };
+
+    let echo = exact_call(5, "test_echo", json!({"still_alive": true}));
+    assert_eq!(echo, json!({"still_alive": true}));
     assert!(
         !is_free(&held),
         "cancelling await must not cancel a running delegation"
     );
 
-    advance_retention(&mut server, 6, READ_TTL_MS - 1, HOUR_MS + READ_TTL_MS - 1);
-    let (still, is_error) = raw_call(&mut server, 7, "cancel", json!({"handle": &finished}));
-    assert!(!is_error, "{still}");
+    let elapsed_before = exact_call(
+        6,
+        "test_background_advance_time",
+        json!({"ms": READ_TTL_MS - 1}),
+    );
+    assert_eq!(
+        elapsed_before,
+        json!({"elapsed_ms": HOUR_MS + READ_TTL_MS - 1})
+    );
+    let still = exact_call(7, "cancel", json!({"handle": &finished}));
     assert_eq!(still["state"], "finished", "{still}");
-    advance_retention(&mut server, 8, 1, HOUR_MS + READ_TTL_MS);
-    let expired = await_background(&mut server, 9, &[&finished]);
+    let elapsed_at = exact_call(8, "test_background_advance_time", json!({"ms": 1}));
+    assert_eq!(elapsed_at, json!({"elapsed_ms": HOUR_MS + READ_TTL_MS}));
+    let expired = exact_call(9, "await", json!({"handles": [&finished]}));
+    assert_eq!(expired["satisfied"], true, "{expired}");
+    assert_eq!(expired["timed_out"], false, "{expired}");
     assert_eq!(expired["results"][0]["state"], "expired", "{expired}");
     assert_eq!(
         expired["results"][0]["tombstone"]["reason"], "age",
@@ -1431,7 +1454,9 @@ fn a_cancelled_await_all_counts_as_a_read_of_a_finished_sibling() {
     );
 
     fs::write(&release_running, []).unwrap();
-    let done = await_background(&mut server, 10, &[&running]);
+    let done = exact_call(10, "await", json!({"handles": [&running]}));
+    assert_eq!(done["satisfied"], true, "{done}");
+    assert_eq!(done["timed_out"], false, "{done}");
     assert_eq!(done["results"][0]["state"], "finished", "{done}");
     assert_eq!(
         done["results"][0]["result"]["reported"]["content"], "still running",
@@ -1439,6 +1464,8 @@ fn a_cancelled_await_all_counts_as_a_read_of_a_finished_sibling() {
     );
     wait_until("running stub released lock", || is_free(&held));
     fleet.assert_steps_remaining("kimi", 0);
+    server.close_input();
+    assert_eq!(server.frames_until_end(), Vec::<Value>::new());
     assert!(server.finish().0.success());
 }
 
