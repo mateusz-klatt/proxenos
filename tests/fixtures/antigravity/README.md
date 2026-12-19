@@ -96,3 +96,20 @@ fractions at greater precision. The Claude/GPT five-hour reset was the Unix epoc
 Proxenos treats as unknown. A known reset in the past makes the report stale. The CLI
 does not identify when the quotas were observed or whether it served a cache, so even
 windows with future resets are of unknown freshness and are unsuitable for routing.
+
+## Subscription usage on Linux (agy 1.6.1)
+
+Unedited capture from Antigravity CLI 1.6.1 on Linux `x86_64` (WSL2), run on
+`2026-12-19` UTC in an empty temporary directory with stdin closed. Inspection found no
+email, login, account or tracking ID, token, or organization name.
+
+| Argv | Exit | Captured stream | Bytes | Other stream | SHA-256 |
+|---|---:|---|---:|---|---|
+| `agy --output-format json --print /usage` | 0 | `captured-usage-linux-2026-12-19.stdout.json` | 2021 | Empty | `fd4fc67335fe5dd35ff9868c381a2879715b7845505bf56f10a9ff99d79a7c1c` |
+
+The command returned `command.name: "usage"`, an empty conversation ID, `num_turns: 0`,
+and zero input, output, thinking, cache-read, and total tokens. In this capture `3p-weekly`
+is partially used (`remaining_fraction: 0.5`) and carries a `reset_time`, whereas the unused
+`3p-5h` bucket (`remaining_fraction: 1`) omits the `reset_time` key altogether instead of
+reporting the Unix epoch. Proxenos maps an omitted `reset_time` to
+`resets_at_unix_seconds: null`.
