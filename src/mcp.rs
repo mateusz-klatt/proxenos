@@ -392,9 +392,15 @@ impl<S: Service> ServerHandler for Handler<S> {
 
     async fn list_tools(
         &self,
-        _request: Option<PaginatedRequestParams>,
+        request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        if request.is_some_and(|params| params.cursor.is_some()) {
+            return Err(ErrorData::invalid_params(
+                "tools/list is not paginated; this server issued no cursor",
+                None,
+            ));
+        }
         let cancel = self.stopper.shutdown.child_token();
         let stop_on_drop = cancel.clone().drop_guard();
         let listing = self.service.tools(&cancel, self.active.clone());

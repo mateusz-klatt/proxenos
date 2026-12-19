@@ -724,3 +724,96 @@ fn a_failed_handshake_is_reported_while_output_is_blocked() {
         "{stderr}"
     );
 }
+
+#[test]
+fn tools_list_rejects_unissued_cursors_and_tools_call_rejects_malformed_params() {
+    let (mut server, _) = Server::initialized("2025-11-25");
+
+    let bad_cursor = server.request(1, "tools/list", json!({ "cursor": "unissued" }));
+    assert_eq!(bad_cursor["error"]["code"], -32602, "{bad_cursor}");
+    assert!(
+        bad_cursor["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("no cursor")),
+        "{bad_cursor}"
+    );
+
+    for (id, params) in [
+        (2, json!({})),
+        (3, json!({ "name": "test_echo", "arguments": null })),
+        (4, json!({ "name": "test_echo", "inputResponses": null })),
+        (5, json!({ "name": "test_echo", "requestState": null })),
+    ] {
+        let rejected = server.request(id, "tools/call", params);
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    }
+
+    let ok = server.request(6, "tools/call", json!({ "name": "test_echo" }));
+    assert_eq!(text(&ok), "{}");
+
+    server.send(&json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call" }));
+    let missing_params = server.exact_next_frame();
+    assert_eq!(missing_params["id"], 7, "{missing_params}");
+    assert_eq!(missing_params["error"]["code"], -32602, "{missing_params}");
+    assert!(server.finish().0.success());
+
+    // Inline 2026-07-28 requests apply the same parameter and cursor validation.
+    let mut modern = Server::mcp();
+    let null_args = modern.request(
+        1,
+        "tools/call",
+        json!({ "_meta": meta(NEW_VERSION), "name": "test_echo", "arguments": null }),
+    );
+    assert_eq!(null_args["error"]["code"], -32602, "{null_args}");
+
+    let modern_cursor = modern.request(
+        2,
+        "tools/list",
+        json!({ "_meta": meta(NEW_VERSION), "cursor": "page-2" }),
+    );
+    assert_eq!(modern_cursor["error"]["code"], -32602, "{modern_cursor}");
+
+    let modern_ok = modern.request(
+        3,
+        "tools/call",
+        json!({ "_meta": meta(NEW_VERSION), "name": "test_echo", "arguments": { "ok": 1 } }),
+    );
+    assert_eq!(text(&modern_ok), r#"{"ok":1}"#);
+    assert!(modern.finish().0.success());
+}
+
+#[test]
+fn an_oversized_response_fails_before_lifecycle_and_is_ignored_after_initialize() {
+    let padding = "r".repeat(16 * 1024 * 1024 + 1);
+    let oversized_response = [
+        r#"{"jsonrpc":"2.0","result":{"padding":""#,
+        &padding,
+        r#""},"id":1}"#,
+    ]
+    .concat();
+
+    let mut uninitialized = Server::mcp();
+    uninitialized.send_raw(&oversized_response);
+    let (status, _) = uninitialized.finish();
+    assert_eq!(status.code(), Some(1));
+    let stderr = uninitialized.stderr();
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("proxenos: ") && !line.contains("serving MCP")),
+        "{stderr}"
+    );
+
+    let (mut initialized, _) = Server::initialized("2025-11-25");
+    initialized.send_raw(&oversized_response);
+    initialized.start_call(2, "test_echo", json!({ "after_oversized_response": true }));
+    let next = initialized.exact_next_frame();
+    assert_eq!(next["id"], 2, "{next}");
+    assert_eq!(text(&next), r#"{"after_oversized_response":true}"#);
+    initialized.close_input();
+    assert_eq!(
+        initialized.frames_until_end(),
+        Vec::<serde_json::Value>::new()
+    );
+    assert!(initialized.finish().0.success());
+}
