@@ -370,9 +370,15 @@ still open with `initialize`. Proxenos serves both. Until `initialize` succeeds 
 complete inline metadata naming a supported version selects the lifecycle, a decoded notification
 is dropped and the server keeps waiting, and a decoded response or error ends serving with a
 failure. A `ping` or a `server/discover` answered in that window leaves it open, and input that
-ends in it is a clean exit. Since `rmcp` 3.12.1, a newline-terminated line over 16 MiB is skipped,
-and serving continues. It is answered with an Invalid Request error by ID only when `rmcp` can
-identify a request, an ID and a complete method, from its first 8 KiB.
+ends in it is a clean exit. Since `rmcp` 3.12.1, a newline-terminated line over 16 MiB is not
+decoded as a normal frame: when `rmcp` can identify a request (an ID and a complete method) from
+its first 8 KiB, it answers with an Invalid Request error by ID and serving continues; since
+`rmcp` 3.13.0, when `rmcp` identifies a response (`result` or `error` and a top-level ID,
+including an ID after the discarded payload), it surfaces an internal error for that ID, which
+ends serving in the pre-lifecycle window just like an in-bounds response and is ignored once a
+lifecycle is active because Proxenos sends no requests to the client; any other oversized line is
+skipped and serving continues. `tools/list` serves a single unpaginated page and refuses any
+pagination `cursor` with Invalid Params.
 
 It uses the official Rust SDK, `rmcp`, pinned to an exact version and reached only through the
 `mcp` module, so that it can be replaced without touching the providers. No `rmcp` type leaves
@@ -430,9 +436,10 @@ What the `mcp` module has to do itself, because the library does not:
   any remaining work and output and exits with a failure. When a failure was already recorded,
   that failure is the one reported.
 
-Known differences from claude-delegator, accepted: a line that is not JSON is ignored instead of
-answered with a parse error, and a `tools/call` without a name is "method not found" instead of
-"invalid params".
+Known difference from claude-delegator, accepted: a line that is not JSON is ignored instead of
+answered with a parse error. Since `rmcp` 3.13.0, a `tools/call` with missing `params` or `name`,
+or with explicit `null` for `arguments`, `inputResponses`, or `requestState`, is answered with
+Invalid Params (`-32602`), while an omitted `arguments` field still passes an empty object.
 
 Not measured: Windows, macOS, and any real client.
 
