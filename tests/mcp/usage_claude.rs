@@ -1,11 +1,12 @@
 //! Claude subscription reads are exercised through the MCP server and stub CLI.
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 
 #[cfg(feature = "test-tools")]
 use crate::common::Server;
+use crate::common::text;
 use crate::provider_support::Fleet;
 
 use super::{measured_usage_fleet, stub_version, usage};
@@ -137,6 +138,91 @@ fn claude_usage_preserves_bounded_resets_and_flags_expired_or_unknown_windows() 
             .all(|window| window["resets_at_unix_seconds"].is_null())
     );
     assert!(!unknown.to_string().contains("private"));
+}
+
+#[test]
+fn claude_usage_reads_only_a_valid_weekly_day_before_the_reset() {
+    let fleet = measured_usage_fleet(&["claude"]);
+    let now = DateTime::<Utc>::from(SystemTime::now());
+    let past = now - TimeDelta::minutes(20);
+    let cases = [
+        ("Current week (all models)", "", true),
+        ("Current week (all models)", " · day 1 of 7", true),
+        ("Current week (all models)", " · day 3 of 7", true),
+        ("Current week (all models)", " · day 7 of 7", true),
+        ("Current week (all models)", " · day 0 of 7", false),
+        ("Current week (all models)", " · day 8 of 7", false),
+        ("Current week (all models)", " · day 03 of 7", false),
+        ("Current week (all models)", " · day x of 7", false),
+        ("Current week (all models)", " · day 3 of 70", false),
+        ("Current week (all models)", " · day 3 of 6", false),
+        ("Current week (all models)", " · day 3 of 7 extra", false),
+        ("Current week (all models)", " · note", false),
+        ("Current session", " · day 3 of 7", false),
+    ];
+    // Synthetic input uses the weekly format measured in #258 and contains no local activity.
+    let steps: Vec<Value> = cases
+        .iter()
+        .map(|(heading, field, _)| {
+            let reply = with_windows(&format!("{heading}: 85% used{field} · resets {}", at(past)));
+            json!({"stdout": reply.to_string()})
+        })
+        .collect();
+    fleet.script("claude", json!(steps));
+    let mut server = fleet.server("codex");
+    for (heading, field, valid) in cases {
+        let report = usage(&mut server, json!({"providers":["claude"]}));
+        let windows = report["claude"]["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 1, "{heading}{field}: {report}");
+        assert_eq!(windows[0]["used_percent"], 85);
+        assert_eq!(
+            windows[0]["resets_at_unix_seconds"],
+            json!(valid.then_some(past.timestamp().div_euclid(60) * 60)),
+            "{heading}{field}: {report}"
+        );
+        assert_eq!(
+            report["claude"]["status"],
+            if valid { "stale" } else { "freshness_unknown" }
+        );
+    }
+}
+
+#[test]
+fn claude_usage_can_finish_after_the_standard_account_read_deadline() {
+    let fleet = measured_usage_fleet(&["claude", "agy"]);
+    let agy = include_str!("../fixtures/antigravity/captured-usage-linux-2026-12-19.stdout.json");
+    fleet.script(
+        "claude",
+        json!([{"sleep_ms":12_000,"after_sleep_stdout":MACOS_UTC}]),
+    );
+    fleet.script("agy", json!([{"sleep_ms":12_000,"after_sleep_stdout":agy}]));
+    let mut server = fleet.server("codex");
+    server.start_call(11, "usage", json!({"providers":["claude"]}));
+    server.start_call(12, "usage", json!({"providers":["antigravity"]}));
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let frame = server.next_frame(deadline).expect("account read response");
+        assert_ne!(frame["result"]["isError"], true, "{frame}");
+        let report: Value = serde_json::from_str(text(&frame)).unwrap();
+        let id = frame["id"].as_i64().unwrap();
+        match id {
+            11 => {
+                let claude = &report["providers"]["claude"];
+                assert_eq!(claude["source"], "cli_usage", "{report}");
+                assert_eq!(claude["windows"].as_array().unwrap().len(), 2);
+            }
+            12 => {
+                let agy = &report["providers"]["antigravity"];
+                assert_eq!(agy["status"], "unavailable", "{report}");
+                assert_eq!(agy["reason"], "timeout", "{report}");
+            }
+            _ => panic!("unexpected response: {frame}"),
+        }
+        ids.push(id);
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, [11, 12]);
 }
 
 #[cfg(feature = "test-tools")]

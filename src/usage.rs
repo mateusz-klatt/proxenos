@@ -24,6 +24,8 @@ use crate::supervise::cleanup::DirectoryLease;
 use crate::supervise::{self, CAPTURE_LIMIT, CaptureMode, Ending, Finished, Launch};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Claude Code 2.1.353 took up to 20.9 seconds to answer `/usage` on a busy host (#134).
+const CLAUDE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long this server returns its last Kimi report instead of starting Kimi again (#186).
 const KIMI_REUSE: Duration = Duration::from_secs(60);
 const REPORT_LIMIT: usize = 256 << 10;
@@ -64,6 +66,13 @@ impl Source {
             Self::Kimi => "kimi",
             Self::Grok => "grok",
             Self::Copilot => "copilot",
+        }
+    }
+
+    fn read_timeout(self) -> Duration {
+        match self {
+            Self::Claude => CLAUDE_READ_TIMEOUT,
+            _ => READ_TIMEOUT,
         }
     }
 
@@ -395,7 +404,7 @@ pub async fn call(
         .into_iter()
         .partition(|source| *source == Source::Kimi);
     for source in others.into_iter().chain(kimi) {
-        let deadline = Instant::now() + READ_TIMEOUT;
+        let deadline = Instant::now() + source.read_timeout();
         let report = match source.read(deadline, cancel, activity.clone()).await {
             Ok(mut value) => {
                 if request.full {

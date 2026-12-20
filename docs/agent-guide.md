@@ -106,7 +106,10 @@ reset and a recent, uncached snapshot that matches the response date to the seco
 later than the local clock. Codex reports carry no `routable` field. Every other report, including other Copilot
 statuses, sets `routable: false`. Treat those readings as advice.
 
-Every read runs a provider CLI command under a ten-second deadline, except a reused Kimi report.
+The read deadline is 30 seconds for Claude and ten seconds for each other provider. A reused
+Kimi report starts nothing. An all-provider call can give the reads up to 80 seconds in
+sequence, plus process cleanup. If the client's MCP timeout is shorter, ask for the providers
+you need in separate calls or increase the client's timeout.
 Codex starts its app server, and Copilot runs GitHub CLI. Some reads start more:
 - Claude and Antigravity rely on the CLI answering `/usage` locally. A CLI that changed this, or
   misreports its version, can spend a turn.
