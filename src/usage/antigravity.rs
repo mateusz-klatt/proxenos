@@ -1,7 +1,7 @@
 //! Antigravity's standalone usage command returns shared quota buckets.
 use std::collections::BTreeSet;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 pub(super) const COMMAND: &[&str] = &["--output-format", "json", "--print", "/usage"];
@@ -44,7 +44,12 @@ struct Group {
 struct Bucket {
     id: String,
     remaining_fraction: f64,
-    reset_time: String,
+    #[serde(default, deserialize_with = "present")]
+    reset_time: Option<String>,
+}
+
+fn present<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
 }
 
 pub(super) fn report(bytes: &[u8]) -> Result<Value, &'static str> {
@@ -83,9 +88,14 @@ pub(super) fn report(bytes: &[u8]) -> Result<Value, &'static str> {
         if !seen.insert((group, period)) || !(0.0..=1.0).contains(&bucket.remaining_fraction) {
             return Err("invalid_report");
         }
-        let reset = super::unix_seconds(&bucket.reset_time).ok_or("invalid_report")?;
-        // The CLI uses the Unix epoch when it has no scheduled reset for the bucket.
-        let reset = (reset != 0).then_some(reset);
+        let reset = match bucket.reset_time.as_deref() {
+            Some(value) => {
+                let seconds = super::unix_seconds(value).ok_or("invalid_report")?;
+                // The CLI uses the Unix epoch when it has no scheduled reset for the bucket.
+                (seconds != 0).then_some(seconds)
+            }
+            None => None,
+        };
         stale |= reset.is_some_and(|reset| reset <= now);
         windows.push(json!({
             "bucket": group,

@@ -1240,8 +1240,10 @@ check with 2.9.0, the release it was measured on, and starts no server for an ol
   from an empty temporary directory. The capture identifies the local command and reports
   zero turns and zero tokens, with no cost field. Proxenos reads the structured Gemini and
   Claude/GPT shared buckets for the week and five-hour window, converts remaining fractions
-  to used percentages, and treats a Unix-epoch reset as unknown. These windows give shared
-  percentages; they give no per-model quota, plan tier, or snapshot age.
+  to used percentages, and treats both an omitted `reset_time` (measured on `agy` 1.5.30 and
+  1.6.1 on Linux for an unused bucket) and a Unix-epoch `reset_time` as unknown (`null`), while
+  a present `reset_time` that is not a valid timestamp fails the report as `invalid_report`.
+  These windows give shared percentages; they give no per-model quota, plan tier, or snapshot age.
 - Copilot uses an explicit account GET through `gh api --hostname github.com --method GET
   --include --header "Cache-Control: no-cache" /copilot_internal/user`. This is an undocumented
   GitHub endpoint, and the account selected by `gh` can differ from the one used by Copilot.
