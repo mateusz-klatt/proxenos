@@ -457,6 +457,14 @@ impl Background {
         // Every answer this returns counts as a read, including one rmcp then drops because the
         // request was cancelled: Proxenos cannot tell whether an answer reached the caller.
         let (results, satisfied) = self.snapshot(&handles, condition, Deliver::Always);
+        #[cfg(feature = "test-tools")]
+        if std::env::var_os("PROXENOS_TEST_AWAIT_WAITING").is_some() {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "proxenos test await: snapshot complete {handles:?}"
+            );
+        }
         await_outcome(
             condition,
             satisfied,

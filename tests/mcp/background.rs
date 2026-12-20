@@ -1091,6 +1091,385 @@ fn an_await_still_waiting_does_not_read_and_its_answer_does() {
 }
 
 #[test]
+fn a_lone_result_over_the_byte_limit_is_kept() {
+    const BYTE_LIMIT: usize = 1 << 20;
+    let fleet = Fleet::new(&["git", "agy"]);
+    let root = fleet.root.display();
+    let missing_common = fleet.root.join("missing-common");
+    let metadata = json!({
+        "stdout": format!("{root}\nobjects\nindex\n{}\nsha1\n", missing_common.display())
+    });
+    let ignore_case = json!({"stdout": "false\n"});
+    // Stay below git::LIMIT (256 KiB) in stdout while JSON escaping pushes the finalized
+    // envelope past 1 MiB without putting any large text on a child command line.
+    let oversized_status = json!({
+        "stdout": format!("?? {}\0", "\u{0001}".repeat(176 * 1024))
+    });
+    let no_git = json!({"code": 1});
+    fleet.script(
+        "git",
+        json!([
+            metadata,
+            ignore_case,
+            oversized_status,
+            no_git,
+            no_git,
+            no_git,
+            metadata,
+            ignore_case,
+            oversized_status,
+            no_git,
+        ]),
+    );
+    fleet.script(
+        "agy",
+        json!([
+            turn("lone oversized"),
+            turn("small older"),
+            turn("newest oversized"),
+        ]),
+    );
+    let mut command = fleet.command("claude");
+    command
+        .env("PROXENOS_TEST_BACKGROUND_CLOCK", "1")
+        .env("PROXENOS_TEST_BACKGROUND_COMPLETED", "1")
+        .env("PROXENOS_TEST_GIT_TIMEOUT_MS", "10000");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+
+    // 1. On an empty cache, a lone result over 1 MiB is kept both while unread and after reading.
+    let lone = start_background(&mut server, 1);
+    server.wait_for_stderr(&format!("proxenos test background: completed {lone}"));
+    let (unread_state, is_error) = raw_call(&mut server, 2, "cancel", json!({"handle": &lone}));
+    assert!(!is_error, "{unread_state}");
+    assert_eq!(unread_state["state"], "finished", "{unread_state}");
+    let first = await_background(&mut server, 3, &[&lone]);
+    assert_eq!(first["results"][0]["state"], "finished");
+    assert_eq!(
+        first["results"][0]["result"]["reported"]["content"],
+        "lone oversized"
+    );
+    let lone_bytes = first["results"][0]["result"].to_string().len();
+    assert!(
+        lone_bytes > BYTE_LIMIT,
+        "expected lone result > {BYTE_LIMIT} bytes, got {lone_bytes}"
+    );
+
+    // 2. A small follow-up evicts the oversized read result under capacity while remaining
+    // retained itself (checked via cancel so it stays unread).
+    let older = start_background(&mut server, 4);
+    server.wait_for_stderr(&format!("proxenos test background: completed {older}"));
+    let (lone_after_older, is_error) = raw_call(&mut server, 5, "cancel", json!({"handle": &lone}));
+    assert!(!is_error, "{lone_after_older}");
+    assert_eq!(lone_after_older["state"], "expired", "{lone_after_older}");
+    let (older_retained, is_error) = raw_call(&mut server, 6, "cancel", json!({"handle": &older}));
+    assert!(!is_error, "{older_retained}");
+    assert_eq!(older_retained["state"], "finished", "{older_retained}");
+
+    // 3. A newer oversized result evicts the unread older one and is still kept alone.
+    let newest = start_background(&mut server, 7);
+    server.wait_for_stderr(&format!("proxenos test background: completed {newest}"));
+    let checked = await_background(&mut server, 8, &[&lone, &older, &newest]);
+    for index in [0, 1] {
+        assert_eq!(checked["results"][index]["state"], "expired");
+        assert_eq!(
+            checked["results"][index]["tombstone"]["reason"], "capacity",
+            "{}",
+            checked["results"][index]
+        );
+        assert_eq!(
+            checked["results"][index]["tombstone"].get("age_rule"),
+            Some(&Value::Null),
+            "{}",
+            checked["results"][index]
+        );
+        assert!(checked["results"][index].get("result").is_none());
+    }
+    assert_eq!(checked["results"][2]["state"], "finished");
+    assert_eq!(
+        checked["results"][2]["result"]["reported"]["content"],
+        "newest oversized"
+    );
+    let newest_bytes = checked["results"][2]["result"].to_string().len();
+    assert!(
+        newest_bytes > BYTE_LIMIT,
+        "expected newest result > {BYTE_LIMIT} bytes, got {newest_bytes}"
+    );
+
+    for record in fleet.records() {
+        let argv_bytes: usize = record["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap().len())
+            .sum();
+        assert!(
+            argv_bytes < 8 * 1024,
+            "child command line unexpectedly large ({argv_bytes} bytes) for {}",
+            record["cli"]
+        );
+    }
+    fleet.assert_steps_remaining("git", 0);
+    fleet.assert_steps_remaining("agy", 0);
+    assert!(server.finish().0.success());
+}
+
+#[test]
+fn a_timed_out_await_counts_as_a_read_of_a_finished_sibling() {
+    const HOUR_MS: u64 = 60 * 60 * 1000;
+    let fleet = Fleet::new(&["kimi"]);
+    let lock_running = fleet.root.join("running.lock");
+    let release_running = fleet.root.join("running.go");
+    let release_trigger = fleet.root.join("trigger.go");
+    let mut running_step = kimi_turn("still running");
+    running_step["hold_file"] = json!(lock_running);
+    running_step["wait_for"] = json!(release_running);
+    let mut trigger_step = kimi_turn("triggered update");
+    trigger_step["wait_for"] = json!(release_trigger);
+    fleet.script(
+        "kimi",
+        json!([
+            kimi_turn("finished before await timeout"),
+            running_step,
+            trigger_step,
+        ]),
+    );
+    let mut command = fleet.command("claude");
+    command
+        .env("PROXENOS_TEST_BACKGROUND_CLOCK", "1")
+        .env("PROXENOS_TEST_BACKGROUND_COMPLETED", "1")
+        .env("PROXENOS_TEST_AWAIT_DEADLINE_ON_UPDATE", "1");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+
+    let (started_finished, is_error) = raw_call(
+        &mut server,
+        1,
+        "kimi",
+        json!({"prompt": "finish first", "wait": false}),
+    );
+    assert!(!is_error, "{started_finished}");
+    let finished = started_finished["handle"].as_str().unwrap().to_owned();
+    server.wait_for_stderr(&format!("proxenos test background: completed {finished}"));
+
+    // Advance past completion so the read timestamp is distinct from completion time.
+    advance_retention(&mut server, 2, HOUR_MS, HOUR_MS);
+
+    let (started_running, is_error) = raw_call(
+        &mut server,
+        3,
+        "kimi",
+        json!({"prompt": "stay running", "wait": false}),
+    );
+    assert!(!is_error, "{started_running}");
+    let running = started_running["handle"].as_str().unwrap().to_owned();
+    let held = lock_file(&lock_running);
+    assert!(!is_free(&held));
+
+    let handles = [finished.clone(), running.clone()];
+    server.start_call(4, "await", json!({"handles": handles, "condition": "all"}));
+    server.wait_for_stderr(&format!(
+        "proxenos test await: waiting for update {handles:?}"
+    ));
+
+    // Starting a third background delegation publishes a state update while `running` stays held,
+    // so PROXENOS_TEST_AWAIT_DEADLINE_ON_UPDATE forces the await to time out with `finished` ready.
+    server.start_call(
+        5,
+        "kimi",
+        json!({"prompt": "trigger update", "wait": false}),
+    );
+    let deadline = Instant::now() + WAIT;
+    let mut timed_out_frame = None;
+    let mut trigger_frame = None;
+    while timed_out_frame.is_none() || trigger_frame.is_none() {
+        let frame = server
+            .next_frame(deadline)
+            .expect("await timeout and trigger responses arrived");
+        match frame["id"].as_i64() {
+            Some(4) => timed_out_frame = Some(frame),
+            Some(5) => trigger_frame = Some(frame),
+            other => panic!("unexpected frame id {other:?}: {frame}"),
+        }
+    }
+    let trigger_frame = trigger_frame.unwrap();
+    assert_ne!(trigger_frame["result"]["isError"], true, "{trigger_frame}");
+    let trigger_body: Value = serde_json::from_str(text(&trigger_frame)).unwrap();
+    let trigger = trigger_body["handle"].as_str().unwrap().to_owned();
+
+    let timed_out_frame = timed_out_frame.unwrap();
+    assert_ne!(
+        timed_out_frame["result"]["isError"], true,
+        "{timed_out_frame}"
+    );
+    let timed_out: Value = serde_json::from_str(text(&timed_out_frame)).unwrap();
+    assert_eq!(timed_out["condition"], "all", "{timed_out}");
+    assert_eq!(timed_out["satisfied"], false, "{timed_out}");
+    assert_eq!(timed_out["timed_out"], true, "{timed_out}");
+    assert_eq!(timed_out["wait_limit_ms"], 20_000, "{timed_out}");
+    assert_eq!(timed_out["results"][0]["handle"], finished, "{timed_out}");
+    assert_eq!(timed_out["results"][0]["state"], "finished", "{timed_out}");
+    assert_eq!(
+        timed_out["results"][0]["result"]["reported"]["content"], "finished before await timeout",
+        "{timed_out}"
+    );
+    assert_eq!(timed_out["results"][1]["handle"], running, "{timed_out}");
+    assert_eq!(timed_out["results"][1]["state"], "running", "{timed_out}");
+
+    // The timed-out await counted as a read at HOUR_MS, so the finished result expires at
+    // HOUR_MS + READ_TTL_MS rather than staying unread until UNREAD_TTL_MS.
+    advance_retention(&mut server, 6, READ_TTL_MS - 1, HOUR_MS + READ_TTL_MS - 1);
+    let (still, is_error) = raw_call(&mut server, 7, "cancel", json!({"handle": &finished}));
+    assert!(!is_error, "{still}");
+    assert_eq!(still["state"], "finished", "{still}");
+    advance_retention(&mut server, 8, 1, HOUR_MS + READ_TTL_MS);
+    let expired = await_background(&mut server, 9, &[&finished]);
+    assert_eq!(expired["results"][0]["state"], "expired", "{expired}");
+    assert_eq!(
+        expired["results"][0]["tombstone"]["reason"], "age",
+        "{expired}"
+    );
+    assert_eq!(
+        expired["results"][0]["tombstone"]["age_rule"], "read",
+        "{expired}"
+    );
+    assert_eq!(
+        expired["results"][0]["tombstone"]["finished_at_ms"], TEST_EPOCH_MS,
+        "{expired}"
+    );
+
+    fs::write(&release_running, []).unwrap();
+    fs::write(&release_trigger, []).unwrap();
+    server.wait_for_stderr(&format!("proxenos test background: completed {running}"));
+    server.wait_for_stderr(&format!("proxenos test background: completed {trigger}"));
+    wait_until("running stub released lock", || is_free(&held));
+    fleet.assert_steps_remaining("kimi", 0);
+    assert!(server.finish().0.success());
+}
+
+#[test]
+fn a_cancelled_await_all_counts_as_a_read_of_a_finished_sibling() {
+    const HOUR_MS: u64 = 60 * 60 * 1000;
+    let fleet = Fleet::new(&["kimi"]);
+    let lock_running = fleet.root.join("cancel-running.lock");
+    let release_running = fleet.root.join("cancel-running.go");
+    let mut running_step = kimi_turn("still running");
+    running_step["hold_file"] = json!(lock_running);
+    running_step["wait_for"] = json!(release_running);
+    fleet.script(
+        "kimi",
+        json!([kimi_turn("finished before cancel"), running_step]),
+    );
+    let mut command = fleet.command("claude");
+    command
+        .env("PROXENOS_TEST_BACKGROUND_CLOCK", "1")
+        .env("PROXENOS_TEST_BACKGROUND_COMPLETED", "1")
+        .env("PROXENOS_TEST_AWAIT_WAITING", "1");
+    let mut server = Server::start_command(command);
+    server.initialize("2025-11-25");
+
+    let (started_finished, is_error) = raw_call(
+        &mut server,
+        1,
+        "kimi",
+        json!({"prompt": "finish first", "wait": false}),
+    );
+    assert!(!is_error, "{started_finished}");
+    let finished = started_finished["handle"].as_str().unwrap().to_owned();
+    server.wait_for_stderr(&format!("proxenos test background: completed {finished}"));
+
+    advance_retention(&mut server, 2, HOUR_MS, HOUR_MS);
+
+    let (started_running, is_error) = raw_call(
+        &mut server,
+        3,
+        "kimi",
+        json!({"prompt": "stay running", "wait": false}),
+    );
+    assert!(!is_error, "{started_running}");
+    let running = started_running["handle"].as_str().unwrap().to_owned();
+    let held = lock_file(&lock_running);
+    assert!(!is_free(&held));
+
+    let handles = [finished.clone(), running.clone()];
+    server.start_call(4, "await", json!({"handles": handles, "condition": "all"}));
+    server.wait_for_stderr(&format!(
+        "proxenos test await: waiting for update {handles:?}"
+    ));
+
+    // Cancelling the pending await still runs its final snapshot, marking the finished sibling
+    // read even though rmcp drops the answer.
+    server.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 4 }
+    }));
+    server.wait_for_stderr(&format!(
+        "proxenos test await: snapshot complete {handles:?}"
+    ));
+
+    let mut exact_call = |id: i64, name: &str, args: Value| -> Value {
+        server.start_call(id, name, args);
+        let frame = server.exact_next_frame();
+        assert_eq!(frame["id"], id, "{frame}");
+        assert_ne!(frame["result"]["isError"], true, "{frame}");
+        serde_json::from_str(text(&frame)).unwrap()
+    };
+
+    let echo = exact_call(5, "test_echo", json!({"still_alive": true}));
+    assert_eq!(echo, json!({"still_alive": true}));
+    assert!(
+        !is_free(&held),
+        "cancelling await must not cancel a running delegation"
+    );
+
+    let elapsed_before = exact_call(
+        6,
+        "test_background_advance_time",
+        json!({"ms": READ_TTL_MS - 1}),
+    );
+    assert_eq!(
+        elapsed_before,
+        json!({"elapsed_ms": HOUR_MS + READ_TTL_MS - 1})
+    );
+    let still = exact_call(7, "cancel", json!({"handle": &finished}));
+    assert_eq!(still["state"], "finished", "{still}");
+    let elapsed_at = exact_call(8, "test_background_advance_time", json!({"ms": 1}));
+    assert_eq!(elapsed_at, json!({"elapsed_ms": HOUR_MS + READ_TTL_MS}));
+    let expired = exact_call(9, "await", json!({"handles": [&finished]}));
+    assert_eq!(expired["satisfied"], true, "{expired}");
+    assert_eq!(expired["timed_out"], false, "{expired}");
+    assert_eq!(expired["results"][0]["state"], "expired", "{expired}");
+    assert_eq!(
+        expired["results"][0]["tombstone"]["reason"], "age",
+        "{expired}"
+    );
+    assert_eq!(
+        expired["results"][0]["tombstone"]["age_rule"], "read",
+        "{expired}"
+    );
+    assert_eq!(
+        expired["results"][0]["tombstone"]["finished_at_ms"], TEST_EPOCH_MS,
+        "{expired}"
+    );
+
+    fs::write(&release_running, []).unwrap();
+    let done = exact_call(10, "await", json!({"handles": [&running]}));
+    assert_eq!(done["satisfied"], true, "{done}");
+    assert_eq!(done["timed_out"], false, "{done}");
+    assert_eq!(done["results"][0]["state"], "finished", "{done}");
+    assert_eq!(
+        done["results"][0]["result"]["reported"]["content"], "still running",
+        "{done}"
+    );
+    wait_until("running stub released lock", || is_free(&held));
+    fleet.assert_steps_remaining("kimi", 0);
+    server.close_input();
+    assert_eq!(server.frames_until_end(), Vec::<Value>::new());
+    assert!(server.finish().0.success());
+}
+
+#[test]
 fn under_the_count_limit_results_already_read_are_evicted_before_unread_ones() {
     let fleet = Fleet::new(&["agy"]);
     let steps: Vec<Value> = (0..17).map(|i| turn(&format!("answer-{i}"))).collect();
