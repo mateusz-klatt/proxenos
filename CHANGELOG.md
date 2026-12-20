@@ -1,5 +1,14 @@
 # Changelog
 
+## [v1.3.1](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.3.1) (2026-12-20)
+
+- Fixed: `usage` accepts an Antigravity report in which an unused bucket has no `reset_time`, as `agy` 1.5.30 and 1.6.1 print it, and gives that window `resets_at_unix_seconds: null`. It used to refuse the whole report as `invalid_report`. A `reset_time` that is present but is not a valid timestamp is still refused ([#249](https://github.com/mateusz-klatt/proxenos/issues/249), [#256](https://github.com/mateusz-klatt/proxenos/pull/256)).
+@@FIX@@
+- Changed: the MCP SDK (`rmcp`) is updated to 3.13.0. A `tools/call` without `params` or `name`, or with an explicit `null` for `arguments`, `inputResponses` or `requestState`, is now answered with Invalid Params (`-32602`) instead of "method not found". An omitted `arguments` still passes an empty object. Proxenos also refuses any `tools/list` cursor with Invalid Params, because it serves one page and issues none. An oversized line that `rmcp` identifies as a response now ends serving when it arrives before a lifecycle is selected, as a smaller response already did (D4, [#255](https://github.com/mateusz-klatt/proxenos/pull/255)).
+- Changed: `serde` is updated to 1.0.230, `serde_json` to 1.0.157, `jiff` to 1.1.1 and `chrono` to 0.4.46 ([#254](https://github.com/mateusz-klatt/proxenos/pull/254), [#251](https://github.com/mateusz-klatt/proxenos/pull/251), [#252](https://github.com/mateusz-klatt/proxenos/pull/252), [#253](https://github.com/mateusz-klatt/proxenos/pull/253)).
+- Tests: new tests cover a lone background result over 1 MiB, and reads by an `await` that timed out or was cancelled ([#245](https://github.com/mateusz-klatt/proxenos/issues/245), [#257](https://github.com/mateusz-klatt/proxenos/pull/257)).
+- Docs: the README no longer lists [#36](https://github.com/mateusz-klatt/proxenos/issues/36) as planned, and the architecture document says which release and signing runs have been measured.
+
 ## [v1.3.0](https://github.com/mateusz-klatt/proxenos/releases/tag/v1.3.0) (2026-12-10)
 
 - Changed: a background result is kept until an `await` returns it, for at most four hours from completion, and then for 30 minutes after that first read. Over the count or byte limit, results already read are evicted first. A tombstone with `reason: "age"` also carries `age_rule`, `read` or `unread`, and a `wait: false` handoff also returns `read_result_retention_ms`; `result_retention_ms` grows to four hours ([ADR 011](docs/adr/011-background-results-are-kept-until-read.md), [#199](https://github.com/mateusz-klatt/proxenos/issues/199), [#226](https://github.com/mateusz-klatt/proxenos/issues/226)).
