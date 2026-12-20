@@ -17,8 +17,8 @@ overlay (D8, D13). Starts can select an embedded role with `expert` (D15).
 `proxenos catalog refresh` is future work.
 Behavioural tests install the crate’s stub in a private search path. The full comparison with
 claude-delegator (beyond the `compare_init` initialization benchmark) remains in this
-milestone. Remaining client integrations, releases
-(workflows in D11) and the rollout to the four hosts are later D13 work.
+milestone. Releases run through the D11 workflows and Proxenos is installed on the four hosts.
+The remaining client integrations are later D13 work.
 
 ## 1. Terms
 
@@ -1984,9 +1984,11 @@ Measured on 2026-11-25:
   permissions, non-root ownership and both global and member PAX extended headers/ACLs; and the
   14-asset digest diff and `PATCH` summary commands were syntax- and behavior-checked locally.
 
-Not measured: both signing-proof workflows (`signing-proof.yml` and `macos-signing-proof.yml`), a
-real `workflow_dispatch` release on `main` through `release.yml`, quarantined macOS Gatekeeper
-startup, and Windows SmartScreen.
+Measured later, on GitHub from `main`: `macos-signing-proof.yml` (run 45805388849) and
+`signing-proof.yml` for Windows (run 45806514690) succeeded on 2026-11-26, and the
+`workflow_dispatch` release of 1.3.0 through `release.yml` (run 48595739451) on 2026-12-10.
+
+Not measured: quarantined macOS Gatekeeper startup, and Windows SmartScreen.
 
 ### D12. Every line is tested, through the binary
 
