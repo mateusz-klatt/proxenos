@@ -110,8 +110,8 @@ pub(super) fn report(bytes: &[u8]) -> Result<Value, &'static str> {
                 .ok()
                 .filter(|&value| value <= 100)
                 .ok_or("invalid_report")?;
-            let reset = rest
-                .strip_prefix(" · resets ")
+            let reset = after_day(rest, duration / 1_440)
+                .and_then(|rest| rest.strip_prefix(" · resets "))
                 .and_then(|label| reset_at(label, now, duration * 60));
             expired |= reset.is_some_and(|reset| reset <= now.timestamp());
             windows.push(json!({
@@ -136,6 +136,18 @@ pub(super) fn report(bytes: &[u8]) -> Result<Value, &'static str> {
         "routable":false,
         "windows":windows,
     }))
+}
+
+/// Claude Code 2.1.353 prints ` · day 3 of 7` between the percentage and the reset of the weekly
+/// window for all models. Returns the text after that field, or all of it when there is none. A
+/// day outside the window, or any other text after ` · day `, gives nothing.
+fn after_day(text: &str, days: u64) -> Option<&str> {
+    let Some(field) = text.strip_prefix(" · day ") else {
+        return Some(text);
+    };
+    let (day, rest) = field.split_once(&format!(" of {days}"))?;
+    let day = unpadded(day, 31)?;
+    (u64::from(day) <= days).then_some(rest)
 }
 
 fn now() -> DateTime<Utc> {
