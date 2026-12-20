@@ -1174,10 +1174,15 @@ Proxenos uses child pipes and leaves account authentication and network access t
 The Kimi read is the one exception to the pipes: it also sends one request over loopback to the
 server that Kimi starts. [ADR 007](adr/007-the-kimi-usage-read-makes-one-loopback-request.md)
 
-Each read has a ten-second deadline including CLI lookup and the D7 version probe, followed by
-D6 process cleanup. Every read is backed by a CLI command and probes on every request under
-that same deadline, except that a reused Kimi report (below) starts nothing. Copilot's account reader checks `gh --version` for the `gh version ` prefix
-because its command runs through GitHub CLI.
+Each read has a deadline of 30 seconds for Claude and ten seconds for each other provider.
+The deadline includes CLI lookup and the D7 version probe, and D6 process cleanup follows it.
+Claude Code 2.1.353 took up to 20.9 seconds on a busy Linux host
+([#134](https://github.com/mateusz-klatt/proxenos/issues/134)). Each read probes and runs its CLI
+under the same deadline, except that a reused Kimi report (below) starts nothing. Copilot's
+account reader checks `gh --version` for the `gh version ` prefix because its command runs
+through GitHub CLI.
+Reads in one call run in sequence, so requesting all six gives the reads up to 80 seconds
+in total before process cleanup. The client can time out before the provider map is returned.
 Failure to read one account leaves the other result available. If the OS stalls while creating a process, the
 account read can return while the launch worker still waits for a handle. D6 cleans up a handle
 that arrives while Proxenos is still running, subject to D6's Unix exception: if Proxenos exits
@@ -1224,10 +1229,15 @@ check with 2.9.0, the release it was measured on, and starts no server for an ol
   falls in another calendar year. Both points were read from the installed program. The year
   form has not been captured, and the two captures differ in platform and in release, so
   which of the two decides the join is not established. The reader accepts each of these
-  shapes. Each label ends with the zone the CLI used, in parentheses. Claude Code 2.1.337 on
+  shapes. Claude Code 2.1.353 printed an intervening ` · day 3 of 7` before the all-models
+  weekly reset ([#258](https://github.com/mateusz-klatt/proxenos/issues/258)). Before a
+  weekly reset the reader accepts this field with an unpadded day from 1 to 7. Other
+  intervening text leaves the reset unknown. Each label ends with the zone the CLI used,
+  in parentheses. Claude Code 2.1.337 on
   Windows ignored `TZ=UTC` on 2026-12-06 and named the host's IANA zone
   (`Dec 11, 8am (Europe/Budapest)`), while the same release on Linux printed `(UTC)`. That
-  Windows output was measured but not kept as a capture. The reader resolves the named zone with
+  Windows output was measured but not kept as a capture. A Windows measurement on 2.1.353
+  with `TZ=UTC` printed `(UTC)`. The reader resolves the named zone with
   the `jiff` crate and its bundled copy of the IANA time zone database (`jiff-tzdb`), compiled
   into the binary on every platform, so it never reads the host's zone files. The earlier
   `chrono-tz` was flagged unmaintained (RUSTSEC-2026-0555). A zone name the database does not know

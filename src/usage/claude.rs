@@ -110,9 +110,8 @@ pub(super) fn report(bytes: &[u8]) -> Result<Value, &'static str> {
                 .ok()
                 .filter(|&value| value <= 100)
                 .ok_or("invalid_report")?;
-            let reset = after_day(rest, duration / 1_440)
-                .and_then(|rest| rest.strip_prefix(" · resets "))
-                .and_then(|label| reset_at(label, now, duration * 60));
+            let reset =
+                reset_label(rest, period).and_then(|label| reset_at(label, now, duration * 60));
             expired |= reset.is_some_and(|reset| reset <= now.timestamp());
             windows.push(json!({
                 "bucket":bucket,
@@ -138,16 +137,19 @@ pub(super) fn report(bytes: &[u8]) -> Result<Value, &'static str> {
     }))
 }
 
-/// Claude Code 2.1.353 prints ` · day 3 of 7` between the percentage and the reset of the weekly
-/// window for all models. Returns the text after that field, or all of it when there is none. A
-/// day outside the window, or any other text after ` · day `, gives nothing.
-fn after_day(text: &str, days: u64) -> Option<&str> {
-    let Some(field) = text.strip_prefix(" · day ") else {
-        return Some(text);
-    };
-    let (day, rest) = field.split_once(&format!(" of {days}"))?;
-    let day = unpadded(day, 31)?;
-    (u64::from(day) <= days).then_some(rest)
+/// Claude Code 2.1.353 can print ` · day 3 of 7` before the reset of a weekly window.
+fn reset_label<'a>(text: &'a str, period: &str) -> Option<&'a str> {
+    if let Some(label) = text.strip_prefix(" · resets ") {
+        return Some(label);
+    }
+    if period != "weekly" {
+        return None;
+    }
+    let (day, label) = text
+        .strip_prefix(" · day ")?
+        .split_once(" of 7 · resets ")?;
+    unpadded(day, 7)?;
+    Some(label)
 }
 
 fn now() -> DateTime<Utc> {
@@ -226,10 +228,9 @@ fn zoned_timestamp(zone: &TimeZone, local: NaiveDateTime) -> Option<i64> {
 }
 
 fn reset_at(label: &str, now: DateTime<Utc>, duration_seconds: u64) -> Option<i64> {
-    // The label ends with the zone the CLI used, in parentheses. Proxenos launches it with
-    // `TZ=UTC`, which the CLI honours on macOS and Linux. On Windows it ignores `TZ` and names
-    // the host's IANA zone, such as `(Europe/Budapest)`. A name the zone database does not know
-    // leaves the reset unknown.
+    // The label ends with the zone the CLI used, in parentheses. Proxenos asks for `TZ=UTC`,
+    // but some Windows releases name the host's IANA zone. An unknown zone leaves the reset
+    // unknown.
     let (label, zone) = label.strip_suffix(')')?.rsplit_once(" (")?;
     // Only the bundled database is asked, so no build feature can bring in the host's zone files.
     // It maps `Etc/Unknown` to an unknown zone and keeps `Factory`, both of which convert as UTC
